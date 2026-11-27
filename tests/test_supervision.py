@@ -107,7 +107,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(review_summary(self.state)["invalid_chess_arguments"], 1)
 
     def test_quoted_history_is_labeled_as_tool_evidence_in_the_next_review(self):
-        for tool in ("history_search", "history_open"):
+        for tool in ("history_search", "history_open", "history_mark", "history_semantic_search"):
             with self.subTest(tool=tool):
                 self.gate.observe({"input": [
                     {"type": "function_call", "call_id": "lookup", "name": tool},

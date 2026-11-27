@@ -80,6 +80,8 @@ class NativeIndependentWorker(unittest.TestCase):
         history_actions = [
             ("history_search", {"query": "blue rook"}),
             ("history_open", {"ref": "room:1"}),
+            ("history_mark", {"ref": "room:1"}),
+            ("history_semantic_search", {"query": "Which chess piece did Mike mention?"}),
         ]
 
         @contextmanager
@@ -265,7 +267,8 @@ class NativeIndependentWorker(unittest.TestCase):
                     path.write_bytes(pack)
                     return {"size_bytes": len(pack), "sha256": sha256(pack).hexdigest()}
 
-                with patch.dict(os.environ, LANTERN_FILE_IMPORTS="1", LANTERN_REPO_CLONES="1"), \
+                with patch.dict(os.environ, LANTERN_FILE_IMPORTS="1", LANTERN_REPO_CLONES="1",
+                                LANTERN_CURATED_HISTORY="1", LANTERN_HISTORY_EMBEDDING_MODEL=""), \
                         patch("lantern.file_imports.OBJECTS", spool), \
                         patch("lantern.file_imports.fetch_import", side_effect=download), \
                         patch("lantern.file_imports.deliver_import",
@@ -285,7 +288,7 @@ class NativeIndependentWorker(unittest.TestCase):
                     deliver.assert_called_once_with(state / "broker.sock", repository, revision, sha256(pack).hexdigest())
                 self.assertEqual(gh_calls, ["preview", "evidence", "open_draft"])
                 self.assertEqual(store.status()["thread_id"], tid)
-                self.assertEqual(len(requests), 19)
+                self.assertEqual(len(requests), 21)
                 self.assertEqual(grants.status(1)["status"], "fulfilled")
                 self.assertEqual(clone_grants.status(1)["status"], "fulfilled")
                 clone_outputs = {}
@@ -303,6 +306,9 @@ class NativeIndependentWorker(unittest.TestCase):
                 for call in ("call_17", "call_18"):
                     self.assertIn("room:1", history_outputs[call])
                     self.assertIn("blue rook", history_outputs[call])
+                self.assertIn("room:1", history_outputs["call_19"])
+                self.assertIn("marked", history_outputs["call_19"])
+                self.assertIn("LANTERN_HISTORY_EMBEDDING_MODEL", history_outputs["call_20"])
                 self.assertEqual((state / "workspace" / "files" / filename).read_text(encoding="utf-8"),
                                  "Fixture journal: the pawn endgame is next.\nQueued.")
                 self.assertTrue({"coding_run", "github_sync", "github_preview", "github_open_draft",

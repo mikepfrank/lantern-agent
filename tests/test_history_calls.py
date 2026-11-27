@@ -83,6 +83,9 @@ class NativeHistoryTests(unittest.TestCase):
             result("p", [{"type": "input_text", "text": '{"page_count":2}'},
                          {"type": "input_image", "image_url": "secret-source"}]),
             call("next", "history_open", '{"ref":"call:h"}'), result("next", '{"copy":"secret-source"}'),
+            call("chosen", "history_mark", '{"ref":"room:1"}'), result("chosen", '{"ref":"room:1"}'),
+            call("ranked", "history_semantic_search", '{"query":"old incident"}'),
+            result("ranked", '{"matches":[{"excerpt":"secret-source"}]}'),
             call("future", "new_unknown_tool", '{"input":"secret-source"}'),
             result("future", '{"output":"secret-source"}'), result("orphan", '{"value":"secret-source"}'),
         ]

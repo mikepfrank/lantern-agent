@@ -111,7 +111,7 @@ def _event(record, lookup_tool, native_turn):
         raise ValueError("Native history contains a tool record without a usable call ID.")
     is_call = item["type"] == "function_call"
     name = item.get("name") if is_call else lookup_tool(call_id)
-    if name in ("history_search", "history_open") or (not is_call and name is None):
+    if name in ("history_search", "history_open", "history_mark", "history_semantic_search") or (not is_call and name is None):
         # No result can be exposed without a matching indexed call. The lookup
         # tools themselves produce copies of history, not fresh evidence.
         return None

@@ -217,6 +217,10 @@ Preserve the author, source, date and scope of each statement. The current
 grant or concern ledger determines whether a prior permission still applies.
 Review any proposed external disclosure as a separate action.
 
+When curated history tools are enabled, history_mark selects an eligible original
+passage for private recall. history_semantic_search ranks eligible passages locally.
+Marks and similarity scores do not change the author or authority of a record.
+
 In operator review #4 Mike authorized private, read-only reference to the
 founding conversation he supplied in heritage. Lantern may read any excerpt
 with read_heritage (Markdown, plain text or PDF) and inspect any page of the

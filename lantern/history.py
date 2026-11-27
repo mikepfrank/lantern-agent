@@ -1,11 +1,14 @@
-"""Bounded, read-only search and passage lookup in the private room."""
+"""Exact lookup and optional curated retrieval of original private-room history."""
 
 from datetime import date, datetime, time
+from pathlib import Path
 import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
 from .history_records import history_records, utc_stamp
+from .history_selection import MAX_PASSAGE, candidate_passages, mark_passage
+from .history_vectors import SemanticUnavailable, search_passages
 from .local_time import CENTRAL_ZONE
 
 
@@ -46,13 +49,23 @@ HISTORY_TOOLS = [
               "offset": _integer(0, 2**31-1)}, ["ref"]),
 ]
 
+CURATED_HISTORY_TOOLS = [
+    _tool("history_mark", "Select a passage from an existing room record for later meaning-based search. "
+          "Copy its original ref and an optional character offset from history_open.", {
+              "ref": _REF, "offset": _integer(0, 2**31-1), "length": _integer(1, MAX_PASSAGE)}, ["ref"]),
+    _tool("history_semantic_search", "Find related passages among selected memories and important receipts. "
+          "Open a match with history_open to verify the original. Use history_search for exact or exhaustive lookup.", {
+              "query": {"type": "string", "minLength": 1, "maxLength": 512},
+              "since": _DATE, "until": _DATE, "limit": _integer(1, 20)}, ["query"]),
+]
+
 
 class _BadLookup(ValueError):
     pass
 
 
 def _arguments(name, args):
-    spec = next((t["inputSchema"] for t in HISTORY_TOOLS if t["name"] == name), None)
+    spec = next((t["inputSchema"] for t in (*HISTORY_TOOLS, *CURATED_HISTORY_TOOLS) if t["name"] == name), None)
     if spec is None or not isinstance(args, dict) or set(args) - spec["properties"].keys():
         raise _BadLookup("Use only the listed arguments for this history tool.")
     for key in spec["required"]:
@@ -202,15 +215,34 @@ def _open(db, args, cutoff):
     return result
 
 
-def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None):
-    """cutoff and index_dir are host-only options for isolated, as-of evaluation."""
+def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None, include_messages=False):
+    """The cutoff, index directory and broader comparison corpus are host-only evaluation options."""
     try:
         _arguments(name, arguments)
         through = utc_stamp(cutoff) if cutoff is not None else "9999"
+        if name == "history_mark" and cutoff is not None:
+            raise _BadLookup("Historical replay is read-only. Select passages in the current room.")
+        if name == "history_semantic_search":
+            since = _date_bound(arguments["since"], False) if "since" in arguments else ""
+            until = _date_bound(arguments["until"], True) if "until" in arguments else "9999"
+            if since > until:
+                raise _BadLookup("since must be on or before until.")
         with history_records(state, thread, index_dir) as (db, warnings):
-            handler = _search if name == "history_search" else _open
-            return {"notice": NOTICE, "warnings": warnings, **handler(db, arguments, through)}
-    except _BadLookup as exc:
+            if name == "history_semantic_search":
+                passages = list(candidate_passages(db, thread, through, since=since, until=until,
+                                                   include_messages=include_messages))
+            else:
+                if name == "history_mark":
+                    result = mark_passage(db, thread, arguments, through)
+                else:
+                    handler = _search if name == "history_search" else _open
+                    result = handler(db, arguments, through)
+                return {"notice": NOTICE, "warnings": warnings, **result}
+        # Release the room snapshot before running local inference.
+        directory = Path(index_dir) if index_dir is not None else Path(state) / "history-index"
+        result = search_passages(directory, thread, arguments["query"], passages, arguments.get("limit", 8))
+        return {"notice": NOTICE, "warnings": warnings, **result}
+    except (_BadLookup, SemanticUnavailable) as exc:
         return {"notice": NOTICE, "error": str(exc)}
     except (OSError, sqlite3.Error, ValueError):
         return {"notice": NOTICE, "error": "History could not be opened for this private room. Retry or check the room records."}

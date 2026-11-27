@@ -1,0 +1,187 @@
+"""Select dated, original passages from the private room for semantic retrieval."""
+
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+
+from .history_calls import _OMITTED
+
+
+MAX_PASSAGE = 1200
+_GRANTS = frozenset({
+    "request_file_import", "file_import_status", "import_file",
+    "request_repository_clone", "repository_clone_status", "clone_repository",
+})
+# Successful readings, measurements and bulk output stay in exact lookup.
+# Their discrete error messages can still be useful when investigating an incident.
+_EXACT_RESULTS = frozenset({
+    "budget_status", "provider_stats", "chess_analyze", "web_search", "read_web_page",
+    "workspace_list", "harness_logs", "read_heritage", "view_pdf_page", "coding_run",
+})
+_DIAGNOSTICS = frozenset({"error", "error_code", "judgment", "question", "review_id"})
+
+
+def _mark_path(db, thread):
+    binding = db.execute("SELECT thread_id FROM chat.room WHERE id=1").fetchone()
+    if not thread or not binding or binding[0] != thread:
+        raise ValueError("Passage selection is available only in the bound private room.")
+    chat = next(row["file"] for row in db.execute("PRAGMA database_list") if row["name"] == "chat")
+    # Keep authoritative picks outside the rebuildable native history and vector indexes.
+    return Path(chat).parent / "history-selections" / "marks.sqlite"
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _visible_text(row):
+    text = row["text"]
+    if row["source"] in ("call", "result"):
+        if text == _OMITTED:
+            return ""
+        return text.removesuffix("\n" + _OMITTED)
+    return text
+
+
+def _result_ranges(row, text, manual):
+    """Return character ranges in the original JSON; never rebuild or paraphrase a receipt."""
+    try:
+        receipt = json.loads(text)
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(receipt, dict):
+        return []
+    if receipt.get("error"):
+        # A tool may put output alongside its error. Only include top-level diagnostic
+        # fields in that case. Escaped quotes and repeated values retain their true offsets.
+        decoder = json.JSONDecoder()
+        pos = text.index("{") + 1
+        ranges = []
+        only_diagnostics = True
+        while True:
+            while text[pos] in " \t\r\n,":
+                pos += 1
+            if text[pos] == "}":
+                break
+            start = pos
+            key, pos = decoder.raw_decode(text, pos)
+            while text[pos] in " \t\r\n:":
+                pos += 1
+            value, pos = decoder.raw_decode(text, pos)
+            if key in _DIAGNOSTICS and isinstance(value, (str, int)):
+                ranges.append((start, pos))
+            else:
+                only_diagnostics = False
+        return [(0, len(text))] if only_diagnostics else ranges
+    if row["tool"] == "coding_run" and (receipt.get("exit_code") or receipt.get("timed_out")):
+        # History already removes the program's output, retaining only its status.
+        return [(0, len(text))]
+    if row["tool"] in _GRANTS:
+        # Unfiltered status listings are snapshots that repeat many older grants.
+        if "recent_requests" in receipt and not manual:
+            return []
+        return [(0, len(text))]
+    if manual and row["tool"] not in _EXACT_RESULTS:
+        return [(0, len(text))]
+    return []
+
+
+def _eligible_ranges(row, *, manual):
+    text = _visible_text(row)
+    if not text.strip():
+        return []
+    if row["source"] == "result":
+        return _result_ranges(row, text, manual)
+    return [(0, len(text))]
+
+
+def mark_passage(db, thread, args, cutoff):
+    """Store a span and its fingerprint. Retries return the original selection time."""
+    if cutoff != "9999":
+        return {"error": "Passages can only be marked in the current room history."}
+    path = _mark_path(db, thread)
+    row = db.execute("SELECT * FROM history WHERE ref=? AND at<=?", (args["ref"], cutoff)).fetchone()
+    if row is None:
+        return {"error": "This reference is missing. Open an original history record and retry."}
+    offset = args.get("offset", 0)
+    limit = args.get("length", MAX_PASSAGE)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_PASSAGE:
+        return {"error": f"Supply a nonnegative offset and a length from 1 to {MAX_PASSAGE}."}
+    ranges = _eligible_ranges(row, manual=True)
+    available = next((end - offset for start, end in ranges if start <= offset < end), 0)
+    if not available:
+        return {"error": "No eligible passage starts at that offset. Bulk results and omitted content are exact-lookup only."}
+    if "length" in args and limit > available:
+        return {"error": f"Only {available} eligible characters are available at that offset."}
+    length = min(limit, available)
+    text = row["text"][offset:offset + length]
+    if not text.strip():
+        return {"error": "The selected passage contains only whitespace."}
+    key = (thread, row["ref"], offset, length, _digest(text))
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=10)) as marks, marks:
+        marks.execute("BEGIN IMMEDIATE")
+        marks.execute("""CREATE TABLE IF NOT EXISTS marks(
+            thread TEXT NOT NULL, ref TEXT NOT NULL, offset INTEGER NOT NULL,
+            length INTEGER NOT NULL, sha256 TEXT NOT NULL, marked_at TEXT NOT NULL,
+            PRIMARY KEY(thread,ref,offset,length,sha256))""")
+        marks.execute("INSERT OR IGNORE INTO marks VALUES(?,?,?,?,?,?)",
+                      (*key, datetime.now(timezone.utc).isoformat(timespec="microseconds")))
+        marked_at, = marks.execute("""SELECT marked_at FROM marks
+            WHERE thread=? AND ref=? AND offset=? AND length=? AND sha256=?""", key).fetchone()
+    return {"marked": True, "ref": row["ref"], "offset": offset, "length": length, "marked_at": marked_at}
+
+
+def _marked_ranges(path, thread, cutoff):
+    if not path.is_file():
+        return {}
+    selected = {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as marks:
+        # Creation and the first insertion share a transaction in another process.
+        if not marks.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='marks'").fetchone():
+            return {}
+        for ref, offset, length, digest in marks.execute(
+                "SELECT ref,offset,length,sha256 FROM marks WHERE thread=? AND marked_at<=?", (thread, cutoff)):
+            selected.setdefault(ref, []).append((offset, length, digest))
+    return selected
+
+
+def _passage(row, start, end):
+    return {**{k: row[k] for k in ("ref", "at", "source", "author", "turn", "tool") if row[k] is not None},
+            "offset": start, "text": row["text"][start:end]}
+
+
+def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", until="9999"):
+    """Filter by original event date. Historical replays also bound the date of the mark."""
+    marked = _marked_ranges(_mark_path(db, thread), thread, cutoff)
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS selected_refs(ref TEXT PRIMARY KEY)")
+    db.execute("DELETE FROM selected_refs")
+    db.executemany("INSERT INTO selected_refs VALUES(?)", ((ref,) for ref in marked))
+    grant_params = ",".join("?" for _ in _GRANTS)
+    automatic = f"""source='ruling'
+        OR (source='result' AND (tool IN ({grant_params}) OR tool='coding_run' OR instr(text,'"error"')>0))"""
+    if include_messages:
+        automatic += """ OR source='operator' OR (source='lantern' AND seq IN (
+            SELECT outcome FROM chat.batches WHERE outcome IS NOT NULL))"""
+    sql = f"""SELECT h.*, ({automatic}) AS auto_candidate FROM history h
+        WHERE at BETWEEN ? AND ? AND (auto_candidate OR ref IN (SELECT ref FROM selected_refs))
+        ORDER BY at,kind,seq,ref"""
+    for row in db.execute(sql, (*sorted(_GRANTS), since, min(cutoff, until))):
+        spans = set()
+        if row["auto_candidate"]:
+            for a, b in _eligible_ranges(row, manual=False):
+                for start in range(a, b, MAX_PASSAGE):
+                    spans.add((start, min(start + MAX_PASSAGE, b)))
+        if row["ref"] in marked:
+            allowed = _eligible_ranges(row, manual=True)
+            for offset, length, digest in marked[row["ref"]]:
+                end = offset + length
+                if (any(a <= offset < end <= b for a, b in allowed)
+                        and _digest(row["text"][offset:end]) == digest):
+                    spans.add((offset, end))
+        for start, end in sorted(spans):
+            if row["text"][start:end].strip():
+                yield _passage(row, start, end)

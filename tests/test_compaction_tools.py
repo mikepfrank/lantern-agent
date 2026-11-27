@@ -11,7 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from lantern.codex_session import _Peer, run_turn
-from lantern.history import HISTORY_TOOLS
+from lantern.history import CURATED_HISTORY_TOOLS, HISTORY_TOOLS
 from lantern.pdf_tool import PDF_TOOL
 from lantern.thread_upgrade import _migrate, install_room_tools
 from lantern.transport import MODEL, OpenRouterGateway
@@ -139,12 +139,13 @@ class CompactionRegistryTests(unittest.TestCase):
                 tid = run([old]).thread_id
             self.assertTrue(any(not p["tools"] for p in calls))
             _migrate(home, tid, [PDF_TOOL], state / "operator-backups/pdf-pages-v1", "pdf-pages")
-            upgraded = [old, PDF_TOOL, *HISTORY_TOOLS]
+            upgraded = [old, PDF_TOOL, *HISTORY_TOOLS, *CURATED_HISTORY_TOOLS]
             report = install_room_tools(state, tid, upgraded)
             self.assertIsNotNone(report)
             self.assertEqual(run(upgraded, tid).thread_id, tid)
             self.assertEqual({t["name"] for t in calls[-1]["tools"]},
-                             {"chess_analyze", "view_pdf_page", "history_search", "history_open"})
+                             {"chess_analyze", "view_pdf_page", "history_search", "history_open",
+                              "history_mark", "history_semantic_search"})
             revised = {**old, "description": "A revised chess tool.", "inputSchema": {"type": "object", "required": ["fen"]}}
             self.assertIsNotNone(install_room_tools(state, tid, [revised]))
             self.assertEqual(run([revised], tid).thread_id, tid)

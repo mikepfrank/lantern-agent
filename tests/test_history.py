@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from lantern.chat_store import ChatStore
 from lantern.history import PAGE, history_tool
@@ -67,6 +69,41 @@ class HistoryTests(unittest.TestCase):
                                             cutoff="2026-11-27T05:00:00Z"))
         for args in ({"query": "x", "since": "yesterday"}, {"query": "x", "limit": True}, {"cutoff": "2099"}):
             self.assertIn("error", history_tool(self.state, self.thread, "history_search", args))
+
+    def test_selection_requires_bound_room_and_current_original(self):
+        args = {"ref": f"room:{self.first}", "offset": 6, "length": 5}
+        for tid, cutoff in (("another-room", None), (self.thread, "2026-12-01T05:00:00Z")):
+            self.assertIn("error", history_tool(self.state, tid, "history_mark", args, cutoff=cutoff))
+        marked = self.tool("history_mark", args)
+        self.assertEqual(marked["length"], 5)
+        self.assertEqual(self.tool("history_mark", args), marked)
+        with patch.dict(os.environ, LANTERN_HISTORY_EMBEDDING_MODEL=""):
+            unavailable = history_tool(self.state, self.thread, "history_semantic_search", {"query": "old game"})
+        self.assertIn("LANTERN_HISTORY_EMBEDDING_MODEL", unavailable["error"])
+        self.assertEqual(self.tool("history_open", {"ref": marked["ref"], "offset": marked["offset"]})
+                         ["item"]["text"][:marked["length"]], "chess")
+
+    @unittest.skipUnless(os.environ.get("LANTERN_HISTORY_EMBEDDING_MODEL"), "requires a local MiniLM export")
+    def test_offline_paraphrase_search_opens_original_and_reuses_vectors(self):
+        messages = ["I patched the inner tube on my bicycle after a nail pierced it.",
+                    "The observatory measures the spectra of distant galaxies.",
+                    "The baker folded butter into the pastry dough."]
+        refs = []
+        for message in messages:
+            ref = f"room:{self.store.submit(message)}"
+            batch = self.store.claim()
+            self.store.complete(batch.id, "Recorded.")
+            self.tool("history_mark", {"ref": ref})
+            refs.append(ref)
+        query = {"query": "How did I repair the flat tire?", "limit": 1}
+        self.assertEqual(self.tool("history_search", query)["matches"], [])
+        ranked = self.tool("history_semantic_search", query)
+        best, = ranked["matches"]
+        self.assertEqual(best["ref"], refs[0])
+        original = self.tool("history_open", {"ref": best["ref"], "offset": best["offset"]})["item"]
+        self.assertEqual((original["author"], original["text"]), ("operator", messages[0]))
+        self.assertEqual(ranked["semantic"]["new_vectors"], len(messages))
+        self.assertEqual(self.tool("history_semantic_search", query)["semantic"]["new_vectors"], 0)
 
     def test_native_records_pair_and_survive_compaction_concurrent_reads_and_restart(self):
         with self.rollout.open("ab") as file:
