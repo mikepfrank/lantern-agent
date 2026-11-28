@@ -6,6 +6,7 @@ After=lantern-history-embedding.socket
 [Service]
 Type=exec
 DynamicUser=yes
+Environment=HOME=/tmp
 EnvironmentFile=/etc/lantern/history-embedding-release.env
 UnsetEnvironment=OPENAI_API_KEY OPENROUTER_API_KEY ANTHROPIC_API_KEY LANTERN_HISTORY_OPENAI_KEY_FILE
 Environment=LANTERN_HISTORY_EMBEDDING_MODEL=/opt/lantern/runtime/history-minilm
