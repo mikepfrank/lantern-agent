@@ -4,7 +4,9 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Compaction notices
 
-- [ ] **At the next natural compaction with the room open,** check the temporary label above the message box and the single timestamped Service entry afterward. Ask Lantern to open that entry by its room reference. The browser polls every 1.5 seconds, so a short compaction can finish between polls. Automated coverage exercises the start, completion, interruption and restart cases.
+- [x] **Retrospective search and open.** On November 27, 2026, Lantern reported that it paged through the retrospective notices on release `5293c35` using `history_search` with source `service`, query `compaction`, and no end date. It opened a result with `history_open` and checked both neighboring messages, the original checkpoint time, the later recording time and the retrospective label.
+- [ ] **First live notice.** After a natural compaction, search again and open the new `room:` reference. Verify that the conversation shows one timestamped Service entry for that compaction.
+- [ ] **Browser indicator.** During a natural compaction with the room open, observe the temporary label above the message box and its disappearance on completion. The browser polls every 1.5 seconds, so a short compaction can finish between polls.
 
 ## Semantic history search
 
@@ -15,5 +17,6 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 ## Rolling context
 
 - [ ] **Before the trial,** verify that the deployed compaction version matches the baseline tag. Reconcile per-request instrumentation against billing receipts, including retries, failures and missing receipt coverage. Collect the compaction baseline before enabling rolling mode.
+- [ ] Count compactions over the measured observation interval and per 100 completed turns. Use request receipts to measure the compaction and subsequent turn costs, then compare with window shifts on matched work.
 - [ ] On the development branch, compare maximum-fit and batched scrolling on matched tasks with the same route and output reserve. Check the earliest event, complete tool-call/result pairs, room for large outputs and recovery after restart. Measure cache-read tokens as a share of input tokens, latency, retrieval accuracy and settled cost per completed turn.
 - [ ] Rehearse returning to the tagged compaction version with a copy of the trial history. Check existing references and a new turn. Record the result and cost comparison before deciding whether to merge.
