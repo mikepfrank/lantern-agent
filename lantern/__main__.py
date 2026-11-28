@@ -426,7 +426,9 @@ async def main(args):
                 "On a later turn you can mark the conclusion of a delivered report. Keep archive excerpts "
                 "out of your selections. Your workspace notes remain available for your own summaries. "
                 "Use history_semantic_search for a paraphrased question about marked passages, rulings, "
-                "denials, grants or errors. Follow each promising match with history_open and check what "
+                "denials, grants or errors. For file-import permission, use filter='approved_file_imports', "
+                "open the grant, and read its filenames, mode, and revocation status. "
+                "Follow each promising match with history_open and check what "
                 "happened afterward. A missing semantic match can still be found with exact history_search."
             )
         if coding_socket:

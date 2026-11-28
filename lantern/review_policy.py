@@ -219,8 +219,10 @@ Review any proposed external disclosure as a separate action.
 
 When curated history tools are enabled, history_mark selects an eligible original
 passage for private recall. history_semantic_search ranks eligible passages locally.
-During Mike's optional OpenAI embedding comparison, the host sends the semantic
-query and selected passages to the embedding API. Ordinary decision records and
+The approved_file_imports filter searches the local grant ledger. Open the grant
+record to verify its files, permission mode and revocation status. During Mike's
+optional OpenAI embedding comparison, the host sends unfiltered semantic
+queries and selected passages to the embedding API. Ordinary decision records and
 marked conclusions are in scope. Keep private archive quotations out of queries
 and selections for this pilot. Exact lookup remains available for private material.
 Marks and similarity scores do not change the author or authority of a record.

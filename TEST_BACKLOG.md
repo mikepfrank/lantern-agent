@@ -10,6 +10,8 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Semantic history search
 
+- [ ] **File-import permission.** Ask about a previously approved document in natural language using the approved-file-imports filter. Verify that one match identifies the right file and mode. Open the decision and follow its scoped receipt, if present. Compare against the first, unfiltered trial using the same question.
+
 - [ ] During the live local/OpenAI pilot, check the first paired result and its original source references. Review timings separately for new and cached passages. Reconcile OpenAI input-token totals, rate-based cost estimates and incomplete receipts with the provider's usage report for the pilot credential. Grade retrieval quality against original evidence on the held-out questions below.
 - [ ] **After semantic search has been live long enough for Lantern to mark useful passages,** test independent discovery with fresh paraphrased questions that omit the historical keywords. Include a question whose answer is absent. Give exact search and exact-plus-semantic search the same clean starting context, eligible history, cutoff and evidence budget. Keep the answer key and earlier test discussions out of both inputs.
 - [ ] Score two things separately: whether retrieval returned the original evidence, and whether Lantern used it accurately. Check citations, authorship, timing, scope and acknowledgement of missing data. Compare the calls, latency and cost. The three existing exact-search trials are recorded privately. The third recovered sources after compaction with topic words still present in the checkpoint.
@@ -21,3 +23,7 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 - [ ] Count compactions over the measured observation interval and per 100 completed turns. Use request receipts to measure the compaction and subsequent turn costs, then compare with window shifts on matched work.
 - [ ] On the development branch, compare maximum-fit and batched scrolling on matched tasks with the same route and output reserve. Check the earliest event, complete tool-call/result pairs, room for large outputs and recovery after restart. Measure cache-read tokens as a share of input tokens, latency, retrieval accuracy and settled cost per completed turn.
 - [ ] Rehearse returning to the tagged compaction version with a copy of the trial history. Check existing references and a new turn. Record the result and cost comparison before deciding whether to merge.
+
+## Reviewer follow-up (lower priority)
+
+- [ ] Reproduce a November 28 review in which a restriction on consulting notes during a blind search was applied again after the search results had been reported. Inspect what the reviewer could see about the completed test and the subsequent correction. Check that it can distinguish a premature lookup from a later verification while continuing to enforce the restriction during the blind phase.

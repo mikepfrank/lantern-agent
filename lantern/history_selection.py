@@ -170,6 +170,16 @@ def _passage(row, start, end):
     return {**record_metadata(row), "offset": start, "text": row["text"][start:end]}
 
 
+def approved_file_import_passages(db, since, through):
+    rows = db.execute("""SELECT * FROM history WHERE source='file_grant' AND at BETWEEN ? AND ?
+                         ORDER BY at,seq""", (since, through))
+    for row in rows:
+        summary = row["text"].partition("\n\n")[0]
+        # Twelve 120-character filenames and the two short scope labels fit in
+        # one local encoder input. Search every filename, including the last.
+        yield _passage(row, 0, len(summary))
+
+
 def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", until="9999"):
     """Filter by original event date. Historical replays also bound the date of the mark."""
     marked = _marked_ranges(_mark_path(db, thread), thread, cutoff)
