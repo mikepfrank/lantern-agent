@@ -66,12 +66,9 @@ def prepare_file_grants(db, through, *, have_native):
                     "provenance": "file_import_grant_ledger"}
         if number in refs:
             evidence["receipt_ref"] = refs[number]
-        permission = "standing permission for repeat imports" if grant["mode"] == "standing" else "one delivery per file"
-        summary = (f"File import approval #{number}: {permission}. Status: {status}.\n"
-                   f"Project: {grant['project']}\nCollection: {grant['collection']}\n"
-                   f"Files: {', '.join(filenames)}")
-        # Only the short decision description goes to the encoder. Opening the citation
-        # provides the exact approved URLs, redirects and digest constraints, even for large manifests.
+        # Rank by the subject being sought. Mode and status are returned as fields on every hit;
+        # repeating approval language in every embedding obscures differences between similar documents.
+        summary = f"{grant['collection']} ({', '.join(filenames)}), for {grant['project']}"
         details = {"id": number, "project": grant["project"], "collection": grant["collection"], "files": grant["files"],
                    "mode": grant["mode"], "status": status, "requested_at": grant["requested_at"],
                    "decided_at": grant["decided_at"], "revoked_at": revoked_at}
