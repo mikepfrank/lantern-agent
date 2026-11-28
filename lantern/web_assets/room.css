@@ -87,6 +87,7 @@ button:disabled, textarea:disabled { cursor: default; }
   border: 1px solid var(--edge); border-radius: .45rem; background: transparent;
 }
 #sign-out:hover { border-color: var(--muted); }
+#room-menu-toggle { display: none; }
 .sign-in { justify-content: flex-start; padding-top: clamp(2.5rem, 12vh, 7rem); }
 .sign-in-card {
   width: min(100%, 24rem); margin-inline: auto;
@@ -289,9 +290,25 @@ textarea::placeholder { color: #a09e96; }
 #imports-form details > summary { cursor: pointer; color: var(--teal); }
 #imports-error { color: #fac3a3; }
 @media (max-width: 54rem) {
+  #room-menu-toggle {
+    display: inline-grid; place-items: center; position: relative; flex: none;
+    width: 44px; height: 44px; padding: 0; color: var(--ink); background: transparent;
+    border: 1px solid transparent; border-radius: .45rem;
+  }
+  #room-menu-toggle[aria-expanded="true"] { background: #252726; border-color: var(--edge); }
+  .menu-icon {
+    width: 1.15rem; height: .85rem; display: grid; align-items: center;
+    border-block: 2px solid currentColor;
+  }
+  .menu-icon::after { content: ""; border-top: 2px solid currentColor; }
+  #room-menu-count {
+    position: absolute; inset: 0 0 auto auto; min-width: 1.1rem; padding: 0 .2rem;
+    border-radius: 1rem; background: var(--amber); color: #282018; font: 650 .7rem/1.1rem system-ui, sans-serif;
+  }
   .room .masthead-inner, .room-layout { width: min(100% - 3rem, 54rem); }
   .room-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); grid-template-areas: "concerns" "chat"; gap: 0; }
   .concerns { margin: 0; padding: .3rem 0; border-inline: 0; border-bottom: 1px solid var(--edge); max-height: 35dvh; }
+  .concerns:not(.menu-open) { display: none; }
   #concern-toggle { font-size: 1rem; }
 }
 @media (max-width: 600px) {
@@ -309,4 +326,10 @@ textarea::placeholder { color: #a09e96; }
   .room-heading { padding-block: .4rem; }
   h1 { font-size: 1.3rem; }
   textarea { height: 2.3rem; min-height: 2.3rem; }
+}
+@media (max-width: 23rem) {
+  .room .masthead-inner, .room-actions { gap: .25rem; }
+  .room .brand { font-size: 1.45rem; gap: .45rem; }
+  .room .connection { gap: .3rem; }
+  #sign-out { padding-inline: .45rem; white-space: nowrap; }
 }

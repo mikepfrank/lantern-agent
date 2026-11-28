@@ -34,9 +34,24 @@ async function exercise(browser, width) {
       return route.fulfill({path: path.join(__dirname, "../lantern/web_assets", name)});
     });
     await page.goto("http://127.0.0.1:18765/#key=fixture-key");
+    const mobile = width <= 864;
+    const menu = page.locator("#room-menu-toggle");
+    const panels = page.locator("#room-panels");
+    const main = page.locator("main");
     const toggle = page.locator("#concern-toggle");
-    assert.equal(await toggle.getAttribute("aria-expanded"), String(width > 864));
-    if (width < 865) await toggle.click();
+    assert.equal(await menu.isVisible(), mobile);
+    assert.equal(await panels.isVisible(), !mobile);
+    assert.equal(await toggle.getAttribute("aria-expanded"), String(!mobile));
+    if (mobile) {
+      assert.equal(await menu.getAttribute("aria-controls"), "room-panels");
+      assert.equal(await menu.getAttribute("aria-expanded"), "false");
+      const closedTop = (await main.boundingBox()).y;
+      await menu.focus();
+      await page.keyboard.press("Enter");
+      assert.equal(await menu.getAttribute("aria-expanded"), "true");
+      assert.ok((await main.boundingBox()).y > closedTop);
+      await toggle.click();
+    }
     await page.getByText("Waiting for the first worker snapshot…").waitFor();
     const refreshPanel = async () => { await toggle.click(); await toggle.click(); };
     asOf = new Date(Date.now() - 6 * 60000).toISOString();
@@ -65,7 +80,13 @@ async function exercise(browser, width) {
     const dialog = page.getByRole("dialog", {name: "Overrule concern #13?"});
     const cancel = dialog.getByRole("button", {name: "Cancel"});
     assert.equal(await cancel.evaluate(node => node === document.activeElement), true);
-    await cancel.click();
+    if (mobile) {
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({state: "hidden"});
+      assert.equal(await menu.getAttribute("aria-expanded"), "true");
+    } else {
+      await cancel.click();
+    }
     assert.deepEqual(posts, []);
     await overrule.click();
     const reason = dialog.getByLabel("Reason (optional)");
@@ -88,9 +109,25 @@ async function exercise(browser, width) {
     await page.getByText("No standing concerns.").waitFor();
     assert.equal(await overrule.count(), 0);
     assert.equal(await page.getByLabel("Message Lantern").inputValue(), "Keep this draft.");
-    const room = await page.locator("main").boundingBox(), sidebar = await page.locator(".concerns").boundingBox();
-    if (width > 864) assert.ok(sidebar.x >= room.x + room.width);
-    else assert.ok(room.y >= sidebar.y + sidebar.height - 1);
+    const room = await main.boundingBox(), sidebar = await panels.boundingBox();
+    if (mobile) {
+      assert.ok(room.y >= sidebar.y + sidebar.height - 1);
+      await toggle.focus();
+      await page.keyboard.press("Escape");
+      await panels.waitFor({state: "hidden"});
+      assert.equal(await menu.getAttribute("aria-expanded"), "false");
+      assert.equal(await menu.evaluate(node => node === document.activeElement), true);
+      assert.equal(await page.getByLabel("Message Lantern").inputValue(), "Keep this draft.");
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await page.setViewportSize({width: 1000, height: 760});
+      await panels.waitFor();
+      assert.equal(await menu.isVisible(), false);
+      await page.setViewportSize({width, height: 760});
+      await menu.waitFor();
+      await panels.waitFor({state: "hidden"});
+    } else {
+      assert.ok(sidebar.x >= room.x + room.width);
+    }
     assert.deepEqual(errors, []);
   } finally {
     await context.close();
@@ -100,7 +137,7 @@ async function exercise(browser, width) {
 (async () => {
   const browser = await chromium.launch({executablePath: process.env.LANTERN_CHROME, headless: true});
   try {
-    await Promise.all([exercise(browser, 1280), exercise(browser, 390)]);
+    await Promise.all([exercise(browser, 1280), exercise(browser, 390), exercise(browser, 320)]);
     console.log("Desktop and mobile concern polling, release, cancellation and stale-version handling passed.");
   } finally {
     await browser.close();

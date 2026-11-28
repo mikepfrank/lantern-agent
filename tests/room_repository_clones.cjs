@@ -21,7 +21,11 @@ async function exercise(browser, width) {
       if (url.pathname === "/api/room") return reply({events: [], status: {online: true}});
       if (url.pathname === "/api/concerns") return reply({concerns: [], as_of: null});
       if (url.pathname === "/api/review-questions") return reply({questions: []});
-      if (url.pathname === "/api/file-imports") return reply({requests: [], grants: []});
+      if (url.pathname === "/api/file-imports") return reply({
+        requests: [{id: 1, project: "Fixture", collection: "Tables", files: [
+          {filename: "index.csv", url: "https://example.org/index.csv"}
+        ]}], grants: []
+      });
       if (url.pathname === base) return reply(overview);
       if (url.pathname.startsWith(base + "/")) {
         const [id, action] = url.pathname.slice(base.length + 1).split("/");
@@ -43,6 +47,13 @@ async function exercise(browser, width) {
     await page.waitForFunction(() => document.getElementById("clones-state").textContent.startsWith("No pending"));
     overview.requests.push(first, second);
     await page.waitForFunction(() => document.getElementById("clones-count").textContent.includes("2 pending"));
+    const mobile = width <= 864;
+    const badge = page.locator("#room-menu-count");
+    if (mobile) {
+      assert.equal(await page.locator("#room-panels").isVisible(), false);
+      await badge.filter({hasText: /^3$/}).waitFor();
+      await page.locator("#room-menu-toggle").click();
+    }
     await panel.locator(":scope > summary").click();
     const card = panel.locator("section").filter({hasText: first.repository});
     await card.getByText("Branch · release/v1", {exact: true}).waitFor();
@@ -67,6 +78,7 @@ async function exercise(browser, width) {
     await panel.getByText("Previous commit · " + first.commit).waitFor();
     await panel.getByText("Delivered commit · " + delivered).waitFor();
     await panel.getByText(location, {exact: true}).waitFor();
+    if (mobile) assert.equal((await badge.textContent()).trim(), "1");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.deepEqual(changes, [[1, "decide", {decision: "allow_standing"}], [1, "revoke", {}],
       [1, "reopen", {}], [3, "decide", {decision: "allow_once"}], [2, "decide", {decision: "deny"}]]);

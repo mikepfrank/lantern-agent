@@ -17,6 +17,8 @@ const reviewInbox = byId("review-inbox");
 const reviewAnswer = byId("review-answer");
 const reviewSubmit = byId("review-submit");
 const concernDialog = byId("concern-dialog");
+const roomMenu = byId("room-menu-toggle");
+const roomPanels = byId("room-panels");
 const concernToggle = byId("concern-toggle");
 const concernList = byId("concern-list");
 const exportDialog = byId("export-dialog");
@@ -175,8 +177,11 @@ function locked() {
     byId(panel.id + "-action-error").textContent = "";
     byId(panel.id + "-state").textContent = "Sign in to view " + panel.label + ".";
     panel.snapshot = "";
+    panel.pendingCount = 0;
     panel.revision++;
   }
+  updateMenuCount();
+  setRoomMenu(false);
   byId("imports-error").textContent = "";
   byId("imports-new").disabled = true;
   concernRevision++;
@@ -392,9 +397,27 @@ function expandConcerns(expanded) {
   concernToggle.setAttribute("aria-expanded", String(expanded));
   byId("concern-panel").hidden = !expanded;
 }
-const wideRoom = matchMedia("(min-width: 54.01rem)");
-expandConcerns(wideRoom.matches);
-wideRoom.addEventListener("change", event => expandConcerns(event.matches));
+const mobileRoom = matchMedia("(max-width: 54rem)");
+function setRoomMenu(open) {
+  roomMenu.setAttribute("aria-expanded", String(open));
+  roomPanels.classList.toggle("menu-open", open);
+}
+expandConcerns(!mobileRoom.matches);
+roomMenu.addEventListener("click", () => setRoomMenu(roomMenu.getAttribute("aria-expanded") !== "true"));
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
+      roomMenu.getAttribute("aria-expanded") !== "true" || document.querySelector("dialog[open]")) return;
+  setRoomMenu(false);
+  roomMenu.focus({preventScroll: true});
+});
+mobileRoom.addEventListener("change", event => {
+  const focusInPanels = roomPanels.contains(document.activeElement);
+  const focusOnMenu = document.activeElement === roomMenu;
+  setRoomMenu(false);
+  expandConcerns(!event.matches);
+  if (event.matches && focusInPanels) roomMenu.focus({preventScroll: true});
+  else if (!event.matches && focusOnMenu) concernToggle.focus({preventScroll: true});
+});
 concernToggle.addEventListener("click", () => {
   const expanding = byId("concern-panel").hidden;
   expandConcerns(expanding);
@@ -545,10 +568,20 @@ byId("concern-form").addEventListener("submit", async event => {
 const importsDialog = byId("imports-dialog");
 const importsForm = byId("imports-form");
 function grantPanel(id, endpoint, label) {
-  return {id, endpoint, label, snapshot: "", revision: 0, fetching: false, changing: false, nextPoll: 0};
+  return {id, endpoint, label, snapshot: "", revision: 0, fetching: false, changing: false, nextPoll: 0, pendingCount: 0};
 }
 const imports = grantPanel("imports", "/api/file-imports", "file imports");
 const clones = grantPanel("clones", "/api/repository-clones", "repository clones");
+
+function updateMenuCount() {
+  const total = imports.pendingCount + clones.pendingCount;
+  const badge = byId("room-menu-count");
+  badge.hidden = !total;
+  badge.textContent = total ? String(total) : "";
+  const label = total ? "Room controls, " + total + " pending " + (total === 1 ? "request" : "requests") : "Room controls";
+  roomMenu.setAttribute("aria-label", label);
+  roomMenu.title = label;
+}
 
 function importText(parent, tag, value) {
   const child = document.createElement(tag);
@@ -596,6 +629,8 @@ function renderGrants(panel, page) {
   const closed = page.closed || [];
   const snapshot = JSON.stringify([page.requests, page.grants, receipts, closed]);
   byId(panel.id + "-count").textContent = page.requests.length ? " · " + page.requests.length + " pending" : "";
+  panel.pendingCount = page.requests.length;
+  updateMenuCount();
   byId(panel.id + "-state").textContent = page.requests.length || page.grants.length ? ""
     : panel === clones ? "No pending repository requests or active grants." : "No pending requests or active grants.";
   if (snapshot === panel.snapshot) return;

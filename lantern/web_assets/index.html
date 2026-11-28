@@ -19,11 +19,16 @@
       <div class="room-actions">
         <span class="connection" id="connection" role="status"><i aria-hidden="true"></i><span>Connecting</span></span>
         <button type="button" id="sign-out" hidden>Sign out</button>
+        <button type="button" id="room-menu-toggle" aria-label="Room controls" title="Room controls"
+                aria-controls="room-panels" aria-expanded="false">
+          <span class="menu-icon" aria-hidden="true"></span>
+          <span id="room-menu-count" aria-hidden="true" hidden></span>
+        </button>
       </div>
     </div>
   </header>
   <div class="room-layout">
-  <aside class="concerns" aria-label="Operator controls">
+  <aside class="concerns" id="room-panels" aria-label="Operator controls">
     <h2><button id="concern-toggle" aria-controls="concern-panel" aria-expanded="false" type="button">
       Standing concerns <span id="concern-count"></span>
     </button></h2>

@@ -32,6 +32,13 @@ async function exercise(browser, width) {
       return route.fulfill({path: path.join(__dirname, "../lantern/web_assets", name)});
     });
     await page.goto("https://fixture.test/");
+    const mobile = width <= 864;
+    const menu = page.locator("#room-menu-toggle");
+    const badge = page.locator("#room-menu-count");
+    if (mobile) {
+      assert.equal(await badge.isVisible(), false);
+      await menu.click();
+    }
     await page.locator("#imports-panel > summary").click();
     await page.getByRole("button", {name: "Add files…"}).click();
     const dialog = page.getByRole("dialog", {name: "Request a file import"});
@@ -47,11 +54,19 @@ async function exercise(browser, width) {
     assert.deepEqual(changes, []);
     await dialog.getByRole("button", {name: "Review request"}).click();
     await page.getByRole("heading", {name: "Pending requests"}).waitFor();
+    if (mobile) {
+      await menu.click();
+      assert.equal(await page.locator("#room-panels").isVisible(), false);
+      assert.equal(await badge.isVisible(), true);
+      assert.equal((await badge.textContent()).trim(), "1");
+      await menu.click();
+    }
     assert.equal(changes.length, 1);
     assert.equal(changes[0][1].files.length, 2);
     await page.getByText("Allowed redirect · https://example.org/science/v2/readme.txt").waitFor();
     await page.getByRole("button", {name: "Allow standing"}).click();
     await page.getByRole("heading", {name: "Active grants"}).waitFor();
+    if (mobile) assert.equal(await badge.isVisible(), false);
     await page.getByRole("button", {name: "Revoke"}).click();
     await page.getByText("No pending requests or active grants.").waitFor();
     assert.deepEqual(changes.slice(1), [
