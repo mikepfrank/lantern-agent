@@ -37,7 +37,7 @@ METRIC_NOTES = ("TTFT is the interval from upstream dispatch to the first observ
                 "Cost per successful turn includes Qwen spend for both complete and failed turns.")
 
 
-def _read_period(path, start_day, end_day, *, reviews):
+def _read_period(path, start_day, end_day, *, reviews, receipt_fields=None):
     if not path.exists():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -49,7 +49,7 @@ def _read_period(path, start_day, end_day, *, reviews):
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             sql = """SELECT r.id, r.reserved, r.actual AS cost FROM requests r WHERE r.day BETWEEN ? AND ?"""
             if "request_details" in tables:
-                fields, join = routing_receipt_sql(db, tables)
+                fields, join = routing_receipt_sql(db, tables, only=receipt_fields)
                 sql = f"""SELECT r.id, r.reserved, r.actual AS cost, d.at, d.thread AS thread_id, d.batch_id,
                                 d.trigger, d.status, d.input_tokens, d.output_tokens, d.cache_reads,
                                 d.cache_writes, d.reasoning_tokens, d.ms, d.charge_source {fields}

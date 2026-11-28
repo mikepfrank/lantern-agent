@@ -138,6 +138,16 @@ class NativeProviderRouting(unittest.TestCase):
                 JOIN request_details d USING(id) ORDER BY d.rowid""").fetchall()
             recorded = db.execute("""SELECT t.route FROM request_details d
                 JOIN request_routes t ON t.request_id=d.id ORDER BY d.rowid""").fetchall()
+            context_rows = db.execute("""SELECT x.mode,x.request_kind,x.history_items,x.native_context_window,
+                    x.input_budget_tokens,x.output_budget_tokens FROM request_details d
+                JOIN request_context x ON x.request_id=d.id ORDER BY d.rowid""").fetchall()
+        self.assertEqual(len(context_rows), len(requests))
+        for (mode, kind, count, window, allowance, reserve), payload in zip(context_rows, requests):
+            self.assertEqual((mode, kind), ("compaction", "tool_enabled"))
+            self.assertGreater(count, 0)
+            self.assertEqual(reserve, payload["max_output_tokens"])
+            self.assertEqual(allowance, window - reserve if window is not None else None)
+        self.assertTrue(any(row[3] is not None for row in context_rows))
         self.assertGreater(rows[0][3], 0)
         admission_and_batch = [(tid, 1, "heartbeat", rows[0][3])] * 3 + [(tid, 2, "operator", rows[0][3])] * 4
         self.assertEqual([row[:4] for row in rows], admission_and_batch)

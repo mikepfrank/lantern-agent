@@ -19,7 +19,7 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Rolling context
 
-- [ ] **Before the trial,** verify that the deployed compaction version matches the baseline tag. Reconcile per-request instrumentation against billing receipts, including retries, failures and missing receipt coverage. Collect the compaction baseline before enabling rolling mode.
+- [ ] **After the measurement release goes live,** run `lantern context-costs --start-day YYYY-MM-DD --end-day YYYY-MM-DD --calls` and compare a sample of new request IDs with `lantern usage --day YYYY-MM-DD --calls`. Include tool continuations, retries and failures when observed. Check cache and cost coverage and the first natural compaction. Collect the baseline under ordinary use before enabling rolling mode. At the start of rolling development, tag the verified running compaction revision.
 - [ ] Count compactions over the measured observation interval and per 100 completed turns. Use request receipts to measure the compaction and subsequent turn costs, then compare with window shifts on matched work.
 - [ ] On the development branch, compare maximum-fit and batched scrolling on matched tasks with the same route and output reserve. Check the earliest event, complete tool-call/result pairs, room for large outputs and recovery after restart. Measure cache-read tokens as a share of input tokens, latency, retrieval accuracy and settled cost per completed turn.
 - [ ] Rehearse returning to the tagged compaction version with a copy of the trial history. Check existing references and a new turn. Record the result and cost comparison before deciding whether to merge.

@@ -50,6 +50,20 @@ class ToolRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(response["result"]["success"])
         self.assertEqual(json.loads(response["result"]["contentItems"][0]["text"]), {"best": "Qg7#"})
 
+    async def test_context_window_keeps_only_native_measurements_for_the_bound_thread(self):
+        seen = []
+        self.peer.on_context_window = lambda thread, window: seen.append((thread, window))
+        async def update(value, **extra):
+            await self.peer.handle({"method": "thread/tokenUsage/updated", "params": {
+                "threadId": "thread", "turnId": "turn", "tokenUsage": {"modelContextWindow": value}, **extra}})
+        await update(258400)
+        await update(True)
+        await update(None)
+        await update(258400, threadId=None)
+        self.peer.finished = True
+        await update(32000)
+        self.assertEqual(seen, [("thread", 258400), ("thread", None), ("thread", None)])
+
     async def test_completed_segments_have_clean_boundaries_and_keep_code(self):
         for phase, text in ((None, "\r\n\n  First. \t\n"), (None, "\n  \n"),
                             ("commentary", "Private progress."), (None, "\r\n    line()\n    next()\n"),

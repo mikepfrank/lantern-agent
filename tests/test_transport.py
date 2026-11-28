@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -7,14 +7,18 @@ import hashlib
 from http.client import HTTPConnection
 from io import BytesIO
 import json
+from pathlib import Path
 import socket
+import sqlite3
 from socketserver import _SocketWriter
+import tempfile
 from threading import Event
 import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+from lantern.budget import Budget
 from lantern.transport import MODEL, OpenRouterGateway, UpstreamStreamEnded, _open_upstream
 from lantern.image_ref import image_reference
 from lantern.chat_store import Event as RoomEvent
@@ -609,6 +613,34 @@ class TransportTests(unittest.TestCase):
                          ["throughput", "price", "throughput"])
         self.assertEqual([(call.args[0], call.kwargs["evidence"]["sort"]) for call in finish.call_args_list],
                          [(31, "throughput"), (32, "price")])
+
+    def test_each_admitted_attempt_links_wire_context_to_its_own_usage_receipt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = Budget(Path(folder) / "usage.sqlite", Decimal(".1"))
+            self.reserve.side_effect = lambda payload: ledger.reserve(payload, thread="room", batch_id=7)
+            with self.gateway("fastest", finish=ledger.finish) as gate:
+                user = {"role": "user", "content": "Analyze a position."}
+                self.assertEqual(200, self.request(gate, input=[user])[0])
+                history = [user, {"type": "function_call", "name": "chess", "call_id": "q1", "arguments": "{}"},
+                           {"type": "function_call_output", "call_id": "q1", "output": "safe result"}]
+                self.http_status = 429
+                self.stream = b'{"usage":{"cost":0.001}}'
+                self.assertEqual(429, self.request(gate, input=history)[0])
+                self.http_status = 200
+                self.stream = event("response.completed", response={"output": [], "usage": {"cost": 0.002}})
+                self.assertEqual(200, self.request(gate, input=history)[0])
+                self.assertEqual(200, self.request(gate, input=history, tools=[])[0])
+                self.observe.side_effect = RuntimeError("Local review failed.")
+                self.assertEqual(503, self.request(gate, input=history)[0])
+            with closing(sqlite3.connect(ledger.path)) as db:
+                rows = db.execute("""SELECT c.history_items, c.request_kind, c.oldest_fingerprint, r.actual
+                    FROM requests AS r JOIN request_context AS c ON c.request_id=r.id
+                    ORDER BY r.rowid""").fetchall()
+                self.assertEqual(len(rows), db.execute("SELECT count(*) FROM requests").fetchone()[0])
+            self.assertEqual([r[0] for r in rows], [1, 3, 3, 3, 3])
+            self.assertEqual([r[1] for r in rows], ["tool_enabled"] * 3 + ["tool_free", "tool_enabled"])
+            self.assertEqual(len({r[2] for r in rows}), 1)
+            self.assertEqual([r[3] for r in rows], [41_000, 1_000_000, 2_000_000, 2_000_000, 0])
 
     def test_unavailable_route_does_not_send_or_reserve(self):
         source = Mock(side_effect=[RuntimeError("private details"), "invalid", "cheapest"])

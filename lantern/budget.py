@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from .context_measurement import measure_context
 from .routing import ROUTES, safe_provider
 
 
@@ -15,6 +16,9 @@ MODEL_CONTEXT_TOKENS = 1_024_000
 HANDOFF_REMINDER_TOKENS = 180_000
 DAILY_USD = Decimal("10")
 TIMING_FIELDS = ("response_start_ms", "first_token_ms", "first_output_ms", "response_end_ms")
+CONTEXT_FIELDS = ("mode", "batch_size", "native_context_window", "input_budget_tokens", "output_budget_tokens",
+                  "history_items", "history_bytes", "history_tokens_estimate", "image_parts", "oldest_ref", "oldest_fingerprint",
+                  "evicted_items", "request_kind")
 REQUEST_OUTCOMES = ("usable", "empty_output", "timeout", "interrupted", "failed", "incomplete", "local", "superseded")
 
 
@@ -47,6 +51,7 @@ def routing_receipt_sql(db, tables, prefix="", *, only=None):
     for table, alias, names in (
         ("request_routes", "p", ("route",)),
         ("request_metrics", "m", ("dispatch_at", *TIMING_FIELDS, "provider", "reported_cost_usd", "request_outcome")),
+        ("request_context", "x", CONTEXT_FIELDS if only is not None else ()),
     ):
         wanted = [name for name in names if only is None or name in only]
         if not wanted or prefix + table not in tables:
@@ -104,6 +109,13 @@ class Budget:
                 db.execute("ALTER TABLE request_metrics ADD COLUMN first_token_ms INTEGER")
             if "request_outcome" not in columns:
                 db.execute("ALTER TABLE request_metrics ADD COLUMN request_outcome TEXT")
+            # Capture the context at admission, independent of whether the stream settles.
+            # Older receipts have no measurement and remain absent from this table.
+            db.execute("""CREATE TABLE IF NOT EXISTS request_context (
+                request_id TEXT PRIMARY KEY REFERENCES request_details(id), mode TEXT NOT NULL,
+                batch_size INTEGER, native_context_window INTEGER, input_budget_tokens INTEGER, output_budget_tokens INTEGER,
+                history_items INTEGER, history_bytes INTEGER, history_tokens_estimate INTEGER,
+                image_parts INTEGER, oldest_ref TEXT, oldest_fingerprint TEXT, evicted_items INTEGER, request_kind TEXT)""")
             db.execute("""CREATE TABLE IF NOT EXISTS handoff_events (
                 request_id TEXT PRIMARY KEY REFERENCES request_details(id), event TEXT NOT NULL)""")
 
@@ -128,7 +140,13 @@ class Budget:
                     reached_threshold = True
             return reached_threshold
 
-    def reserve(self, payload: dict, *, thread=None, batch_id=None, trigger=None) -> str:
+    def reserve(self, payload: dict, *, thread=None, batch_id=None, trigger=None, native_context_window=None,
+                compaction_in_progress=False) -> str:
+        # The worker supplies a batch ID for every admission from the managed room.
+        # Measure the prepared request before taking the shared budget writer lock.
+        context = (measure_context(payload, native_context_window=native_context_window,
+                                   compaction_in_progress=compaction_in_progress)
+                   if batch_id is not None else None)
         # Independent of token estimates: reserve for the model's full context
         # at the per-token price ceilings applied by the gateway.
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -145,6 +163,10 @@ class Budget:
             db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (request_id, day, self.reservation))
             db.execute("""INSERT INTO request_details(id,at,thread,batch_id,trigger,status)
                 VALUES (?,?,?,?,?,'pending')""", (request_id, now.isoformat(), thread, batch_id, trigger))
+            if context is not None:
+                db.execute(f"INSERT INTO request_context (request_id, {', '.join(CONTEXT_FIELDS)}) "
+                           f"VALUES (?, {', '.join('?' for _ in CONTEXT_FIELDS)})",
+                           (request_id, *(context[name] for name in CONTEXT_FIELDS)))
             # An absent sort in the prepared preferences selects default routing.
             # An explicit null, an unrecognized value or missing preferences are unknown.
             provider = payload.get("provider")
@@ -175,10 +197,9 @@ class Budget:
             updated = db.execute("""UPDATE request_details SET status=?,input_tokens=?,output_tokens=?,cache_reads=?,
                 cache_writes=?,reasoning_tokens=?,ms=?,charge_source=? WHERE id=? AND status='pending'""",
                        (status, *counters, ms, charge_source, request_id))
+            # Explicit OpenRouter charges (including zero) retain the provider's precision.
+            reported = str(cost) if cost is not None and charge_source == "openrouter" else None
             if updated.rowcount:
-                # A missing bill keeps its full reservation. Explicit OpenRouter
-                # charges (including zero) retain the returned decimal precision.
-                reported = str(cost) if cost is not None and charge_source == "openrouter" else None
                 timings = [evidence.get(key) for key in TIMING_FIELDS]
                 timings = [t if type(t) is int and 0 <= t < 2**63 else None for t in timings]
                 outcome = evidence.get("request_outcome")
@@ -189,6 +210,20 @@ class Budget:
                     db.execute("""INSERT INTO request_metrics(request_id, dispatch_at, response_start_ms,
                                   first_token_ms, first_output_ms, response_end_ms, provider, reported_cost_usd,
                                   request_outcome) VALUES(?,?,?,?,?,?,?,?,?)""", (request_id, *observations))
+            elif reported is not None:
+                # A delayed provider receipt can price an interrupted request. Leave the
+                # first terminal status, timing and token observations as they were.
+                prior = db.execute("SELECT reported_cost_usd FROM request_metrics WHERE request_id=?",
+                                   (request_id,)).fetchone()
+                if prior and prior[0] is not None and Decimal(prior[0]) != cost:
+                    # Different sub-nanodollar amounts can round to the same budget unit.
+                    raise ValueError("Conflicting OpenRouter settlement")
+                db.execute("UPDATE request_details SET charge_source='openrouter' WHERE id=? AND charge_source IS NULL",
+                           (request_id,))
+                db.execute("""INSERT INTO request_metrics(request_id, reported_cost_usd)
+                              SELECT id, ? FROM request_details WHERE id=? AND charge_source='openrouter'
+                              ON CONFLICT(request_id) DO UPDATE SET reported_cost_usd=excluded.reported_cost_usd
+                              WHERE request_metrics.reported_cost_usd IS NULL""", (reported, request_id))
             event = evidence.get("handoff_event")
             superseded = evidence.get("steer_acknowledged") or evidence.get("client_disconnected")
             if updated.rowcount and status == "completed" and not superseded and event in ("reminded", "tool_free"):

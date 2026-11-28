@@ -126,12 +126,13 @@ def _check_config(config: dict, model: str, provider: str, expected_url: str | N
 
 
 class _Peer:
-    def __init__(self, process, tools, dispatch, on_message=None, on_compaction=None):
+    def __init__(self, process, tools, dispatch, on_message=None, on_compaction=None, on_context_window=None):
         self.process = process
         self.tools = {tool["name"] for tool in tools}
         self.dispatch = dispatch
         self.on_message = on_message
         self.on_compaction = on_compaction
+        self.on_context_window = on_context_window
         self.seq = 0
         self.thread_id = None
         self.turn_id = None
@@ -218,6 +219,11 @@ class _Peer:
                 await self.send({"id": msg["id"], "error": {"code": -32601, "message": "Capability unavailable"}})
                 raise CodexError("Codex requested an unsupported host capability")
             await self.send({"id": msg["id"], "result": result})
+        elif method == "thread/tokenUsage/updated" and self.on_context_window is not None:
+            if self.thread_id and p.get("threadId") == self.thread_id and p.get("turnId") and not self.finished:
+                usage = p.get("tokenUsage")
+                window = usage.get("modelContextWindow") if isinstance(usage, dict) else None
+                self.on_context_window(self.thread_id, window if type(window) is int and 0 < window < 2**63 else None)
         elif method == "turn/started":
             self.set_turn(p["turn"]["id"])
         elif method == "turn/completed":
@@ -334,6 +340,7 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
                    on_thread: Callable[[str], None] | None = None,
                    on_message: Callable[[str, str], None] | None = None,
                    on_compaction: Callable[[str, str, str, int | None], None] | None = None,
+                   on_context_window: Callable[[str, int | None], None] | None = None,
                    take_input: Callable[[], SteeringInput | None] | None = None,
                    return_input: Callable[[tuple[int, ...]], None] | None = None,
                    capture_steer: Callable[[], int | None] | None = None,
@@ -348,6 +355,7 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
     visible reply block. TurnResult.text retains the complete joined transcript.
     on_compaction receives the thread ID, item ID, native lifecycle phase and
     timestamp in epoch milliseconds when available. A failed turn can end after a start.
+    on_context_window receives the bound thread's native model window from usage notifications.
     Tool dispatch is synchronous; handlers must keep their own work bounded.
     """
     if take_input is not None and return_input is None:
@@ -362,7 +370,7 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=MAX_FRAME,
     )
-    peer = _Peer(process, tools, dispatch, on_message, on_compaction)
+    peer = _Peer(process, tools, dispatch, on_message, on_compaction, on_context_window)
     try:
         async with asyncio.timeout(timeout):
             init = await peer.request("initialize", {

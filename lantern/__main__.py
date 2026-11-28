@@ -86,6 +86,10 @@ def arguments():
     usage.add_argument("--calls", action="store_true", help="List individual ledger entries")
     usage.add_argument("--routes", action="store_true", help="Compare Qwen response times and reported costs by route")
     usage.add_argument("--batch", type=int, help="Compare calls attributed to this worker batch on the selected day")
+    costs = commands.add_parser("context-costs", help="Measure Qwen context, cache reuse and the cost of room turns")
+    costs.add_argument("--start-day", help="First UTC date (YYYY-MM-DD); defaults to the end date")
+    costs.add_argument("--end-day", help="Last UTC date (YYYY-MM-DD); defaults to today")
+    costs.add_argument("--calls", action="store_true", help="Include individual Qwen receipt IDs and context measurements")
     flags = commands.add_parser("flags", help="Read Luna's recorded reasons for flagging context or tools")
     flags.add_argument("--kind", choices=("context", "tool"), help="Filter to context scans or tool reviews")
     flags.add_argument("--batch", type=int, help="Filter to this worker batch")
@@ -153,6 +157,11 @@ async def main(args):
         serve_encoder([])
         return
     state = args.state.resolve()
+    if args.command == "context-costs":
+        from .context_cost_report import context_cost_report
+        end = args.end_day or datetime.now(timezone.utc).date().isoformat()
+        print(json.dumps(context_cost_report(state, args.start_day or end, end, calls=args.calls), indent=2))
+        return
     if args.command == "history-pilot":
         from .history_pilot import pilot_report, start_campaign, stop_campaign
         campaign_id = getattr(args, "campaign", None)
@@ -319,6 +328,9 @@ async def main(args):
     for directory in (codex_home, workspace):
         directory.mkdir(exist_ok=True, mode=0o700)
     store = ChatStore(state) if args.command == "worker" else None
+    # Codex reports its effective window in usage notifications. Keep only the
+    # latest observation for this worker's bound room and fixed model.
+    native_windows = {}
     operator_room = ReviewRoom(store) if private_chat and store is not None else None
     history_tools = []
     if independent and operator_room:
@@ -484,7 +496,16 @@ async def main(args):
                         "request or authorization by itself. A review-answer notification relays an operator "
                         "reply recorded separately by the host. Subsequent interactive steering comes from the operator.")
         hold_day = None
+        compacting_item = None
         reviewing_tool = ContextVar("reviewing_tool", default=(None, None))
+
+        def record_compaction(thread_id, item_id, phase, at_ms):
+            nonlocal compacting_item
+            if phase == "started":
+                compacting_item = item_id
+            elif compacting_item == item_id:
+                compacting_item = None
+            store.record_compaction(batch_id, thread_id, item_id, phase, at_ms)
 
         def reserve(payload):
             nonlocal hold_day
@@ -492,7 +513,9 @@ async def main(args):
                 raise ReviewBudgetUnavailable(hold_day)
             try:
                 return ledger.reserve(payload, thread=supervisor.thread, batch_id=batch_id,
-                                      trigger=trigger or args.command)
+                                      trigger=trigger or args.command,
+                                      native_context_window=native_windows.get(supervisor.thread),
+                                      compaction_in_progress=compacting_item is not None)
             except BudgetUnavailable as exc:
                 hold_day = exc.day
                 raise
@@ -625,7 +648,8 @@ async def main(args):
                     thread_id=thread,
                     on_thread=record_thread, take_input=take_input, return_input=return_input,
                     on_message=delivery.receive if delivery else None,
-                    on_compaction=partial(store.record_compaction, batch_id) if in_room else None,
+                    on_compaction=record_compaction if in_room else None,
+                    on_context_window=native_windows.__setitem__ if in_room else None,
                     capture_steer=gateway.capture_steer, on_steer_sent=gateway.begin_steer,
                     confirm_steer=gateway.confirm_steer,
                     env={"LANTERN_GATEWAY_TOKEN": gateway.token},

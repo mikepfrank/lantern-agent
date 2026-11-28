@@ -49,7 +49,7 @@ class CompactionRegistryTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("LANTERN_TEST_CODEX") == "1", "requires native Codex")
     def test_automatic_compaction_updates_room_and_following_model_request(self):
-        calls, activity = [], []
+        calls, activity, admissions = [], [], []
         tool = {"name": "chess_analyze", "description": "Chess", "inputSchema": {"type": "object"}}
 
         @contextmanager
@@ -79,7 +79,11 @@ class CompactionRegistryTests(unittest.TestCase):
                     store.record_compaction(batch, thread_id, item_id, phase, at_ms)
                     activity.append(store.status()["compacting"])
 
-                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=lambda _: 1,
+                def reserve(payload):
+                    admissions.append((bool(payload["tools"]), store.status()["compacting"]))
+                    return len(admissions)
+
+                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=reserve,
                         settle=lambda *_: None, observe=lambda *_: None, unregistered=lambda *_: None,
                         resuming=bool(tid), latest_compaction=lambda: store.latest_compaction(tid)) as gate:
                     result = asyncio.run(run_turn(codex_bin=os.environ.get("LANTERN_CODEX_BIN") or shutil.which("codex"),
@@ -90,6 +94,7 @@ class CompactionRegistryTests(unittest.TestCase):
                 store.complete(batch, result.text)
 
             self.assertEqual([bool(call["tools"]) for call in calls], [True, False, True])
+            self.assertEqual(admissions, [(True, False), (False, True), (True, False)])
             self.assertEqual(activity, [True, False])
             notice, = [event for event in store.events() if event.role == "system"]
             self.assertIn("Context compaction completed", notice.text)

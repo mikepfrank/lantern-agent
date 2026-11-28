@@ -176,6 +176,14 @@ Timings start when the gateway dispatches the OpenRouter request, after local re
 
 New requests carry a batch ID in the persistent worker. Review calls also identify the tool under review where applicable. Older supervisor rows retain their token counts and costs. Older Qwen reservations retain their settlement amounts. Missing token counts and batch IDs are reported explicitly. Standalone CLI and calibration runs have no worker batch.
 
+### Measure context costs
+
+Run `lantern context-costs` for the current UTC day. Use `lantern context-costs --start-day YYYY-MM-DD --end-day YYYY-MM-DD --calls` to inspect an inclusive range. Each room request gets a context record when the gateway reserves its budget, so a tool continuation, retry or failed stream can be matched to its individual Qwen billing receipt. The report also shows historical receipts from before collection began, with unknown context fields.
+
+The cache percentage divides total reported cache-read tokens by total input tokens on the same requests. Coverage shows how many calls contributed. For turn costs, the report includes settled Qwen spend across successful, failed, interrupted and budget-deferred work, including calls across midnight. It divides by the number of successful room turns in the reporting interval. Where receipts are missing, it gives a lower bound. Natural compactions and the first finished turn after each live notice have separate cost breakdowns.
+
+The request detail includes the context window most recently reported by the running worker's native session for this room, the requested output reserve, and the remaining allowance for all input including instructions and tools. The window is unknown until the worker observes it. The history count covers the non-system and non-developer items in the prepared request. The text token estimate uses one token per four UTF-8 bytes of normalized JSON, rounded up. It is omitted for history containing images or encrypted reasoning. Provider input and cache counts come from receipts. The opening item's fingerprint and any recognized native or tool ID help track changes without copying conversation text into the ledger. Native compaction does not supply an exact count of evicted events.
+
 ## Verify the prototype
 
 ```sh

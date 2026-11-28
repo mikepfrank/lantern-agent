@@ -12,6 +12,57 @@ from lantern.usage_report import usage_report
 
 
 class BudgetTests(unittest.TestCase):
+    def test_context_is_durable_on_admission_and_legacy_receipts_remain_unknown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "usage.sqlite"
+            ledger = Budget(path, Decimal(".1"))
+            native_id = "msg_01234567-89ab-cdef-0123-456789abcdef"
+            payload = {"model": "qwen/qwen3.8-27b", "max_output_tokens": 32768, "tools": [],
+                       "input": [{"role": "user", "id": native_id,
+                                  "content": [{"type": "input_text", "text": "sensitive sample"}]}]}
+            # Start with an actual pre-instrumentation shape; opening it adds an empty table.
+            historical = ledger.reserve({})
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("DROP TABLE request_context")
+                self.assertEqual(("", ""), routing_receipt_sql(db, set(), only={"mode"}))
+            ledger = Budget(path, Decimal(".1"))
+            outside_room = ledger.reserve(payload)
+            attempt = ledger.reserve(payload, thread="room", batch_id=4, native_context_window=258400,
+                                     compaction_in_progress=True)
+            ledger.finish(attempt, None, status="interrupted", evidence={"request_outcome": "timeout"},
+                          ms=100, charge_source=None)
+            retry = Budget(path, Decimal(".1")).reserve(payload, thread="room", batch_id=4)
+            with closing(sqlite3.connect(path)) as db:
+                fields, joins = routing_receipt_sql(db, {"request_context"}, only={"mode", "request_kind"})
+                rows = db.execute(f"SELECT d.id, d.status {fields} FROM request_details d {joins}")
+                self.assertEqual({key: tuple(data) for key, *data in rows}, {
+                    historical: ("pending", None, None), outside_room: ("pending", None, None),
+                    attempt: ("interrupted", "compaction", "native_compaction"),
+                    retry: ("pending", "compaction", "tool_free"),
+                })
+                self.assertEqual((258400, 225632, 32768), db.execute("""SELECT native_context_window,
+                    input_budget_tokens,output_budget_tokens FROM request_context WHERE request_id=?""",
+                    (attempt,)).fetchone())
+                self.assertEqual((None, "native:" + native_id), db.execute(
+                    "SELECT native_context_window,oldest_ref FROM request_context WHERE request_id=?", (retry,)).fetchone())
+                self.assertNotIn("sensitive sample", str(db.execute("SELECT * FROM request_context").fetchall()))
+                self.assertEqual(("", ""), routing_receipt_sql(db, {"request_context"}))
+
+    def test_delayed_zero_receipt_keeps_missing_counters_and_original_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "usage.sqlite"
+            ledger = Budget(path, Decimal(".1"))
+            attempt = ledger.reserve({})
+            ledger.finish(attempt, None, status="interrupted", evidence={"request_outcome": "timeout"},
+                          ms=100, charge_source=None)
+            ledger.finish(attempt, Decimal("0"), status="completed", evidence={"cache_reads": 9},
+                          ms=50, charge_source="openrouter")
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual((0, "0", "openrouter", "interrupted", "timeout", 100, None), db.execute("""
+                    SELECT r.actual,m.reported_cost_usd,d.charge_source,d.status,m.request_outcome,d.ms,d.cache_reads
+                    FROM requests r JOIN request_details d USING(id) JOIN request_metrics m ON m.request_id=r.id
+                    WHERE r.id=?""", (attempt,)).fetchone())
+
     def test_request_outcome_survives_late_billing_and_legacy_migration(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "usage.sqlite"
@@ -69,6 +120,10 @@ class BudgetTests(unittest.TestCase):
             # A duplicate finalization cannot replace the first stream measurements.
             ledger.finish(billed, Decimal("0.0010000004"), status="completed", evidence={**evidence, "response_end_ms": 1},
                           ms=1, charge_source="openrouter")
+            # Different provider amounts can round up to the same nanodollar in the budget ledger.
+            with self.assertRaisesRegex(ValueError, "[Cc]onflicting"):
+                ledger.finish(billed, Decimal("0.0010000009"), status="completed", evidence={},
+                              ms=1, charge_source="openrouter")
             with closing(sqlite3.connect(path)) as db:
                 day, = db.execute("SELECT day FROM requests WHERE id=?", (billed,)).fetchone()
                 self.assertEqual(db.execute("SELECT actual FROM requests WHERE id=?", (held,)).fetchone(), (None,))
