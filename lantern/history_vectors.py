@@ -170,6 +170,10 @@ def search_passages(directory, thread, query, passages, limit=8, *, embedder=Non
                 match = {k: passage[k] for k in ("ref", "offset", "at", "source", "author", "tool", "turn",
                                                  "recorded_at", "provenance")
                          if passage.get(k) is not None}
+                if passage.get("source") == "file_grant":
+                    for field in ("grant_id", "filenames", "mode", "decided_at", "revoked_at", "status", "receipt_ref"):
+                        if field in passage:
+                            match[field] = passage[field]
                 match.update(length=len(passage["text"]), excerpt=passage["text"][:_EXCERPT],
                              score=max(-1.0, min(1.0, score)))
                 best.append(match)

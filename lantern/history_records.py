@@ -2,11 +2,13 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 
 from .compaction_annotations import annotation_text
 from .history_calls import call_event_stream
+from .history_file_grants import GRANT_RECORDS, prepare_file_grants
 
 
 def utc_stamp(value):
@@ -21,6 +23,8 @@ def record_metadata(row):
     metadata = {k: row[k] for k in ("ref", "at", "source", "author", "turn", "tool") if row[k] is not None}
     if row["recorded_at"] is not None:
         metadata.update(provenance="retrospective_checkpoint_annotation", recorded_at=row["recorded_at"])
+    if row["source"] == "file_grant":
+        metadata.update(json.loads(row["grant_evidence"]))
     return metadata
 
 
@@ -112,7 +116,7 @@ _ANNOTATIONS = """SELECT 'annotation:' || a.id,stamp(a.occurred_at),'service','s
 
 
 @contextmanager
-def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999"):
+def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999", include_file_grants=False):
     state = Path(state)
     chat = state / "chat.sqlite"
     # Check the room before opening or populating a private index.
@@ -178,5 +182,9 @@ def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999"):
             db.create_function("annotation_text", 1, annotation_text, deterministic=True)
             db.create_function("annotation_cutoff", 0, lambda: annotation_cutoff, deterministic=True)
             records += " UNION ALL " + _ANNOTATIONS
+        if include_file_grants and (state / "file-imports.sqlite").is_file():
+            _attach(db, state / "file-imports.sqlite", "file_imports")
+            prepare_file_grants(db, annotation_cutoff, have_native=_CALLS in sources)
+            records = f"SELECT *,NULL AS grant_evidence FROM ({records}) UNION ALL " + GRANT_RECORDS
         db.execute("CREATE TEMP VIEW history AS " + records)
         yield db, warnings

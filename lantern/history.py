@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from . import history_shadow
 from .history_records import history_records, record_metadata, utc_stamp
-from .history_selection import MAX_PASSAGE, candidate_passages, mark_passage
+from .history_selection import MAX_PASSAGE, approved_file_import_passages, candidate_passages, mark_passage
 from .history_vectors import SemanticUnavailable, search_passages
 from .local_time import CENTRAL_ZONE
 
@@ -57,9 +57,12 @@ CURATED_HISTORY_TOOLS = [
           "hosted comparison, selected passages may also go to OpenAI. Keep private archive quotations out.", {
               "ref": _REF, "offset": _integer(0, 2**31-1), "length": _integer(1, MAX_PASSAGE)}, ["ref"]),
     _tool("history_semantic_search", "Find related passages among selected memories and important receipts. "
-          "Open a match with history_open to verify the original. During the operator's hosted comparison, "
-          "OpenAI also receives the query. Use history_search for private archive quotations or exact lookup.", {
+          "Open a match with history_open to verify the original. During the hosted comparison, OpenAI also "
+          "receives unfiltered queries. Use history_search for private archive quotations or exact lookup.", {
               "query": {"type": "string", "minLength": 1, "maxLength": 512},
+              "filter": {"type": "string", "enum": ["approved_file_imports"], "maxLength": 21,
+                         "description": "Search local operator-approved file imports, one result per grant. "
+                         "Use this to check which files were approved and whether permission was once or standing."},
               "since": _DATE, "until": _DATE, "limit": _integer(1, 20)}, ["query"]),
 ]
 
@@ -227,8 +230,13 @@ def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None,
             since = _date_bound(arguments["since"], False) if "since" in arguments else ""
             if since > until:
                 raise _BadLookup("since must be on or before until.")
-        with history_records(state, thread, index_dir, annotation_cutoff=min(through, until)) as (db, warnings):
-            if name == "history_semantic_search":
+        filtered = arguments.get("filter") == "approved_file_imports"
+        open_grant = name == "history_open" and arguments["ref"].startswith("file-grant:")
+        with history_records(state, thread, index_dir, annotation_cutoff=min(through, until),
+                             include_file_grants=filtered or open_grant) as (db, warnings):
+            if filtered:
+                passages = list(approved_file_import_passages(db, since, min(through, until)))
+            elif name == "history_semantic_search":
                 passages = list(candidate_passages(db, thread, through, since=since, until=until,
                                                    include_messages=include_messages))
             else:
@@ -242,7 +250,7 @@ def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None,
         directory = Path(index_dir) if index_dir is not None else Path(state) / "history-index"
         query, limit = arguments["query"], arguments.get("limit", 8)
         ticket = None
-        if cutoff is None and index_dir is None and not include_messages:
+        if not filtered and cutoff is None and index_dir is None and not include_messages:
             ticket = history_shadow.start_comparison(state, thread, query, passages, limit, call_id=call_id)
         if ticket is None:
             result = search_passages(directory, thread, query, passages, limit)
@@ -260,6 +268,8 @@ def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None,
                                           for m in paired]}
             finally:
                 history_shadow.finish_comparison(ticket, comparison, perf_counter() - started)
+        if filtered:
+            result["semantic"].update(filter="approved_file_imports", comparison="local_only")
         return {"notice": NOTICE, "warnings": warnings, **result}
     except (_BadLookup, SemanticUnavailable) as exc:
         return {"notice": NOTICE, "error": str(exc)}
