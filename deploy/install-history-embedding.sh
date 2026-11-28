@@ -35,4 +35,12 @@ systemctl daemon-reload
 systemctl enable --now "$unit.socket"
 systemctl try-restart "$unit.service"
 systemctl is-active --quiet "$unit.socket"
-printf 'Encoder socket active. Selected encoder release %s.\n' "$revision"
+sudo -u lantern /usr/bin/python3.12 -I - "$release/lantern.pyz" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from lantern.history_encoder_client import SocketEncoder
+
+SocketEncoder("/run/lantern-history-embedding.sock").encode(["Encoder readiness check."])
+PY
+printf 'Worker account verified a local embedding from release %s.\n' "$revision"

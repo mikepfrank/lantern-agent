@@ -47,22 +47,28 @@ The local CPU encoder supplies Lantern's semantic search results. The optional c
 From the reviewed source on the host, stage the model and tokenizer from the same revision. The AVX2 export is for x86-64 CPUs with AVX2. Download `onnx/model_quint8_avx2.onnx` and `tokenizer.json` into the staging directory. [Pinned upstream files](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/tree/1110a243fdf4706b3f48f1d95db1a4f5529b4d41)
 
 ```sh
+(
+set -e
 printf '%s  %s\n' \
     b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21 model_quint8_avx2.onnx \
     be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037 tokenizer.json | sha256sum --check
 sudo install -d -o root -g root -m 0755 /opt/lantern/runtime/history-minilm
 sudo install -o root -g root -m 0644 model_quint8_avx2.onnx /opt/lantern/runtime/history-minilm/model.onnx
 sudo install -o root -g root -m 0644 tokenizer.json /opt/lantern/runtime/history-minilm/
-sudo /usr/bin/python3.12 -m venv /opt/lantern/runtime/history-venv
-sudo /opt/lantern/runtime/history-venv/bin/python -I -m pip install --only-binary=:all: \
+sudo bash -eu <<'SH'
+umask 022
+/usr/bin/python3.12 -m venv /opt/lantern/runtime/history-venv
+/opt/lantern/runtime/history-venv/bin/python -I -m pip install --only-binary=:all: \
     'onnxruntime==1.30.0' 'numpy==2.3.0' 'tokenizers==0.22.2'
+SH
 sudo bash deploy/install-history-embedding.sh FULL_GIT_REVISION
 sudo systemctl is-active lantern-history-embedding.socket
 sudo install -d -m 0755 /etc/systemd/system/lantern-chat.service.d
 sudo install -m 0644 deploy/lantern-history-local.conf /etc/systemd/system/lantern-chat.service.d/
+)
 ```
 
-The encoder installer stages the reviewed application archive in `/opt/lantern/releases/FULL_GIT_REVISION/` and pins that exact path for the service. It starts the socket and restarts an already running encoder, so use an idle boundary for upgrades. Socket activation starts the encoder at the first connection and keeps the loaded model available between queries. The separate service runs under a temporary system account with fixed CPU settings, read-only model and release files, private networking and Unix-domain sockets. It receives no room state or provider credentials. The worker uses its existing Python and performs ranking and caching in private room state. The local drop-in registers the curated tools and connects the worker to `/run/lantern-history-embedding.sock`.
+The encoder installer stages the reviewed application archive in `/opt/lantern/releases/FULL_GIT_REVISION/` and pins that exact path for the service. It starts the socket and restarts an already running encoder, so use an idle boundary for upgrades. Before reporting success it requests a synthetic embedding through the socket as the worker account. That first connection starts the encoder, which keeps the model loaded between queries. The service runs under a temporary system account with fixed CPU settings, read-only model and release files, private networking and Unix-domain sockets. The worker keeps room state, credentials, ranking and vector caching in its existing process. The local drop-in registers the curated tools and connects the worker to `/run/lantern-history-embedding.sock`.
 
 After a semantic lookup, check the selected encoder and worker revisions separately. The encoder's argument list gives its actual immutable archive. The socket status also works before its first lookup.
 
