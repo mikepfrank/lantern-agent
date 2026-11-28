@@ -46,6 +46,35 @@ def _visible_text(row):
     return text
 
 
+def _member_ranges(text, include, *, join_adjacent=False):
+    """Locate selected members in a validated JSON object, preserving their original spelling."""
+    decoder = json.JSONDecoder()
+    pos = text.index("{") + 1
+    ranges = []
+    all_included = True
+    previous_included = False
+    while True:
+        while text[pos] in " \t\r\n,":
+            pos += 1
+        if text[pos] == "}":
+            break
+        start = pos
+        key, pos = decoder.raw_decode(text, pos)
+        while text[pos] in " \t\r\n:":
+            pos += 1
+        value, pos = decoder.raw_decode(text, pos)
+        included = include(key, value)
+        if included:
+            if join_adjacent and previous_included:
+                ranges[-1] = (ranges[-1][0], pos)
+            else:
+                ranges.append((start, pos))
+        else:
+            all_included = False
+        previous_included = included
+    return [(0, len(text))] if all_included else ranges
+
+
 def _result_ranges(row, text, manual):
     """Return character ranges in the original JSON; never rebuild or paraphrase a receipt."""
     try:
@@ -57,25 +86,7 @@ def _result_ranges(row, text, manual):
     if receipt.get("error"):
         # A tool may put output alongside its error. Only include top-level diagnostic
         # fields in that case. Escaped quotes and repeated values retain their true offsets.
-        decoder = json.JSONDecoder()
-        pos = text.index("{") + 1
-        ranges = []
-        only_diagnostics = True
-        while True:
-            while text[pos] in " \t\r\n,":
-                pos += 1
-            if text[pos] == "}":
-                break
-            start = pos
-            key, pos = decoder.raw_decode(text, pos)
-            while text[pos] in " \t\r\n:":
-                pos += 1
-            value, pos = decoder.raw_decode(text, pos)
-            if key in _DIAGNOSTICS and isinstance(value, (str, int)):
-                ranges.append((start, pos))
-            else:
-                only_diagnostics = False
-        return [(0, len(text))] if only_diagnostics else ranges
+        return _member_ranges(text, lambda key, value: key in _DIAGNOSTICS and isinstance(value, (str, int)))
     if row["tool"] == "coding_run" and (receipt.get("exit_code") or receipt.get("timed_out")):
         # History already removes the program's output, retaining only its status.
         return [(0, len(text))]
@@ -83,6 +94,11 @@ def _result_ranges(row, text, manual):
         # Unfiltered status listings are snapshots that repeat many older grants.
         if "recent_requests" in receipt and not manual:
             return []
+        # A scoped status can repeat up to 25 earlier deliveries. Keep adjacent
+        # fields of the current decision together and cite each historical delivery at source.
+        if (not manual and row["tool"] in ("file_import_status", "repository_clone_status")
+                and "receipts" in receipt):
+            return _member_ranges(text, lambda key, value: key != "receipts", join_adjacent=True)
         return [(0, len(text))]
     if manual and row["tool"] not in _EXACT_RESULTS:
         return [(0, len(text))]
@@ -161,15 +177,33 @@ def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", 
     db.execute("DELETE FROM selected_refs")
     db.executemany("INSERT INTO selected_refs VALUES(?)", ((ref,) for ref in marked))
     grant_params = ",".join("?" for _ in _GRANTS)
+    through = min(cutoff, until)
     automatic = f"""source='ruling'
-        OR (source='result' AND (tool IN ({grant_params}) OR tool='coding_run' OR instr(text,'"error"')>0))"""
+        OR (source='result' AND (tool IN ({grant_params}) OR tool='coding_run' OR instr(text,'"error"')>0))
+        OR (source IN ('operator','service') AND seq IN (
+            SELECT command_event_id FROM releases UNION ALL SELECT source_event_id FROM releases
+            UNION ALL SELECT receipt_event_id FROM releases))"""
+    # Older snapshots can predate operator questions. A final action notice has no stored
+    # event ID, so match its entire room text to the adjudicated decision and reason.
+    if db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='operator_reviews'").fetchone():
+        automatic += """ OR (source='service' AND seq IN (
+            SELECT e.id FROM chat.operator_reviews q JOIN chat.events e ON e.role='system' AND e.id>q.wake_id
+            AND e.text='Review #' || q.id || '. Opus ' ||
+                CASE q.final_decision WHEN 'allow' THEN 'allowed' WHEN 'deny' THEN 'denied' END ||
+                ' the proposed action.' || char(10) || q.final_reason
+            WHERE q.thread=(SELECT thread_id FROM chat.room WHERE id=1)
+            AND q.status='answered' AND q.final_decision IN ('allow','deny')))"""
     if include_messages:
+        # A notification can be the outcome of a turn with no final reply.
         automatic += """ OR source='operator' OR (source='lantern' AND seq IN (
-            SELECT outcome FROM chat.batches WHERE outcome IS NOT NULL))"""
-    sql = f"""SELECT h.*, ({automatic}) AS auto_candidate FROM history h
+            SELECT b.outcome FROM chat.batches b WHERE b.status='complete' AND b.outcome IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM chat.notifications n WHERE n.event_id=b.outcome)))"""
+    sql = f"""WITH releases AS (SELECT command_event_id,source_event_id,receipt_event_id
+        FROM chat.operator_concern_releases WHERE thread=? AND stamp(released_at)<=?)
+        SELECT h.*, ({automatic}) AS auto_candidate FROM history h
         WHERE at BETWEEN ? AND ? AND (auto_candidate OR ref IN (SELECT ref FROM selected_refs))
         ORDER BY at,kind,seq,ref"""
-    for row in db.execute(sql, (*sorted(_GRANTS), since, min(cutoff, until))):
+    for row in db.execute(sql, (thread, through, *sorted(_GRANTS), since, through)):
         spans = set()
         if row["auto_candidate"]:
             for a, b in _eligible_ranges(row, manual=False):

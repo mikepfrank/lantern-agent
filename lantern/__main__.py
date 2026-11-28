@@ -389,6 +389,8 @@ async def main(args):
         if "history_mark" in history_names:
             context += (
                 "\n\nUse history_mark with an original ref, offset and length to remember a useful passage. "
+                "On a later turn you can mark the conclusion of a delivered report. Keep archive excerpts "
+                "out of your selections. Your workspace notes remain available for your own summaries. "
                 "Use history_semantic_search for a paraphrased question about marked passages, rulings, "
                 "denials, grants or errors. Follow each promising match with history_open and check what "
                 "happened afterward. A missing semantic match can still be found with exact history_search."

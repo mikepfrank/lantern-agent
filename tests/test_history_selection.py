@@ -92,6 +92,22 @@ class HistorySelectionTests(unittest.TestCase):
                               [p["ref"] for p in narrow] + [f"room:{self.message}", f"room:{self.final}"])
         self.assertIn("error", self.mark("result:secret"))
 
+    def test_final_conclusion_can_be_marked_and_notification_only_turn_is_not_a_report(self):
+        self.store.submit("Please check again.")
+        next_turn = self.store.claim().id
+        notification = self.store.notify(next_turn, "Still checking.", "notify-1")
+        self.assertEqual(self.store.complete(next_turn, ""), notification)
+        room_ref = f"room:{self.final}"
+        self.assertFalse(self.candidates())
+        broad_refs = {p["ref"] for p in self.candidates(broad=True)}
+        self.assertIn(room_ref, broad_refs)
+        self.assertNotIn(f"room:{notification}", broad_refs)
+        self.assertNotIn(f"room:{self.interim}", broad_refs)
+        self.assertTrue(self.mark(room_ref, offset=4, length=15)["marked"])
+        selected, = self.candidates()
+        self.assertEqual((selected["ref"], selected["text"], selected["author"]),
+                         (room_ref, "original source", "lantern"))
+
     def test_exact_only_and_safe_diagnostic_spans_use_original_offsets(self):
         for tool in ("budget_status", "provider_stats", "chess_analyze", "read_web_page"):
             self.fixture_receipt(tool, tool, {"body": 'quoted "error" inside ordinary data'})
