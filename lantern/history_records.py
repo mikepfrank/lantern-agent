@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 
+from .compaction_annotations import annotation_text
 from .history_calls import call_event_stream
 
 
@@ -14,6 +15,13 @@ def utc_stamp(value):
     if instant.tzinfo is None:
         instant = instant.replace(tzinfo=timezone.utc)
     return instant.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def record_metadata(row):
+    metadata = {k: row[k] for k in ("ref", "at", "source", "author", "turn", "tool") if row[k] is not None}
+    if row["recorded_at"] is not None:
+        metadata.update(provenance="retrospective_checkpoint_annotation", recorded_at=row["recorded_at"])
+    return metadata
 
 
 def _attach(db, path, alias):
@@ -62,13 +70,14 @@ def _refresh_calls(db, state, thread):
 _ROOM = """SELECT 'room:' || e.id AS ref, stamp(e.at) AS at,
     CASE WHEN e.role='system' THEN 'service' ELSE e.role END AS source,
     CASE WHEN e.role='system' THEN 'service' ELSE e.role END AS author, NULL AS tool, e.text AS text,
-    COALESCE(i.batch_id,b.id,rb.batch_id,n.batch_id) AS turn,
+    COALESCE(i.batch_id,b.id,rb.batch_id,n.batch_id,compact.batch_id) AS turn,
     n.call_id AS call_id, 0 AS kind, e.id AS seq,
     release.concern_id AS release_id, release.released_at AS release_at
     FROM chat.events e LEFT JOIN chat.inbox i ON i.event_id=e.id
     LEFT JOIN chat.batches b ON b.outcome=e.id
     LEFT JOIN chat.reply_blocks rb ON rb.event_id=e.id
     LEFT JOIN chat.notifications n ON n.event_id=e.id
+    LEFT JOIN room_compactions compact ON compact.event_id=e.id
     LEFT JOIN chat.operator_concern_releases release ON
         (release.command_event_id=e.id OR release.receipt_event_id=e.id) AND
         release.thread=(SELECT thread_id FROM chat.room WHERE id=1)
@@ -96,9 +105,14 @@ _CALLS = """SELECT n.ref,n.at,n.source,CASE n.source WHEN 'call' THEN 'lantern' 
     LEFT JOIN native_turn_links group_links ON group_links.native_turn=n.native_turn
     WHERE (SELECT thread FROM checkpoint WHERE id=1)=(SELECT thread_id FROM chat.room WHERE id=1)"""
 
+_ANNOTATIONS = """SELECT 'annotation:' || a.id,stamp(a.occurred_at),'service','service',NULL,
+    annotation_text(a.occurred_at),NULL,NULL,3,a.id,NULL,NULL,stamp(a.recorded_at)
+    FROM chat.compaction_annotations a WHERE a.thread_id=(SELECT thread_id FROM chat.room WHERE id=1)
+    AND stamp(a.recorded_at)<=annotation_cutoff()"""
+
 
 @contextmanager
-def history_records(state, thread, index_dir=None):
+def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999"):
     state = Path(state)
     chat = state / "chat.sqlite"
     # Check the room before opening or populating a private index.
@@ -126,6 +140,13 @@ def history_records(state, thread, index_dir=None):
         db.execute("BEGIN")
         if db.execute("SELECT thread_id FROM chat.room WHERE id=1").fetchone()[0] != thread:
             raise ValueError("The private room changed during lookup. Retry in the current room.")
+        # Allow exact lookup on read-only room snapshots from before Service recorded compactions.
+        has_compactions = db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='compaction_items'").fetchone()
+        if has_compactions:
+            db.execute("""CREATE TEMP VIEW room_compactions AS SELECT event_id,batch_id FROM chat.compaction_items
+                WHERE thread_id=(SELECT thread_id FROM chat.room WHERE id=1) AND event_id IS NOT NULL""")
+        else:
+            db.execute("CREATE TEMP VIEW room_compactions(event_id,batch_id) AS SELECT NULL,NULL WHERE 0")
         links = ["SELECT call_id,batch_id FROM chat.notifications"]
         if (state / "supervision.sqlite").is_file():
             _attach(db, state / "supervision.sqlite", "supervision")
@@ -151,5 +172,11 @@ def history_records(state, thread, index_dir=None):
                 UNION ALL SELECT m.native_turn,r.batch_id FROM message_anchors m
                     JOIN chat.reply_blocks r ON r.item_id=m.item_id)
                 WHERE native_turn IS NOT NULL GROUP BY native_turn HAVING count(DISTINCT turn)=1""")
-        db.execute("CREATE TEMP VIEW history AS " + " UNION ALL ".join(sources))
+        originals = " UNION ALL ".join(sources)
+        records = f"SELECT *,NULL AS recorded_at FROM ({originals})"
+        if db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='compaction_annotations'").fetchone():
+            db.create_function("annotation_text", 1, annotation_text, deterministic=True)
+            db.create_function("annotation_cutoff", 0, lambda: annotation_cutoff, deterministic=True)
+            records += " UNION ALL " + _ANNOTATIONS
+        db.execute("CREATE TEMP VIEW history AS " + records)
         yield db, warnings

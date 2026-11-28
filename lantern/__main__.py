@@ -114,6 +114,11 @@ def arguments():
     send.add_argument("--id", help="Optional stable ID for retrying the same submission")
     history = commands.add_parser("history", help="Print recent conversation events as JSON")
     history.add_argument("--limit", type=int, default=30)
+    annotations = commands.add_parser("compaction-annotations", help="Preview or record historical compaction markers")
+    action = annotations.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="Preview placements (default)")
+    action.add_argument("--apply", action="store_true", help="Save the historical markers and their cutoff")
+    annotations.add_argument("--before", help="Exclusive cutoff as an ISO timestamp with timezone")
     commands.add_parser("status", help="Read worker, queue, and active turn status")
     logs = commands.add_parser("logs", help="Read the same bounded harness diagnostics available to Lantern")
     logs.add_argument("--limit", type=int, default=10)
@@ -134,6 +139,10 @@ def arguments():
 
 async def main(args):
     state = args.state.resolve()
+    if args.command == "compaction-annotations":
+        from .compaction_annotations import import_compaction_annotations
+        print(json.dumps(import_compaction_annotations(state, apply=args.apply, before=args.before), indent=2))
+        return
     if args.command == "reviewer-pilot":
         from .shadow_pilot import ShadowPilot, run_shadow
         from .shadow_vendor import call_sonnet
@@ -554,8 +563,10 @@ async def main(args):
             return for_tool(name, cid, supervisor.dispatch, cid, name, arguments, partial(execute, cid))
 
         delivery = RoomReplyDelivery(on_message) if on_message is not None else None
+        in_room = store is not None and batch_id is not None
         gateway = OpenRouterGateway(key, route=route, route_source=route_source, tools=tools, reserve=reserve,
                                     on_response_messages=delivery.confirm if delivery else None,
+                                    latest_compaction=(lambda: store.latest_compaction(supervisor.thread)) if in_room else None,
                                     image_by_digest=store.image_data_by_digest if store is not None else None,
                                     page_image_loader=(lambda image_id, cid: store.page_image_data(
                                         image_id, cid, thread_id=supervisor.thread)) if store is not None else None,
@@ -582,6 +593,7 @@ async def main(args):
                     thread_id=thread,
                     on_thread=record_thread, take_input=take_input, return_input=return_input,
                     on_message=delivery.receive if delivery else None,
+                    on_compaction=partial(store.record_compaction, batch_id) if in_room else None,
                     capture_steer=gateway.capture_steer, on_steer_sent=gateway.begin_steer,
                     confirm_steer=gateway.confirm_steer,
                     env={"LANTERN_GATEWAY_TOKEN": gateway.token},

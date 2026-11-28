@@ -157,7 +157,8 @@ def search_passages(directory, thread, query, passages, limit=8, *, embedder=Non
                 score = math.fsum(q * v for q, v in zip(target, values))
                 if not math.isfinite(score):
                     raise SemanticUnavailable("The local vector cache contains an invalid vector. Rebuild that cache.")
-                match = {k: passage[k] for k in ("ref", "offset", "at", "source", "author", "tool", "turn")
+                match = {k: passage[k] for k in ("ref", "offset", "at", "source", "author", "tool", "turn",
+                                                 "recorded_at", "provenance")
                          if passage.get(k) is not None}
                 match.update(length=len(passage["text"]), excerpt=passage["text"][:_EXCERPT],
                              score=max(-1.0, min(1.0, score)))

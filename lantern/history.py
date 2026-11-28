@@ -6,7 +6,7 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from .history_records import history_records, utc_stamp
+from .history_records import history_records, record_metadata, utc_stamp
 from .history_selection import MAX_PASSAGE, candidate_passages, mark_passage
 from .history_vectors import SemanticUnavailable, search_passages
 from .local_time import CENTRAL_ZONE
@@ -98,10 +98,6 @@ def _date_bound(value, end):
         raise _BadLookup("Use a Central calendar date (YYYY-MM-DD) or an ISO timestamp with an explicit timezone.") from None
 
 
-def _metadata(row):
-    return {k: row[k] for k in ("ref", "at", "source", "author", "turn", "tool") if row[k] is not None}
-
-
 def _find(db, ref, cutoff):
     row = db.execute("SELECT * FROM history WHERE ref=? AND at<=?", (ref, cutoff)).fetchone()
     if row is None:
@@ -167,7 +163,7 @@ def _search(db, args, cutoff):
             match = patterns[0].search(body)
             pos = match.start() if match else 0
         offset = max(0, pos - 40)
-        results.append({**_metadata(row), "excerpt": body[offset:offset + EXCERPT], "offset": offset})
+        results.append({**record_metadata(row), "excerpt": body[offset:offset + EXCERPT], "offset": offset})
     return {"matches": results, "next_cursor": rows[limit-1]["ref"] if len(rows) > limit else None}
 
 
@@ -176,7 +172,7 @@ def _passage(db, row, start, length, cutoff):
     if start > len(body):
         raise _BadLookup(f"The requested offset exceeds this item's {len(body)} characters.")
     end = min(len(body), start + length)
-    item = {**_metadata(row), "text": body[start:end], "offset": start, "length": len(body),
+    item = {**record_metadata(row), "text": body[start:end], "offset": start, "length": len(body),
             "next_offset": end if end < len(body) else None}
     conditions = []
     params = []
@@ -222,12 +218,12 @@ def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None,
         through = utc_stamp(cutoff) if cutoff is not None else "9999"
         if name == "history_mark" and cutoff is not None:
             raise _BadLookup("Historical replay is read-only. Select passages in the current room.")
+        until = _date_bound(arguments["until"], True) if "until" in arguments else "9999"
         if name == "history_semantic_search":
             since = _date_bound(arguments["since"], False) if "since" in arguments else ""
-            until = _date_bound(arguments["until"], True) if "until" in arguments else "9999"
             if since > until:
                 raise _BadLookup("since must be on or before until.")
-        with history_records(state, thread, index_dir) as (db, warnings):
+        with history_records(state, thread, index_dir, annotation_cutoff=min(through, until)) as (db, warnings):
             if name == "history_semantic_search":
                 passages = list(candidate_passages(db, thread, through, since=since, until=until,
                                                    include_messages=include_messages))

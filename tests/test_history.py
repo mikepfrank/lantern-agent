@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from lantern.chat_store import ChatStore
+from lantern.compaction_annotations import ANNOTATIONS_SCHEMA
 from lantern.history import PAGE, history_tool
 from lantern.supervision import Supervisor
 from test_history_calls import call, record, result
@@ -104,6 +105,66 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual((original["author"], original["text"]), ("operator", messages[0]))
         self.assertEqual(ranked["semantic"]["new_vectors"], len(messages))
         self.assertEqual(self.tool("history_semantic_search", query)["semantic"]["new_vectors"], 0)
+
+    def test_compaction_service_event_is_discoverable_by_its_room_turn(self):
+        self.store.submit("Continue.")
+        batch = self.store.claim()
+        self.store.record_compaction(batch.id, self.thread, "compact-1", "started")
+        self.assertFalse(self.tool("history_search", {"source": "service", "turn": batch.id})["matches"])
+        event_id = self.store.record_compaction(batch.id, self.thread, "compact-1", "completed")
+        match, = self.tool("history_search", {"query": "compaction", "source": "service", "turn": batch.id})["matches"]
+        self.assertEqual(match["ref"], f"room:{event_id}")
+        item = self.tool("history_open", {"ref": match["ref"]})["item"]
+        event = self.store.latest_compaction(self.thread)
+        self.assertEqual((item["text"], item["author"]), (event.text, "service"))
+        self.assertEqual(datetime.fromisoformat(item["at"]), datetime.fromisoformat(event.at))
+        self.assertEqual(self.store.status()["queued"], 0)
+
+    def test_retrospective_compactions_preserve_refs_chronology_and_as_of_evidence(self):
+        occurred = "2026-11-27T06:00:00.000000+00:00"
+        added = "2026-11-28T17:12:34.000000+00:00"
+        with self.store._connect(write=True) as db:
+            db.execute(ANNOTATIONS_SCHEMA)
+            db.executemany("""INSERT INTO compaction_annotations(id,thread_id,occurred_at,recorded_at,
+                after_event_id,checkpoint_key) VALUES(?,?,?,?,?,?)""", [
+                (i, thread, occurred, added, self.reply, f"internal-key-{i}")
+                for i, thread in [(1, self.thread), (2, self.thread), (3, "other-room")]])
+        search = {"source": "service", "query": "compaction", "limit": 1}
+        newest = self.tool("history_search", search)
+        self.assertEqual(newest["next_cursor"], "annotation:2")
+        older = self.tool("history_search", {**search, "cursor": newest["next_cursor"]})
+        self.assertEqual(older["matches"][0]["ref"], "annotation:1")
+        self.assertIsNone(older["next_cursor"])
+        page = self.tool("history_open", {"ref": "annotation:1"})
+        item = page["item"]
+        self.assertEqual((item["at"], item["recorded_at"]), (occurred, added))
+        self.assertEqual((item["source"], item["author"], item["provenance"]),
+                         ("service", "service", "retrospective_checkpoint_annotation"))
+        self.assertIn("checkpoint", item["text"])
+        self.assertNotIn("internal-key", repr(page))
+        self.assertEqual(page["before"][0]["ref"], f"room:{self.reply}")
+        self.assertEqual(page["after"][0]["ref"], "annotation:2")
+        self.assertIn("error", history_tool(self.state, self.thread, "history_open", {"ref": "annotation:3"}))
+        before_added = "2026-11-28T17:12:33Z"
+        self.assertFalse(self.tool("history_search", {**search, "until": before_added})["matches"])
+        self.assertFalse(self.tool("history_search", {**search, "until": added}, cutoff=before_added)["matches"])
+        self.assertIn("error", history_tool(self.state, self.thread, "history_open", {"ref": "annotation:1"},
+                                            cutoff=before_added))
+        replay = self.tool("history_open", {"ref": f"room:{self.reply}"}, cutoff=before_added)
+        self.assertEqual(replay["after"], [])
+        self.assertEqual(self.tool("history_search", {**search, "until": added}, cutoff=added)["next_cursor"],
+                         "annotation:2")
+        query = {"query": "When did the room shorten its context?"}
+        with patch("lantern.history_vectors._local_model") as local_model:
+            encoder = local_model.return_value
+            encoder.identity = "fixture"
+            encoder.encode.side_effect = lambda texts: [[1.0, 0.0] for _ in texts]
+            self.assertEqual(self.tool("history_semantic_search", query)["matches"], [])
+            self.tool("history_mark", {"ref": "annotation:1"})
+            hit, = self.tool("history_semantic_search", query)["matches"]
+            self.assertEqual((hit["ref"], hit["at"], hit["recorded_at"], hit["provenance"]),
+                             ("annotation:1", occurred, added, "retrospective_checkpoint_annotation"))
+            self.assertEqual(self.tool("history_semantic_search", {**query, "until": before_added})["matches"], [])
 
     def test_native_records_pair_and_survive_compaction_concurrent_reads_and_restart(self):
         with self.rollout.open("ab") as file:

@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 
 from .history_calls import _OMITTED
+from .history_records import record_metadata
 
 
 MAX_PASSAGE = 1200
@@ -166,8 +167,7 @@ def _marked_ranges(path, thread, cutoff):
 
 
 def _passage(row, start, end):
-    return {**{k: row[k] for k in ("ref", "at", "source", "author", "turn", "tool") if row[k] is not None},
-            "offset": start, "text": row["text"][start:end]}
+    return {**record_metadata(row), "offset": start, "text": row["text"][start:end]}
 
 
 def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", until="9999"):
