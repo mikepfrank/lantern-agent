@@ -1,0 +1,31 @@
+[Unit]
+Description=Lantern local CPU history encoder
+Requires=lantern-history-embedding.socket
+After=lantern-history-embedding.socket
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/etc/lantern/history-embedding-release.env
+UnsetEnvironment=OPENAI_API_KEY OPENROUTER_API_KEY ANTHROPIC_API_KEY LANTERN_HISTORY_OPENAI_KEY_FILE
+Environment=LANTERN_HISTORY_EMBEDDING_MODEL=/opt/lantern/runtime/history-minilm
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+ExecStart=/opt/lantern/runtime/history-venv/bin/python -I ${LANTERN_HISTORY_EMBEDDING_ARCHIVE} history-embedding-service
+UMask=0077
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/etc/lantern -/var/lib/lanterncode -/run/credentials
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0

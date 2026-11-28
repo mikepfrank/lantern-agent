@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -105,6 +107,61 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual((original["author"], original["text"]), ("operator", messages[0]))
         self.assertEqual(ranked["semantic"]["new_vectors"], len(messages))
         self.assertEqual(self.tool("history_semantic_search", query)["semantic"]["new_vectors"], 0)
+
+    def test_live_shadow_runs_alongside_local_search_and_compares_only_shared_passages(self):
+        from lantern import history_shadow
+        from lantern.history_hosted import DIMENSIONS, MODEL
+        from lantern.history_pilot import pilot_report, start_campaign
+
+        ref = f"room:{self.reply}"
+        self.tool("history_mark", {"ref": ref})
+        with self.rollout.open("ab") as stream:
+            stream.write(call("private-diagnostic", "read_heritage", '{}'))
+            stream.write(result("private-diagnostic", '{"error":"local-only diagnostic"}'))
+        key = self.state / "fixture-key"
+        key.write_text("fixture")
+        hosted_started, release_hosted = Event(), Event()
+        api_inputs = []
+
+        def api_request(credential, body):
+            inputs = json.loads(body)["input"]
+            api_inputs.extend(inputs)
+            hosted_started.set()
+            if not release_hosted.wait(10):
+                raise AssertionError("Foreground search waited for the hosted comparison")
+            return {"model": MODEL, "usage": {"prompt_tokens": 10}, "data": [
+                {"index": i, "embedding": [1.] + [0.] * (DIMENSIONS - 1)} for i in range(len(inputs))]}
+
+        def local_encode(texts):
+            self.assertTrue(hosted_started.wait(5))
+            return [[0., 1.] if t == "reply from Lantern" else [1., 0.] for t in texts]
+
+        start_campaign(self.state)
+        with patch.dict(os.environ, LANTERN_HISTORY_SHADOW="1", LANTERN_HISTORY_OPENAI_KEY_FILE=str(key)), \
+                patch("lantern.history_hosted._request", api_request), \
+                patch("lantern.history_vectors._local_model") as model:
+            model.return_value.identity = "fixture-local"
+            model.return_value.encode.side_effect = local_encode
+            try:
+                answer = self.tool("history_semantic_search", {"query": "find an observation", "limit": 1})
+                self.assertEqual(answer["matches"][0]["ref"], "result:private-diagnostic")
+                self.assertNotIn("comparison_matches", answer)
+            finally:
+                release_hosted.set()
+                history_shadow._jobs.join()
+        row, = pilot_report(self.state, results=True)["results"]
+        self.assertEqual((row["status"], row["top1_agrees"], row["excluded_passages"]), ("complete", True, 1))
+        self.assertEqual((row["local_ranks"][0]["ref"], row["hosted_ranks"][0]["ref"]), (ref, ref))
+        self.assertEqual(api_inputs, ["find an observation", "reply from Lantern"])
+        self.assertNotIn("find an observation", json.dumps(row))
+
+    def test_replay_and_comparison_corpora_never_launch_hosted_search(self):
+        with patch("lantern.history.history_shadow.start_comparison") as start, \
+                patch("lantern.history.search_passages", return_value={"matches": []}):
+            for kwargs in ({"cutoff": "2026-12-01"}, {"index_dir": self.state / "alternative"},
+                           {"include_messages": True}):
+                self.tool("history_semantic_search", {"query": "earlier notes"}, **kwargs)
+            start.assert_not_called()
 
     def test_compaction_service_event_is_discoverable_by_its_room_turn(self):
         self.store.submit("Continue.")

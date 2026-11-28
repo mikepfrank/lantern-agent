@@ -97,6 +97,16 @@ def arguments():
     pilot = commands.add_parser("reviewer-pilot", help="Operate the private Sonnet comparison")
     pilot.add_argument("operation", choices=("start", "extend", "stop", "status", "results", "collect"))
     pilot.add_argument("--until", help="Required for extend. Supply the cutoff timestamp with its timezone.")
+    history_pilot = commands.add_parser("history-pilot", help="Operate the private embedding comparison")
+    commands.add_parser("history-embedding-service", help="Serve the local history encoder on a systemd socket")
+    history_actions = history_pilot.add_subparsers(dest="operation", required=True)
+    start = history_actions.add_parser("start", help="Open a bounded comparison window")
+    start.add_argument("--days", type=int, default=7, help="Observation window in days (1 to 7)")
+    start.add_argument("--max-queries", type=int, default=100, help="Maximum comparisons (1 to 100)")
+    history_actions.add_parser("stop", help="End the current comparison window")
+    for name, description in (("status", "Summarize the pilot"), ("results", "Include per-query rank and usage receipts")):
+        report = history_actions.add_parser(name, help=description)
+        report.add_argument("--campaign", help="Inspect a previous campaign by its ID (default: latest)")
     commands.add_parser("chat", help="Attach to the persistent operator conversation")
     retry = commands.add_parser("retry-concern", help="Reopen an unavailable final context ruling for a fresh operator answer")
     retry.add_argument("review_id", type=int)
@@ -138,7 +148,22 @@ def arguments():
 
 
 async def main(args):
+    if args.command == "history-embedding-service":
+        from .history_encoder_service import main as serve_encoder
+        serve_encoder([])
+        return
     state = args.state.resolve()
+    if args.command == "history-pilot":
+        from .history_pilot import pilot_report, start_campaign, stop_campaign
+        campaign_id = getattr(args, "campaign", None)
+        if args.operation == "start":
+            campaign_id = start_campaign(state, days=args.days, max_queries=args.max_queries)["id"]
+        elif args.operation == "stop":
+            stopped = stop_campaign(state)
+            campaign_id = stopped["id"] if stopped else None
+        print(json.dumps(pilot_report(state, campaign_id=campaign_id,
+                                      results=args.operation == "results"), indent=2))
+        return
     if args.command == "compaction-annotations":
         from .compaction_annotations import import_compaction_annotations
         print(json.dumps(import_compaction_annotations(state, apply=args.apply, before=args.before), indent=2))
@@ -507,7 +532,7 @@ async def main(args):
                 return read_heritage(heritage, arguments)
             if independent:
                 if name in history_names:
-                    return history_tool(state, supervisor.thread, name, arguments)
+                    return history_tool(state, supervisor.thread, name, arguments, call_id=call_id)
                 if clone_grants and name in CLONE_TOOL_NAMES:
                     return clone_tool(clone_grants, coding_socket, name, arguments,
                                       supervisor.thread + "/" + call_id)

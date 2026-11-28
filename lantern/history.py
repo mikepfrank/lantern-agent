@@ -4,8 +4,10 @@ from datetime import date, datetime, time
 from pathlib import Path
 import re
 import sqlite3
+from time import perf_counter
 from zoneinfo import ZoneInfo
 
+from . import history_shadow
 from .history_records import history_records, record_metadata, utc_stamp
 from .history_selection import MAX_PASSAGE, candidate_passages, mark_passage
 from .history_vectors import SemanticUnavailable, search_passages
@@ -51,10 +53,12 @@ HISTORY_TOOLS = [
 
 CURATED_HISTORY_TOOLS = [
     _tool("history_mark", "Select a passage from an existing room record for later meaning-based search. "
-          "Copy its original ref and an optional character offset from history_open.", {
+          "Copy its original ref and an optional character offset from history_open. During the operator's "
+          "hosted comparison, selected passages may also go to OpenAI. Keep private archive quotations out.", {
               "ref": _REF, "offset": _integer(0, 2**31-1), "length": _integer(1, MAX_PASSAGE)}, ["ref"]),
     _tool("history_semantic_search", "Find related passages among selected memories and important receipts. "
-          "Open a match with history_open to verify the original. Use history_search for exact or exhaustive lookup.", {
+          "Open a match with history_open to verify the original. During the operator's hosted comparison, "
+          "OpenAI also receives the query. Use history_search for private archive quotations or exact lookup.", {
               "query": {"type": "string", "minLength": 1, "maxLength": 512},
               "since": _DATE, "until": _DATE, "limit": _integer(1, 20)}, ["query"]),
 ]
@@ -211,7 +215,7 @@ def _open(db, args, cutoff):
     return result
 
 
-def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None, include_messages=False):
+def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None, include_messages=False, call_id=None):
     """The cutoff, index directory and broader comparison corpus are host-only evaluation options."""
     try:
         _arguments(name, arguments)
@@ -236,7 +240,26 @@ def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None,
                 return {"notice": NOTICE, "warnings": warnings, **result}
         # Release the room snapshot before running local inference.
         directory = Path(index_dir) if index_dir is not None else Path(state) / "history-index"
-        result = search_passages(directory, thread, arguments["query"], passages, arguments.get("limit", 8))
+        query, limit = arguments["query"], arguments.get("limit", 8)
+        ticket = None
+        if cutoff is None and index_dir is None and not include_messages:
+            ticket = history_shadow.start_comparison(state, thread, query, passages, limit, call_id=call_id)
+        if ticket is None:
+            result = search_passages(directory, thread, query, passages, limit)
+        else:
+            # Rank the shared subset in the same scoring pass. Lantern still receives every eligible local hit.
+            shared = [p for p in passages if history_shadow.shareable_passage(p)]
+            keys = {(p["ref"], p["offset"]) for p in shared} if len(shared) < len(passages) else None
+            started = perf_counter()
+            comparison = None
+            try:
+                result = search_passages(directory, thread, query, passages, limit, comparison_keys=keys)
+                paired = result.pop("comparison_matches", result["matches"])
+                comparison = {"semantic": result["semantic"],
+                              "matches": [{k: m[k] for k in ("ref", "offset", "length", "source")}
+                                          for m in paired]}
+            finally:
+                history_shadow.finish_comparison(ticket, comparison, perf_counter() - started)
         return {"notice": NOTICE, "warnings": warnings, **result}
     except (_BadLookup, SemanticUnavailable) as exc:
         return {"notice": NOTICE, "error": str(exc)}

@@ -38,6 +38,74 @@ For an update, allow the current turn to finish before running the installer. A 
 
 After steering a turn, its superseded provider request can continue reporting usage in the background even after the replacement reply is visible. Allow that settlement to finish before a planned restart. A forced stop retains any unresolved reservation against the admission day's budget.
 
+## Curated history embedding pilot
+
+The local CPU encoder supplies Lantern's semantic search results. The optional comparison sends each eligible search query and previously uncached, export-eligible curated passages to OpenAI's `text-embedding-3-small`. This can include room decisions and manually selected passages. Direct archive and PDF tool calls and results stay local. The worker compares the two rankings on shared passage offsets and keeps the hosted results in private operator state. Exact history lookup and historical replays use their own paths.
+
+### Provision the local encoder service
+
+From the reviewed source on the host, stage the model and tokenizer from the same revision. The AVX2 export is for x86-64 CPUs with AVX2. Download `onnx/model_quint8_avx2.onnx` and `tokenizer.json` into the staging directory. [Pinned upstream files](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/tree/1110a243fdf4706b3f48f1d95db1a4f5529b4d41)
+
+```sh
+printf '%s  %s\n' \
+    b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21 model_quint8_avx2.onnx \
+    be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037 tokenizer.json | sha256sum --check
+sudo install -d -o root -g root -m 0755 /opt/lantern/runtime/history-minilm
+sudo install -o root -g root -m 0644 model_quint8_avx2.onnx /opt/lantern/runtime/history-minilm/model.onnx
+sudo install -o root -g root -m 0644 tokenizer.json /opt/lantern/runtime/history-minilm/
+sudo /usr/bin/python3.12 -m venv /opt/lantern/runtime/history-venv
+sudo /opt/lantern/runtime/history-venv/bin/python -I -m pip install --only-binary=:all: \
+    'onnxruntime==1.30.0' 'numpy==2.3.0' 'tokenizers==0.22.2'
+sudo bash deploy/install-history-embedding.sh FULL_GIT_REVISION
+sudo systemctl is-active lantern-history-embedding.socket
+sudo install -d -m 0755 /etc/systemd/system/lantern-chat.service.d
+sudo install -m 0644 deploy/lantern-history-local.conf /etc/systemd/system/lantern-chat.service.d/
+```
+
+The encoder installer stages the reviewed application archive in `/opt/lantern/releases/FULL_GIT_REVISION/` and pins that exact path for the service. It starts the socket and restarts an already running encoder, so use an idle boundary for upgrades. Socket activation starts the encoder at the first connection and keeps the loaded model available between queries. The separate service runs under a temporary system account with fixed CPU settings, read-only model and release files, private networking and Unix-domain sockets. It receives no room state or provider credentials. The worker uses its existing Python and performs ranking and caching in private room state. The local drop-in registers the curated tools and connects the worker to `/run/lantern-history-embedding.sock`.
+
+After a semantic lookup, check the selected encoder and worker revisions separately. The encoder's argument list gives its actual immutable archive. The socket status also works before its first lookup.
+
+```sh
+sudo systemctl status --no-pager lantern-history-embedding.socket lantern-history-embedding.service
+for unit in lantern-history-embedding lantern-chat; do
+    pid=$(systemctl show "$unit.service" -p MainPID --value)
+    printf '%s ' "$unit"
+    sudo cat "/proc/$pid/cmdline" | tr '\0' '\n' | grep '/releases/.*/lantern\.pyz$'
+done
+```
+
+The encoder service and socket can be stopped together with `sudo systemctl disable --now lantern-history-embedding.socket` followed by `sudo systemctl stop lantern-history-embedding.service`. Exact history remains available. Re-enable the socket with `sudo systemctl enable --now lantern-history-embedding.socket` to restore local semantic lookups.
+
+### Enable the optional OpenAI comparison
+
+Choose the existing authorized OpenAI key from the `lantern` login or a separate project key with embeddings access. A separate key makes invoice reconciliation easier. The following command copies the existing key directly into a root-only credential file on the host. It validates the value in a private temporary file before atomically replacing the destination. The key stays out of command arguments and terminal output.
+
+```sh
+sudo bash deploy/provision-history-key.sh --from-login
+```
+
+For a separate key, run `sudo bash deploy/provision-history-key.sh` and enter it at the hidden terminal prompt. The embedding adapter reads the selected systemd credential file. The coding environment, local encoder and browsers receive neither the file nor its path.
+
+Install the hosted drop-in after provisioning the credential.
+
+```sh
+sudo install -m 0644 deploy/lantern-history-shadow.conf /etc/systemd/system/lantern-chat.service.d/
+```
+
+Apply the staged unit changes with the reviewed revision's `sudo bash deploy/install.sh --worker-only FULL_GIT_REVISION` at an idle boundary. Use the installer even when the revision already runs, since the routine updater exits early in that case. Installing just the local drop-in enables local semantic search. Installing both makes hosted collection available for an explicitly opened window.
+
+```sh
+sudo -iu lantern lantern history-pilot start --days 7 --max-queries 100
+sudo -iu lantern lantern history-pilot status
+```
+
+Omitting the limits selects seven days and 100 admitted queries. Smaller whole-number limits are supported. Repeating `start` preserves an open window's original ID, limits and deadline, including when it has already filled its sample. Use `sudo -iu lantern lantern history-pilot results` to inspect the observations and `sudo -iu lantern lantern history-pilot stop` to close the window early. A stop or expiry prevents the next hosted request. An already dispatched request can finish and record usage. A subsequent explicit `start` opens a fresh campaign after stop or expiry. `status --campaign ID` and `results --campaign ID` retain access to earlier windows. These commands take effect without restarting Lantern. To remove the hosted capability entirely, remove `/etc/systemd/system/lantern-chat.service.d/lantern-history-shadow.conf` and apply the worker installer at an idle boundary.
+
+`status` gives observation and admission counts, paired-result coverage, top-1 agreement and mean top-k passage overlap. Paired latency reports show median and nearest-rank p95 in seconds. Timings include cache lookup and scoring, with separate summaries for cache hits and index fills. Local wall time also covers any local-only passages. Hosted query time, indexing time and queue wait are listed separately. Agreement measures how often the models select the same original spans. To judge relevance, inspect the private `results` entry's call ID alongside the original query and ranked references in the room history.
+
+`hosted_usage` covers every recorded call, including partial jobs. Estimated USD uses the provider's reported input tokens and the rate recorded by the adapter. The query-only figures are a subset of that total. Review unknown-cost and unsettled call counts when comparing to the provider invoice. The room's owner-only `history-shadow/` directory holds controls, receipts and cached vectors. Per-query receipts identify passage locations and contain no query text, passage text or API key.
+
 ## Live Sonnet reviewer comparison
 
 Opus 3 decides each live referral. The private room worker can enqueue the evidence from a completed, audited adjudication for a separate process to send to Anthropic's Sonnet 4.6. Sonnet sees the same case and operator permissions and returns a structured judgment. Its answer is available only to the operator. Cases in which Opus requested research are recorded as exclusions because the reviewers would have seen different evidence. Voluntary consultations and Luna-only approvals do not enter the comparison.

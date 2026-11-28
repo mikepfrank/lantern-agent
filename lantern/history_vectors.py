@@ -112,15 +112,24 @@ def _encode(encoder, texts, dimensions=None):
         if len(vectors) != len(texts):
             raise ValueError("Incomplete batch")
         return vectors
+    except SemanticUnavailable:
+        raise
     except Exception as exc:
         raise SemanticUnavailable("The local encoder could not produce complete finite vectors. Check the model.") from exc
 
 
-def search_passages(directory, thread, query, passages, limit=8, *, embedder=None):
+def search_passages(directory, thread, query, passages, limit=8, *, embedder=None, comparison_keys=None):
     """Rank only the supplied eligible original spans. Cache vectors, never source text or queries."""
     if type(limit) is not int or not 1 <= limit <= 20:
         raise ValueError("Use a semantic result limit from 1 to 20.")
-    encoder = embedder if embedder is not None else _local_model()
+    encoder = embedder
+    if encoder is None:
+        socket_path = os.environ.get("LANTERN_HISTORY_EMBEDDING_SOCKET")
+        if socket_path:
+            from .history_encoder_client import SocketEncoder
+            encoder = SocketEncoder(socket_path)
+        else:
+            encoder = _local_model()
     target, = _encode(encoder, [query])
     packed = struct.Struct(f"<{len(target)}f")
     key = (thread, encoder.identity)
@@ -128,6 +137,7 @@ def search_passages(directory, thread, query, passages, limit=8, *, embedder=Non
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     stream = iter(passages)
     best = []
+    comparison_best = []
     scanned = encoded = 0
     with closing(sqlite3.connect(directory / "vectors-v1.sqlite", timeout=10)) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS vectors(
@@ -163,7 +173,15 @@ def search_passages(directory, thread, query, passages, limit=8, *, embedder=Non
                 match.update(length=len(passage["text"]), excerpt=passage["text"][:_EXCERPT],
                              score=max(-1.0, min(1.0, score)))
                 best.append(match)
+                if comparison_keys is not None and (match["ref"], match["offset"]) in comparison_keys:
+                    comparison_best.append(match)
             best.sort(key=lambda m: (-m["score"], m["ref"], m["offset"]))
             del best[limit:]
-    return {"matches": best, "semantic": {"model": encoder.identity, "candidate_passages": scanned,
-                                         "new_vectors": encoded, "reused_passages": scanned - encoded}}
+            if comparison_keys is not None:
+                comparison_best.sort(key=lambda m: (-m["score"], m["ref"], m["offset"]))
+                del comparison_best[limit:]
+    result = {"matches": best, "semantic": {"model": encoder.identity, "candidate_passages": scanned,
+                                            "new_vectors": encoded, "reused_passages": scanned - encoded}}
+    if comparison_keys is not None:
+        result["comparison_matches"] = comparison_best
+    return result

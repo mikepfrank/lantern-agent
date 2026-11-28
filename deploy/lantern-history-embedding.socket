@@ -1,0 +1,14 @@
+[Unit]
+Description=Lantern local history encoder socket
+
+[Socket]
+ListenStream=/run/lantern-history-embedding.sock
+SocketUser=root
+SocketGroup=lantern
+SocketMode=0660
+Accept=no
+Backlog=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
