@@ -183,6 +183,9 @@ def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", 
         OR (source IN ('operator','service') AND seq IN (
             SELECT command_event_id FROM releases UNION ALL SELECT source_event_id FROM releases
             UNION ALL SELECT receipt_event_id FROM releases))"""
+    if db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='import_approval_events'").fetchone():
+        automatic += """ OR (kind=0 AND source='service' AND seq IN (
+            SELECT event_id FROM chat.import_approval_events))"""
     # Older snapshots can predate operator questions. A final action notice has no stored
     # event ID, so match its entire room text to the adjudicated decision and reason.
     if db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='operator_reviews'").fetchone():

@@ -4,9 +4,12 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from lantern import concerns
 from lantern.chat_store import ChatStore
+from lantern.clone_grants import CloneGrants
+from lantern.file_grants import FileGrants
 from lantern.history_records import history_records
 from lantern.history_selection import candidate_passages
 from lantern.operator_review import ReviewRoom
@@ -27,6 +30,39 @@ class DecisionSelectionTests(unittest.TestCase):
     def passages(self, cutoff="9999", **dates):
         with history_records(self.state, self.thread) as (db, _):
             return {p["ref"]: p for p in candidate_passages(db, self.thread, cutoff, **dates)}
+
+    def test_import_approvals_select_the_linked_service_notices_at_their_original_dates(self):
+        files = FileGrants(self.state)
+        file_request = files.propose("Sky survey", "Spectra", [
+            {"filename": "sample.csv", "url": "https://example.org/sample.csv"}])
+        clones = CloneGrants(self.state)
+        pinned = {"repository_id": 77, "branch": "main", "commit": "f" * 40}
+        with patch("lantern.clone_grants.resolve_branch", return_value=pinned):
+            repo_request = clones.propose("example/spectra", "Study the calibration routine")
+        before = self.now.date().isoformat() + "T23:59:59+00:00"
+        self.now = self.now.replace(day=2)
+        files.decide(file_request["id"], "allow_once", room=self.store)
+        clones.decide(repo_request["id"], "allow_standing", room=self.store)
+        self.assertFalse(self.passages())  # The worker has yet to receive either notice.
+        references = []
+        for _ in range(2):
+            batch = self.store.claim(include_scheduled=False)
+            notice, = batch.messages
+            ref = f"room:{notice.id}"
+            references.append(ref)
+            self.store.complete(batch.id, "Acknowledged.")
+            with self.store._connect(write=True) as db:
+                copy = self.store._append(db, "system", notice.text)
+            selected = self.passages()
+            self.assertEqual((selected[ref]["text"], selected[ref]["author"], selected[ref]["turn"],
+                              selected[ref]["offset"]), (notice.text, "service", batch.id, 0))
+            self.assertNotIn(f"room:{copy}", selected)
+        self.assertCountEqual(self.passages(), references)
+        self.assertFalse(self.passages(cutoff=before))
+        self.assertFalse(self.passages(until=before))
+        with self.store._connect(write=True) as db:
+            db.execute("DROP TABLE import_approval_events")  # A snapshot from before typed receipts.
+        self.assertFalse(self.passages())
 
     def test_only_committed_releases_select_their_operator_source_as_of_the_release(self):
         Supervisor(self.state, None, None, None)
