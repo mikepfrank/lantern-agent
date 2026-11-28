@@ -21,7 +21,7 @@ DIGEST = "2" * 64
 
 class CloneBrokerTests(TestCase):
     def test_clone_size_limits_agree_across_fetch_and_checkout(self):
-        pack_limit = 32 * 1024 * 1024
+        pack_limit = 48 * 1024 * 1024
         checkout_limit = 64 * 1024 * 1024
         self.assertEqual(clone_fetch.MAX_PACK_BYTES, pack_limit)
         self.assertEqual(clone_fetch.MAX_CHECKOUT_BYTES, checkout_limit)

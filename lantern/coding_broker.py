@@ -32,7 +32,7 @@ PDF_REPLY_LIMIT = 1400000  # One base64-encoded 1 MiB PNG plus its small JSON en
 IMPORT_OBJECTS = Path("/var/lib/lantern-imports/objects")
 IMPORT_LIMIT = 16 * 1024 * 1024
 CLONE_PACKS = Path("/var/lib/lantern-imports/clone-packs")
-PACK_LIMIT = 32 * 1024 * 1024
+PACK_LIMIT = 48 * 1024 * 1024
 CHECKOUT_LIMIT = 64 * 1024 * 1024
 
 

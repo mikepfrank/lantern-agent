@@ -15,7 +15,7 @@ from urllib.parse import quote
 from .page_fetch import _PublicConnection, PageFetchError
 
 
-MAX_PACK_BYTES = 32 * 1024 * 1024
+MAX_PACK_BYTES = 48 * 1024 * 1024
 MAX_ENTRIES = 8192
 MAX_CHECKOUT_BYTES = 64 * 1024 * 1024  # Enforced in the offline receiver.
 MAX_WIRE_BYTES = MAX_PACK_BYTES + 256 * 1024
