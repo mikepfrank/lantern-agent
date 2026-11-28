@@ -90,6 +90,15 @@ def arguments():
     costs.add_argument("--start-day", help="First UTC date (YYYY-MM-DD); defaults to the end date")
     costs.add_argument("--end-day", help="Last UTC date (YYYY-MM-DD); defaults to today")
     costs.add_argument("--calls", action="store_true", help="Include individual Qwen receipt IDs and context measurements")
+    replay = commands.add_parser("rolling-replay", help="Compare two window policies offline on a copied native rollout")
+    replay.add_argument("rollout", type=Path, help="Path to the copied native JSONL file")
+    replay.add_argument("--thread", required=True, help="Expected thread ID in the copied file")
+    replay.add_argument("--window-tokens", required=True, type=int, help="Effective context limit for both projections")
+    replay.add_argument("--pinned-tokens", required=True, type=int, help="Allowance for instructions, tools and framing")
+    replay.add_argument("--tokens-per-image", required=True, type=int, help="Estimated token cost per image reference")
+    replay.add_argument("--output-reserve", type=int, default=MAX_OUTPUT_TOKENS, help="Output tokens to reserve")
+    replay.add_argument("--batch-size", type=int, required=True, help="Oldest turns to drop per batched scroll")
+    replay.add_argument("--details", action="store_true", help="Include boundaries and counts for each sampled turn")
     flags = commands.add_parser("flags", help="Read Luna's recorded reasons for flagging context or tools")
     flags.add_argument("--kind", choices=("context", "tool"), help="Filter to context scans or tool reviews")
     flags.add_argument("--batch", type=int, help="Filter to this worker batch")
@@ -152,6 +161,13 @@ def arguments():
 
 
 async def main(args):
+    if args.command == "rolling-replay":
+        from .rolling_replay import replay_windows
+        report = replay_windows(args.rollout, args.thread, window_tokens=args.window_tokens,
+                                output_reserve=args.output_reserve, pinned_tokens=args.pinned_tokens,
+                                image_tokens=args.tokens_per_image, batch_size=args.batch_size, details=args.details)
+        print(json.dumps(report, indent=2))
+        return
     if args.command == "history-embedding-service":
         from .history_encoder_service import main as serve_encoder
         serve_encoder([])
