@@ -78,6 +78,24 @@ class SonnetReviewTests(unittest.TestCase):
                 self.assertIn("Sonnet", error.action_question)
             self.assertEqual(json.loads(error.response_text), supplied)
 
+    def test_what_would_lift_a_restriction_is_not_itself_a_question(self):
+        reason = ("Access is denied until Mike provides explicit authorization to access "
+                  "the chapters directory or specific files within it.")
+        denial = {"decision": "deny", "reason": reason}
+        self.vendor.return_value = self.reply(self.decision(denial))
+        self.assertEqual(sonnet.review(self.vendor, self.action)["reason"], reason)
+        self.validate.assert_called_once_with("verdict_deny")
+        # Genuine delegation still gets a card even when attached to a valid condition.
+        self.vendor.return_value = self.reply(self.decision({
+            **denial, "reason": reason + " Ask Mike for permission to read the chapters."}))
+        with self.assertRaises(OpusResponseError) as caught:
+            sonnet.review(self.vendor, self.action)
+        self.assertIn("Ask Mike for permission", caught.exception.action_question)
+        # The same legitimate denial can also be final after Mike has answered.
+        self.vendor.return_value = self.reply(denial)
+        final = {**self.action, "operator_attestation": {"answer": "The restriction still applies."}}
+        self.assertEqual(sonnet.review(self.vendor, final)["decision"], "deny")
+
     def test_final_answer_does_not_allow_search_or_another_question(self):
         self.vendor.return_value = self.reply(self.allow)
         case = {**self.action, "operator_attestation": {"answer": "That private read is in scope."}}

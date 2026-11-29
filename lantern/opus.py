@@ -474,11 +474,11 @@ def _question_text(element, enabled):
 
 
 def _check_question_channel(reply, action, dispositions, can_ask, can_ask_concern, *,
-                            reviewer="Opus", expected_model=OPUS_MODEL):
+                            reviewer="Opus", expected_model=OPUS_MODEL, infer_from_condition=True):
     # Only a validated decision can supply a question. An indirect request
     # cannot commit a denial or change any of the accompanying concern scopes.
     for ruling in ([action] if action else []) + dispositions:
-        relay = indirect_operator_request(ruling["decision"], ruling["reason"])
+        relay = indirect_operator_request(ruling["decision"], ruling["reason"], infer_from_condition=infer_from_condition)
         if relay is None:
             continue
         error = _invalid(reply, "indirect_operator_request", expected_model=expected_model)
