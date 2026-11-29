@@ -206,6 +206,20 @@ class ReviewEvidenceFlow(unittest.TestCase):
         self.assertEqual(review["host_facts"]["workspace_edit"]["base_sha256"], self.sha)
         self.assertEqual(self.execute.call_args.args[1]["expected_sha256"], self.sha)
 
+    def test_missing_replacement_returns_actionable_error_without_executing(self):
+        self.gate.observe({"input": "Correct a heading in my note."})
+        execute = Mock(wraps=self.execute)
+        args = {"path": self.path, "find": "Page 2", "rationale": "Correct this heading."}
+        expected = ('workspace_replace requires "replace". Supply the new text, or "" to delete the '
+                    'matched passage. The file was not changed.')
+        for guard in ({}, {"expected_sha256": self.sha}):
+            with self.subTest(guard=bool(guard)):
+                result = self.gate.dispatch(f"missing-replace-{bool(guard)}", "workspace_replace",
+                                            {**args, **guard}, execute)
+                self.assertEqual(result["error"], expected)
+                execute.assert_not_called()
+                self.assertEqual((self.files / self.path).read_bytes(), self.original.encode())
+
     def test_partial_edits_show_exact_change_and_operator_receipts_without_resending_the_file(self):
         self.retire_fixture_watches()
         self.gate.observe({"input": "Revise this private note."})

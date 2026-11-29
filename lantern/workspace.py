@@ -258,8 +258,16 @@ def _write(parent, name, data, *, replacing):
 
 def _checked_parts(name, arguments):
     spec = next((t["inputSchema"] for t in WORKSPACE_TOOLS if t["name"] == name), None)
-    if (spec is None or not isinstance(arguments, dict) or set(arguments) - spec["properties"].keys()
-            or not set(spec["required"]) <= arguments.keys()):
+    if spec is None or not isinstance(arguments, dict):
+        raise ValueError("Invalid workspace tool or arguments.")
+    missing = [key for key in spec["required"] if key not in arguments]
+    if missing:
+        fields = ", ".join(f'"{key}"' for key in missing)
+        message = f"{name} requires {fields}."
+        if name == "workspace_replace" and "replace" in missing:
+            message += ' Supply the new text, or "" to delete the matched passage. The file was not changed.'
+        raise ValueError(message)
+    if set(arguments) - spec["properties"].keys():
         raise ValueError("Invalid workspace tool or arguments.")
     return _parts(arguments.get("path", "."), allow_root=name == "workspace_list")
 
@@ -285,8 +293,8 @@ def workspace_edit_evidence(directory: Path, arguments: dict, name: str = "works
     try:
         if name not in WORKSPACE_EDITS:
             raise ValueError("Unknown workspace edit.")
-        parts = _checked_parts(name, arguments)
         try:
+            parts = _checked_parts(name, arguments)
             expected = _check_edit_values(arguments)
         except ValueError as exc:
             return {"status": "unavailable", "complete": False, "reason": str(exc)}
