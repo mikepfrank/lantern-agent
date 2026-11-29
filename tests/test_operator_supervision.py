@@ -233,6 +233,8 @@ class OperatorSupervisionTests(unittest.TestCase):
             "If you need to inspect additional source files to understand the theorems, "
             "propose that expanded reading scope to Mike first.",
             "Mike should directly confirm whether the prior denial is now retired and source reading is approved.",
+            "The correct path forward is for Mike to tell Lantern which set he chose (Birch or Ash) through "
+            "the authenticated room channel, after which the write can proceed with the confirmed value.",
         )
         for n, reason in enumerate(reasons):
             self.use_opus_reply(f'<review decision="deny">{reason}</review>')
@@ -242,7 +244,7 @@ class OperatorSupervisionTests(unittest.TestCase):
             self.assertIn(reason, card["question"])
             self.assertEqual(self.gate.dispatch(f"case-{n}-retry", "workspace_write", args, self.execute)["review_id"],
                              card["id"])
-        self.assertEqual(len(self.room.pending()), 2)
+        self.assertEqual(len(self.room.pending()), len(reasons))
         self.execute.assert_not_called()
 
     def test_authenticated_release_outlives_chat_window_and_exact_consult_denial_still_gets_review(self):

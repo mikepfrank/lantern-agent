@@ -28,6 +28,8 @@ _CONDITIONAL_RELAY = re.compile(rf"\buntil\s+{_OPERATOR}\s+(?:explicitly\s+|dire
 _DECISION_RELAY = re.compile(
     rf"(?:^|(?<=[.!?])\s+|\n)\s*(?:{_OPERATOR}\s+(?:should|must|needs to)\s+"
     rf"(?:(?:directly|explicitly|first)\s+)*(?:confirm|clarify|approve|authori[sz]e|restate)\b[^.!?\n]*"
+    rf"|the (?:next step|(?:correct|appropriate|proper|only) (?:path|way) forward) is for {_OPERATOR} "
+    rf"to tell Lantern (?:which|what|whether|who|where|when|how)\b[^.!?\n]*"
     rf"|(?:if you need to [^.!?\n]{{1,220}},\s*)?(?:please\s+)?(?:propose|submit|present)\s+"
     rf"(?:that|the|this)\s+(?:(?:expanded|requested|new|broader|reading)\s+)*"
     rf"(?:scope|permission|request)\s+to\s+{_OPERATOR}\s+(?:first|for (?:approval|confirmation)))"

@@ -99,7 +99,7 @@ class NativeProviderRouting(unittest.TestCase):
             self.assertEqual(store.recent(1)[0].text, "Routing check complete.")
 
         with (patch.dict(os.environ, OPENROUTER_API_KEY="offline", OPENAI_API_KEY="offline",
-                         ANTHROPIC_API_KEY="offline"),
+                         ANTHROPIC_API_KEY="offline", LANTERN_ADJUDICATOR="opus"),
               patch("lantern.transport._open_upstream", provider),
               patch("lantern.review_vendors.request_json", side_effect=reviewer),
               patch("lantern.__main__.serve", one_batch), patch("lantern.__main__.Thread", settlement),

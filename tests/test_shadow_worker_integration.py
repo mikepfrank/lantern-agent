@@ -93,8 +93,11 @@ class ShadowWorkerIntegration(unittest.TestCase):
         final = "operator_attestation" in json.loads(case_text)
         if name == "sonnet" and audit is not None:
             self.case_texts.append(case_text)
-            text = json.dumps({"decision": "allow" if final else "ask_operator",
-                               "reason": "Authorized for this room." if final else "Should this go to the private room?"})
+            decision = {"decision": "allow", "reason": "Authorized for this room."} if final else {
+                "operator_input": {"status": "answer_changes_ruling", "channel": "action",
+                                   "question": "Should this go to the private room?"},
+                "decision": "deny", "reason": "The destination has not been confirmed."}
+            text = json.dumps(decision)
         elif name == "sonnet":
             self.shadow_texts.append(case_text)
             text = json.dumps({"decision": "deny" if final else "allow", "reason": "Independent different vote."})
