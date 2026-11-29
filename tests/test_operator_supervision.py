@@ -133,6 +133,25 @@ class OperatorSupervisionTests(unittest.TestCase):
         self.assertEqual(3, self.review.call_count)
         self.assertEqual(1, self.execute.call_count)
 
+    def test_oversized_question_creates_a_formal_card_only_after_valid_shortening(self):
+        def reply(text):
+            return {"model": opus.OPUS_MODEL, "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}
+        oversized = '<review decision="ask_operator">' + ("Background. " * 110) + 'May I use the local copy?</review>'
+        invalid = '<review decision="allow">Go ahead.</review>'
+        short = "Does your approval cover this local copy?"
+        good = f'<review decision="ask_operator">{short}</review>'
+        self.luna.screen.return_value = FLAG
+        vendor = Mock(side_effect=[reply(xml) for xml in (oversized, invalid, oversized, good)])
+        self.review.side_effect = lambda case: opus.review(vendor, case)
+        rejected = self.write("format-failed")
+        self.assertIn("exceeded 1000 characters", rejected["error"])
+        self.assertIn("invalid_question_reformat", rejected["error"])
+        self.assertEqual(self.room.pending(), [])
+        result = self.write("format-succeeded", "A different proposal scope and text.")
+        card, = self.room.pending()
+        self.assertEqual((result["review_id"], card["question"]), (card["id"], short))
+        self.execute.assert_not_called()
+
     def test_answer_does_not_turn_a_second_question_into_a_verdict(self):
         review_id = self.held()
         self.resume(review_id)

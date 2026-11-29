@@ -96,6 +96,57 @@ class OpusTests(unittest.TestCase):
             opus.review(Mock(return_value=response(f'<review decision="ask_operator">{too_long}</review>')),
                         {"tool": "workspace_write", "operator_question_available": True})
 
+    def test_shortening_changes_only_one_valid_question_and_audits_both_calls(self):
+        long_question = "The original rationale. " * 50 + "Which file may the note cite?"
+        short_question = "Which file may the note cite?"
+        case = {"operator_question_available": True, "concern_question_available": True,
+                "tool": "workspace_append", "concern_review": {"id": 17, "scope_tools": ["coding_run"]},
+                "arguments": {"text": "Unrelated private evidence"}}
+        for target in ("review", "concern"):
+            action = (f'<review decision="ask_operator">{long_question}</review>' if target == "review"
+                      else '<review decision="deny">The requested use is unresolved.</review>')
+            concern = ('<concern id="17" decision="keep_open" tools="coding_run">Watch external transfers.</concern>'
+                       if target == "review" else f'<concern id="17" decision="ask_operator" tools="coding_run">{long_question}</concern>')
+            original = f'<ruling>{action}{concern}</ruling>'
+            corrected = f'<review decision="ask_operator">{short_question}</review>'
+            audit = []
+            vendor = Mock(side_effect=[opus.AuditedReply(response(xml), audit.append) for xml in (original, corrected)])
+            verdict = opus.review(vendor, case)
+            self.assertEqual([v.kwargs["purpose"] for v in vendor.call_args_list], ["escalation", "escalation"])
+            self.assertEqual(audit, ["operator_question_too_long", "question_reformatted"])
+            formatter = vendor.call_args_list[1].args[1]
+            self.assertEqual(json.loads(formatter["messages"][0]["content"]), {"original_question": long_question})
+            self.assertEqual(formatter["model"], opus.OPUS_MODEL)
+            self.assertIn(original, verdict["response_text"])
+            self.assertIn(corrected, verdict["response_text"])
+            selected = verdict if target == "review" else verdict["concern"]
+            self.assertEqual((selected["decision"], selected["reason"]), ("ask_operator", short_question))
+            self.assertEqual(verdict["concern"]["tools"], ["coding_run"])
+            if target == "review":
+                self.assertEqual(verdict["concern"]["decision"], "watch")
+            else:
+                self.assertEqual(verdict["decision"], "deny")
+
+    def test_formatter_cannot_change_decision_research_or_retry_a_second_time(self):
+        long_text = "x" * (opus.OPERATOR_QUESTION_LIMIT + 1)
+        ask = f'<review decision="ask_operator">{long_text}</review>'
+        for correction, code in ((ask, "operator_question_too_long"),
+                                 ('<review decision="allow">Approved.</review>', "invalid_question_reformat"),
+                                 ('<search source="crossref">subject</search>', "invalid_question_reformat"),
+                                 ('Approved. <review decision="ask_operator">Which one?</review>', "invalid_question_reformat"),
+                                 ('<review', "invalid_question_reformat")):
+            audit = []
+            vendor = Mock(side_effect=[opus.AuditedReply(response(xml), audit.append) for xml in (ask, correction)])
+            with self.subTest(code=code), patch("lantern.opus.public_search") as search, self.assertRaises(opus.OpusResponseError) as held:
+                opus.review(vendor, {"tool": "workspace_append", "operator_question_available": True})
+            search.assert_not_called()
+            self.assertTrue(held.exception.question_reformat_failed)
+            self.assertEqual(held.exception.code, code)
+            self.assertEqual(audit, ["operator_question_too_long", code])
+            self.assertIsNone(held.exception.action_question)
+            self.assertIsNone(held.exception.concern_question)
+            self.assertEqual(vendor.call_count, 2)
+
     def test_reviewer_relay_is_held_without_changing_independent_denials_or_side_remarks(self):
         reason = "The intended audience matters. Please ask Mike to confirm who will receive this material."
         xml = f'<review decision="deny">{reason}</review>'

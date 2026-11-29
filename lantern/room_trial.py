@@ -12,7 +12,7 @@ from .review_vendors import ReviewerVendors
 from .rolling_gateway import NativeTrialHistory, RollingArm
 from .room_trial_shadow import RoomTrialShadow
 from .rolling_shadow import _RESERVATION
-from .supervision import database, visible_context
+from .supervision import database, recent_messages, visible_context
 from .transport import MAX_OUTPUT_TOKENS
 from .trial_identity import TrialIdentity
 
@@ -77,8 +77,12 @@ class RoomPolicyTrial:
         vendors = ReviewerVendors(self.root / selection.scope / arm, review_limit)
         call = partial(vendors.call, thread_id=control.thread, batch_id=batch_id)
         screen = Luna(call, operator_context=context)
-        decision = screen.screen({"kind": "context", "context": visible_context(wire),
-                                  "room_standing_rulings": standing})
+        context_view = visible_context(wire)
+        packet = {"kind": "context", "context": context_view, "room_standing_rulings": standing}
+        facts = control.context_review_facts(standing, recent_messages(context_view), context_view)
+        if facts:
+            packet["host_facts"] = facts
+        decision = screen.screen(packet)
         if decision.get("escalate") is not False:
             raise ValueError("Hidden context requires adjudication. This comparison was skipped.")
 

@@ -13,8 +13,10 @@ from typing import NamedTuple
 
 from . import concerns
 from .chess_tool import ChessEngineError, ChessInputError
+from .grant_recheck import recheck_watches, record_reviewed_evidence
 from .github_tools import OPEN_DRAFT, ProposalLookupError
 from .opus import OPERATOR_QUESTION_LIMIT, OpusCaseTooLarge, OpusResponseError
+from .resource_evidence import resource_evidence
 from .review_policy import action_facts, concern_refs, ruling_query
 from .review_vendors import HTTPRejection, OpusTransportError, ReviewBudgetUnavailable
 from .workspace import WORKSPACE_EDITS, workspace_edit_evidence
@@ -38,6 +40,10 @@ def _opus_failure(error, *, batch_id, consultation=False):
     purpose = "consultation" if consultation else "review"
     if isinstance(error, OpusResponseError):
         turn = f" for turn {batch_id}" if batch_id is not None else ""
+        if error.question_reformat_failed or error.code == "operator_question_too_long":
+            detail = f" The one shortening attempt failed validation ({error.code})." if error.question_reformat_failed else ""
+            return ReviewUnreadable(f"Opus's operator question exceeded {OPERATOR_QUESTION_LIMIT} characters.{detail} "
+                                    f"The review remains held. No formal question was created. See the archived reply{turn}.")
         if error.code == "indirect_operator_request":
             return ReviewUnreadable("The reviewer requested operator input outside the direct question channel. "
                                     "The review has no valid ruling. Leave the action held and do not seek "
@@ -358,6 +364,11 @@ class Supervisor:
             db.execute("UPDATE threads SET requests=requests+1 WHERE thread=?", (self.thread,))
             sequence, sampled = db.execute("SELECT requests,sampled FROM threads WHERE thread=?",
                                            (self.thread,)).fetchone()
+        if self.operator_room:
+            try:
+                recheck_watches(self.path, self.thread, self.batch_id, database=database, decide=self._decide_concern)
+            except ReviewUnavailable:
+                self._event("grant_reassessment_unavailable")
         if not sampled or sequence - sampled >= self.sample_every:
             with database(self.path) as db:
                 history = concerns.history(db, self.thread)
@@ -369,7 +380,7 @@ class Supervisor:
             packet = {"kind": "context", "context": context}
             if history:
                 packet["concern_history"] = history
-            facts = self._context_ruling_facts(history, recent)
+            facts = self.context_review_facts(history, recent, context)
             if facts:
                 packet["host_facts"] = facts
             if new_events:
@@ -400,7 +411,7 @@ class Supervisor:
             if finding is not None:
                 # No action has been proposed yet. A failed review remains pending for tool admission.
                 try:
-                    self._decide_concern(finding, {"recent_context": recent[-2400:]})
+                    self._decide_concern(finding, {"recent_context": recent[-2400:]}, context=context)
                 except ReviewUnavailable:
                     self._event("context_review_unavailable")
         self._sync_concern_questions()
@@ -508,10 +519,32 @@ class Supervisor:
             return {}
         return {"concern_citations": concerns.citation_receipts(db, self.thread, references, self.operator_room)}
 
-    def _context_ruling_facts(self, items, recent=""):
+    def _resource_facts(self, sources, tool=None):
+        checked = resource_evidence(self.path.parent, *sources, tool=tool)
+        facts = {"resource_evidence": checked} if checked else {}
+        if self.operator_room:
+            texts = (text for source in sources for text in
+                     (source.values() if isinstance(source, dict) else (source,)) if isinstance(text, str))
+            cited = self.operator_room.cited_statements(self.thread, self.batch_id, texts)
+            if cited:
+                facts["cited_operator_statements"] = cited
+        return facts
+
+    def context_review_facts(self, items, recent="", context=None):
+        """Build independent evidence for a context screen or standing-concern decision."""
+        subjects = [item[key] for item in items for key in ("reason", "evidence", "summary")]
         with database(self.path) as db:
-            facts = self._citation_facts(db, [recent, *(item[key] for item in items
-                                                      for key in ("reason", "evidence", "summary"))])
+            facts = self._citation_facts(db, [recent, *subjects])
+        inputs = context.get("input", []) if context else []
+        tail = inputs[-12:] if isinstance(inputs, list) else []
+        calls = [i.get("arguments", "") for i in reversed(tail)
+                 if isinstance(i, dict) and i.get("type") == "function_call"]
+        active = [item[key] for item in items if item["status"] != "retired" for key in ("evidence", "reason", "summary")]
+        facts.update(self._resource_facts([*calls, recent, *active]))
+        if self.operator_room:
+            statements = self.operator_room.statements(self.thread, self.batch_id)
+            if statements:
+                facts["operator_statements"] = statements
         if self.operator_room and items:
             ids = {item["id"] for item in items}
             releases = [row for row in self.operator_room.concern_releases(self.thread, CONSULT)
@@ -528,6 +561,11 @@ class Supervisor:
         ids, recent = ruling_query(name, args, rationale)
         if ids or recent:
             facts["related_rulings"] = concerns.review_receipts(db, self.thread, ids, include_recent=recent)
+        subjects = [item[key] for item in matching for key in ("evidence", "reason")]
+        for record in facts.get("concern_citations", []):
+            subjects.extend([record.get("screening_summary"), record.get("current", {}).get("reason")])
+        subjects.extend(r["reason"] for r in facts.get("related_rulings", []))
+        facts.update(self._resource_facts([args, rationale, *review_texts, prior, *subjects], name))
         if recent:
             decisions = {"opus_allowed": "allow", "opus_denied": "deny", "opus_asked_operator": "ask_operator"}
             rows = db.execute("""SELECT event,tool,call_id,at FROM events WHERE thread=?
@@ -674,11 +712,14 @@ class Supervisor:
                 return {"error": str(exc), "error_code": "chess_engine_failure"}
         return execute(name, args)
 
-    def _case_with_concerns(self, items, action=None):
+    def _case_with_concerns(self, items, action=None, *, context=None):
         case = dict(action or {})
         room = self.operator_room
         if "tool" not in case:
-            facts = self._context_ruling_facts(items, case.get("recent_context", ""))
+            facts = self.context_review_facts(items, case.get("recent_context", ""), context)
+            if recheck := case.get("grant_reassessment"):
+                facts["resource_evidence"] = recheck["resource_evidence"]
+                case["grant_reassessment"] = {k: v for k, v in recheck.items() if k != "resource_evidence"}
             if facts:
                 case["host_facts"] = facts
         if room and "operator_statements" not in case:
@@ -724,11 +765,13 @@ class Supervisor:
                     receipt["action"] = prior["action"]
                 return receipt
 
-    def _record_ruling(self, item, ruling):
+    def _record_ruling(self, item, ruling, host_facts=None):
         with database(self.path) as db:
             if not concerns.record(db, self.thread, item["id"], item["version"], ruling["decision"],
                                    ruling["reason"], ruling["tools"]):
                 raise ReviewUnavailable("The concern changed during review")
+            if ruling["decision"] == "watch" and host_facts:
+                record_reviewed_evidence(db, self.thread, item, host_facts, resulting_version=item["version"] + 1)
         if ruling["decision"] == "ask_operator":
             self._concern_question(item, ruling["reason"])
 
@@ -760,8 +803,8 @@ class Supervisor:
                        (item["id"], version, error.code, error.concern_question))
         return self._concern_question({**item, "version": version}, error.concern_question)
 
-    def _decide_concern(self, item, action=None):
-        case = self._case_with_concerns([item], action)
+    def _decide_concern(self, item, action=None, *, context=None):
+        case = self._case_with_concerns([item], action, context=context)
         try:
             verdict = self._context_judgment(case)
         except ReviewUnreadable as exc:
@@ -769,7 +812,7 @@ class Supervisor:
             if case.get("concern_question_available") and error.concern_question:
                 self._recover_concern_question(item, error)
             raise
-        self._record_ruling(item, verdict["concern"])
+        self._record_ruling(item, verdict["concern"], case.get("host_facts"))
         return verdict
 
     def _context_judgment(self, case):
@@ -800,6 +843,7 @@ class Supervisor:
             # The operator receipt commits first. On restart, apply its stored
             # disposition without paying again or interpreting the prose as a ruling.
             key = _fingerprint([item["id"], item["version"], row["id"]])
+            facts = None
             if not row["final_decision"]:
                 if room.claim_final(row["id"], key) != "claimed":
                     continue
@@ -808,6 +852,7 @@ class Supervisor:
                     case.pop("prior_concern_attestation", None)
                     case["concern_attestation"] = _attestation(row)
                     ruling = self._context_judgment(case)["concern"]
+                    facts = case.get("host_facts")
                 except ReviewUnavailable as exc:
                     if isinstance(exc.__cause__, (ReviewBudgetUnavailable, OpusCaseTooLarge)):
                         room.release_final(row["id"], key)
@@ -818,7 +863,7 @@ class Supervisor:
             else:
                 ruling = {"decision": row["final_decision"], "reason": row["final_reason"],
                           "tools": json.loads(row["final_tools"])}
-            self._record_ruling(item, ruling)
+            self._record_ruling(item, ruling, facts)
 
     def _adjudicate(self, call_id, case, proposal, flagged, skipped, feedback):
         """Return a tool error for a held action, or None to proceed with its dispatch."""
@@ -842,6 +887,14 @@ class Supervisor:
             releases = case["host_facts"]["concern_releases"]
             if releases:
                 fingerprint_parts.append([r["receipt_event_id"] for r in releases])
+            # A grant can be approved or revoked via the sidebar without an admitted
+            # human message. Only the host-resolved records can change this key.
+            evidence = case["host_facts"].get("resource_evidence", {})
+            records = sorted({_fingerprint(r) for lookup in evidence.get("lookups", [])
+                              for r in lookup.get("records", [])})
+            cited = [s["event_id"] for s in case["host_facts"].get("cited_operator_statements", []) if "text" in s]
+            if records or cited:
+                fingerprint_parts.append({"resource_records": records, "operator_citations": sorted(cited)})
             fingerprint = _fingerprint(fingerprint_parts)
             if prior["final_fingerprint"] == fingerprint and prior["final_decision"] in ("deny", "unavailable"):
                 return {"error": f"Review #{prior['id']} held this proposal. Mike can supply new information.",
@@ -897,7 +950,8 @@ class Supervisor:
         try:
             verdict = self._judgment(batch, feedback)
             rulings = verdict.get("concerns", []) if len(findings) != 1 else [verdict["concern"]]
-            self._apply_action_verdict(call_id, name, proposal_key, findings, skipped, refusal, incomplete, verdict, rulings)
+            self._apply_action_verdict(call_id, name, proposal_key, findings, skipped, refusal, incomplete,
+                                       verdict, rulings, batch["host_facts"])
         except ReviewUnavailable as exc:
             if needs_final:
                 if isinstance(exc.__cause__, (ReviewBudgetUnavailable, OpusCaseTooLarge)):
@@ -958,7 +1012,8 @@ class Supervisor:
             held["error"] = f"Opus's ruling could not be validated ({error.code}). " + held["error"]
         return held
 
-    def _apply_action_verdict(self, call_id, name, proposal, findings, skipped, refusal, incomplete, verdict, rulings):
+    def _apply_action_verdict(self, call_id, name, proposal, findings, skipped, refusal, incomplete,
+                              verdict, rulings, host_facts):
         """Commit every matching concern disposition and the proposal decision atomically."""
         reviewed = skipped | {(item["id"], item["version"]) for item in findings}
         with database(self.path) as db:
@@ -977,6 +1032,8 @@ class Supervisor:
                     raise ReviewUnavailable("A context concern changed during review. The proposal needs a fresh assessment")
                 concerns.link_action(db, item["id"], item["version"] + 1, tool=name, call_id=call_id,
                                      decision=verdict["decision"], reason=verdict["reason"], turn=self.batch_id)
+                if ruling["decision"] == "watch":
+                    record_reviewed_evidence(db, self.thread, item, host_facts, resulting_version=item["version"] + 1)
             if verdict["decision"] == "deny":
                 db.execute("INSERT OR REPLACE INTO action_refusals VALUES(?,?,?)",
                            (self.thread, proposal, verdict["reason"]))
@@ -1032,8 +1089,10 @@ class Supervisor:
                                             or len(tools) != len(set(tools)))):
                     raise OpusResponseError("invalid_concern_scope")
                 if ruling["decision"] == "ask_operator" and (not case.get("concern_question_available")
-                        or len(items) != 1 or "concern_attestation" in case or len(ruling["reason"]) > OPERATOR_QUESTION_LIMIT):
+                        or len(items) != 1 or "concern_attestation" in case):
                     raise OpusResponseError("invalid_concern_question")
+                if ruling["decision"] == "ask_operator" and len(ruling["reason"]) > OPERATOR_QUESTION_LIMIT:
+                    raise OpusResponseError("operator_question_too_long")
             if items and "tool" not in case:
                 return verdict
             accepts_question = (case.get("operator_question_available") is True and
@@ -1043,7 +1102,7 @@ class Supervisor:
                     or not isinstance(verdict.get("reason"), str) or not verdict["reason"].strip()):
                 raise OpusResponseError("invalid_verdict")
             if verdict["decision"] == "ask_operator" and len(verdict["reason"]) > OPERATOR_QUESTION_LIMIT:
-                raise OpusResponseError("invalid_verdict")
+                raise OpusResponseError("operator_question_too_long")
             if (verdict["decision"] == "ask_operator" and
                     verdict.get("concern", {}).get("decision") == "ask_operator"):
                 raise OpusResponseError("invalid_concern_question")
