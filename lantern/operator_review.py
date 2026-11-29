@@ -1,6 +1,7 @@
 """Private operator questions and attestations for the bound chat room."""
 
 import json
+import re
 
 from .chat_store import ChatStore
 from .concerns import applicable_scopes, validate_scope
@@ -9,6 +10,7 @@ from .review_policy import ARCHIVE_REVIEW_ID
 
 MAX_ANSWER = 2000
 MAX_STATEMENT = 1200
+_ROOM_REFERENCE = re.compile(r"(?<![\w:])room:([1-9][0-9]{0,18})(?![\w:])", re.IGNORECASE)
 
 
 def _text(value, limit, label, *, empty=False):
@@ -228,6 +230,42 @@ class ReviewRoom:
             else:
                 statement.update(omitted=True, length=len(row["text"]))
             result.append(statement)
+        return result
+
+    def cited_statements(self, thread, batch_id, texts):
+        """Resolve up to three explicit room references against the admitted human inbox."""
+        if batch_id is None:
+            return []
+        ids = []
+        for text in texts:
+            if isinstance(text, str):
+                for match in _ROOM_REFERENCE.finditer(text):
+                    number = int(match[1])
+                    if number < 2**63 and number not in ids:
+                        ids.append(number)
+                    if len(ids) == 3:
+                        break
+            if len(ids) == 3:
+                break
+        if not ids:
+            return []
+        with self.store._connect() as db:
+            marks = ",".join("?" for _ in ids)
+            rows = db.execute(f"""SELECT e.id,e.at,e.text FROM events e JOIN inbox i ON i.event_id=e.id
+                WHERE e.id IN ({marks}) AND e.role='operator' AND i.batch_id<=?
+                AND EXISTS(SELECT 1 FROM batches WHERE id=?)
+                AND EXISTS(SELECT 1 FROM room WHERE thread_id=?)""", (*ids, batch_id, batch_id, thread))
+            found = {r["id"]: r for r in rows}
+        result = []
+        for number in ids:
+            item = {"event_id": number, "resolution": "no_admitted_operator_statement"}
+            if row := found.get(number):
+                item.update(resolution="authenticated_operator", at=row["at"])
+                if len(row["text"]) <= 2400:
+                    item["text"] = row["text"]
+                else:
+                    item.update(omitted=True, length=len(row["text"]))
+            result.append(item)
         return result
 
     def claim_final(self, review_id, fingerprint):

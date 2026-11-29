@@ -100,6 +100,25 @@ class OpusAuditTests(unittest.TestCase):
         self.assertEqual((row["validation"], row["billing"]), ("malformed_xml", "metered"))
         self.assert_archived(row, body)
 
+    def test_question_shortening_records_separate_bills_and_original_shadow_result(self):
+        original = wire_reply('<review decision="ask_operator">' + "Context. " * 140 + 'May I read it?</review>')
+        revised = wire_reply('<review decision="ask_operator">May I read the approved checkout?</review>')
+        self.connection.getresponse.side_effect = [http_response(raw) for raw in (original, revised)]
+        events = []
+        result = opus.review(self.call, {"tool": "workspace_write", "operator_question_available": True},
+                             observer=events.append)
+        self.assertEqual(result["decision"], "ask_operator")
+        first, second = self.rows()
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual([r["validation"] for r in (first, second)], ["operator_question_too_long", "question_reformatted"])
+        self.assertEqual([r["billing"] for r in (first, second)], ["metered", "metered"])
+        self.assertEqual([r["batch_id"] for r in (first, second)], [8, 8])
+        self.assert_archived(first, original)
+        self.assert_archived(second, revised)
+        event, = events
+        self.assertEqual((event["request_id"], event["status"], event["error"], event["opus_result"]),
+                         (first["id"], "invalid_opus", "operator_question_too_long", None))
+
     def test_capture_precedes_http_json_and_size_checks(self):
         cases = [
             (403, b"denied\xff\x00", HTTPRejection, "http_403"),
