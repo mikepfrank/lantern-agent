@@ -383,7 +383,10 @@ class TransportTests(unittest.TestCase):
             with self.gateway("fastest") as gate:
                 self.assertEqual(self.request(gate, input="a" * 1024)[0], 413)
             with self.gateway("fastest", long_native_history=True) as gate:
-                self.assertEqual(self.request(gate, input="a" * 1024)[0], 200)
+                self.assertEqual(self.request(gate, input="a" * 1024, tools=[])[0], 400)
+                self.assertTrue(gate.evidence[-1]["retry_native_compaction"])
+                self.assertEqual(self.request(gate, input="a" * 1024)[0], 413)
+                self.assertIn("restored native request", gate.evidence[-1]["error"])
 
     def test_parallel_rolling_speaker_has_separate_checkpoint_billing_and_native_clock(self):
         speaker, control = [TrialIdentity("period", p) for p in ("batched", "compaction")]

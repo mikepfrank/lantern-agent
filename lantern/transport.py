@@ -656,13 +656,13 @@ class OpenRouterGateway:
                 break
         if not records or records[-1]["status"] != "completed" or records[-1].get("client_disconnected"):
             return "The gateway did not observe a completed final response"
-        for index, entry in enumerate(records[:-1]):
+        later_checkpoint = records[-1].get("offered_tools") == []
+        for entry in reversed(records[:-1]):
             status = entry["status"]
             if status == "completed":
+                later_checkpoint |= entry.get("offered_tools") == []
                 continue
-            if entry.get("retry_native_compaction") and any(
-                later["status"] == "completed" and later.get("offered_tools") == [] for later in records[index + 1:]
-            ):
+            if entry.get("retry_native_compaction") and later_checkpoint:
                 continue
             if entry.get("steer_acknowledged") and (
                 (status in {"unconfirmed", "incomplete", "failed"} and "error" not in entry)
@@ -778,7 +778,10 @@ class OpenRouterGateway:
                     if rolling is None:
                         prepared["input"] = _with_request_context(prepared["input"], current_tools, compacted)
                         body = json.dumps(prepared, allow_nan=False, separators=(",", ":")).encode()
-                        if (not offered and gateway.native_byte_limit > MAX_REQUEST_BYTES and length > MAX_REQUEST_BYTES):
+                        if length > MAX_REQUEST_BYTES:
+                            if offered:
+                                evidence["error"] = "restored native request still exceeds the ordinary gateway limit"
+                                return self.fail(413, evidence["error"])
                             # Native checkpointing can shorten its oldest items and
                             # retry a structured context-length refusal locally.
                             evidence["retry_native_compaction"] = True
@@ -788,7 +791,7 @@ class OpenRouterGateway:
                         if trial_base is not None:
                             control_wire = prepared
                     else:
-                        if control is not None:
+                        if control is not None and length <= MAX_REQUEST_BYTES:
                             control_wire = control["identity"].prepare(trial_base)
                             if gateway.handoff_due is not None:
                                 _handoff_event(control_wire, gateway.handoff_due)

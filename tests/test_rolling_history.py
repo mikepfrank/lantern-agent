@@ -165,6 +165,22 @@ class RawHistoryTests(unittest.TestCase):
         self.assertNotIn("internal_chat_message_metadata_passthrough", src.trusted_scaffold[1])
         with self.assertRaisesRegex(ValueError, "persona"):
             read_dispatch_sources(self.path, "fixture", "t1", persona="Different persona")
+        question = item("message", role="user", content="Question")
+        prefix = self.path.read_bytes()[:-len(question)]
+        def refresh(provenance):
+            self.path.write_bytes(prefix + item("message", role="developer", id="skills-update",
+                content=[{"type":"input_text","text":"Refreshed skills."}],
+                internal_chat_message_metadata_passthrough={
+                    "content_item_kinds":["host_skills.instructions"],
+                    "content_item_metadata":[{"provenance":provenance}]}) + question)
+        refresh({"type":"skills"})
+        src = read_dispatch_sources(self.path, "fixture", "t1", persona="Trial persona.")
+        self.assertEqual([i["content"][0]["text"] for i in src.trusted_scaffold],
+                         [BASE_INSTRUCTIONS, "Trial persona.", "Refreshed skills."])
+        for provenance in ({"type":"user"}, {"type":"skills", "hook":True}):
+            refresh(provenance)
+            with self.assertRaisesRegex(ValueError, "privileged content"):
+                read_dispatch_sources(self.path, "fixture", "t1", persona="Trial persona.")
         meta["content_item_metadata"][1]["provenance"]["type"] = "user"
         store(first, meta)
         with self.assertRaisesRegex(ValueError, "privileged content"):
