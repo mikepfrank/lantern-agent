@@ -34,6 +34,10 @@ class BudgetTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM requests").fetchone(), (2,))
                 self.assertEqual(db.execute("""SELECT oldest_ref,newest_ref,evicted_items,prepared_input_tokens_estimate
                     FROM request_context ORDER BY rowid DESC LIMIT 1""").fetchone(), ("b/1", "c/3", 1, 250))
+            restarted.reserve(wire, thread="trial", batch_id=3, rolling_context=context,
+                              trial_scope="new-epoch", trial_mode="batched")
+            self.assertEqual(restarted.latest_rolling_cursor("trial", "batched", 4, "new-epoch"), ("a/1", "b/2"))
+            self.assertEqual(restarted.latest_rolling_cursor("trial", "batched", 4), ("b/1", "c/3"))
 
     def test_context_is_durable_on_admission_and_legacy_receipts_remain_unknown(self):
         with tempfile.TemporaryDirectory() as folder:

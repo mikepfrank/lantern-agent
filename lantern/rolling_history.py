@@ -59,7 +59,7 @@ def _read_dispatch(path, thread_id, turn_id, persona=None):
     return DispatchSources(tuple(turns), current, tuple(scaffold))
 
 
-def _persona_item(item, persona):
+def _instruction_item(item, persona, *, delta=False):
     if not item or item.get("role") != "developer" or not isinstance(item.get("id"), str) or not item["id"]:
         raise ValueError("Missing the native trial persona instructions.")
     parts = item.get("content")
@@ -69,10 +69,15 @@ def _persona_item(item, persona):
     kinds = meta.get("content_item_kinds")
     provenance = meta.get("content_item_metadata")
     if not (isinstance(parts, list) and parts and all(isinstance(v, dict) for v in parts)
-            and parts[0] == {"type": "input_text", "text": persona} and isinstance(kinds, list)
+            and isinstance(kinds, list)
             and isinstance(provenance, list) and len(parts) == len(kinds) == len(provenance)
-            and kinds[0] == "generic.developer_instructions" and all(isinstance(k, str) for k in kinds)
+            and all(isinstance(k, str) for k in kinds)
             and len(kinds) == len(set(kinds))):
+        raise ValueError("Native developer instructions do not match the configured trial persona.")
+    if delta:
+        if "generic.developer_instructions" in kinds:
+            raise ValueError("Unexpected persona change in a native instruction update.")
+    elif kinds[0] != "generic.developer_instructions" or parts[0] != {"type": "input_text", "text": persona}:
         raise ValueError("Native developer instructions do not match the configured trial persona.")
     origins = {"generic.developer_instructions": "developer_instructions",
                "host_skills.instructions": "skills", "permissions.instructions": "harness"}
@@ -124,7 +129,7 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
         seen_turns, seen_calls, pending = set(), set(), set()
         items = []
         visible_messages = set()
-        latest_host = None
+        host_items = []
         output_start = 0
         receipt = None
         while stream.tell() < size:
@@ -185,7 +190,12 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
             item_type = payload.get("type")
             if item_type == "message":
                 if payload.get("role") in ("system", "developer"):
-                    latest_host = payload
+                    if persona is not None:
+                        meta = payload.get("internal_chat_message_metadata_passthrough")
+                        kinds = meta.get("content_item_kinds") if isinstance(meta, dict) else None
+                        if isinstance(kinds, list) and "generic.developer_instructions" in kinds:
+                            host_items.clear()
+                        host_items.append(payload)
                     continue
                 if payload.get("role") not in ("user", "assistant"):
                     raise ValueError("Unsupported message role in native history.")
@@ -223,5 +233,10 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                     or latest.st_mtime_ns != snapshot.st_mtime_ns):
                 raise ValueError("Native history changed while reading the dispatch cutoff.")
             if persona is not None:
-                scaffold.append(_persona_item(latest_host, persona))
+                if not host_items:
+                    raise ValueError("Missing the native trial persona instructions.")
+                # On resume the runtime may append a skills/permissions refresh after
+                # the complete persona. Retain its own wire item and check its origin.
+                scaffold.extend(_instruction_item(item, persona, delta=index > 0)
+                                for index, item in enumerate(host_items))
             yield RawTurn(key, tuple(items))

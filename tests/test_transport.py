@@ -24,6 +24,7 @@ from lantern.image_ref import image_reference
 from lantern.chat_store import Event as RoomEvent
 from lantern.independent_tools import PROVIDER_STATS_TOOL
 from lantern.routing import ROUTE_TOOL
+from lantern.trial_identity import TrialIdentity
 
 
 CHESS = {"name": "chess", "description": "Inspect a position", "inputSchema": {"type": "object"}}
@@ -338,6 +339,94 @@ class TransportTests(unittest.TestCase):
                 self.settle.assert_called_with(31, Decimal("0.000041"))
                 self.assertEqual(gate.evidence[-1]["status"], "completed")
                 self.assertEqual(gate.evidence[-1]["input_tokens"], 100)
+
+    def test_trial_marker_and_capture_are_host_owned_and_reviewed(self):
+        identity = TrialIdentity("run-one", "compaction", "nebius/fp4")
+        capture = Mock()
+        with self.gateway("fastest", trial_identity=identity, on_trial_admitted=capture,
+                          operator_context="Operator.") as gate:
+            original = [{"role": "user", "content": "A reading?"}]
+            self.assertEqual(self.request(gate, input=original, instructions="Task.", session_id="forged")[0], 200)
+            sent, headers = self.wire[-1]
+            self.assertEqual(sent["instructions"], identity.marker + "\n\nOperator.\n\nTask.")
+            self.assertEqual(sent["session_id"], identity.session_id)
+            self.assertEqual(sent["provider"]["only"], ["nebius/fp4"])
+            self.assertFalse(sent["provider"]["allow_fallbacks"])
+            self.assertEqual(headers["X-OpenRouter-Cache"], "false")
+            self.observe.assert_called_once_with(sent)
+            record = capture.call_args.kwargs
+            self.assertEqual(record["native_input"], original)
+            self.assertEqual(record["prepared"]["instructions"], "Operator.\n\nTask.")
+            self.assertNotIn("session_id", record["prepared"])
+            self.assertEqual(record["reservation"], 31)
+            self.assertEqual(record["prepared"]["input"], original)
+            self.assertEqual(self.request(gate, input=original, tools=[])[0], 200)
+            self.assertTrue(self.wire[-1][0]["instructions"].startswith(identity.marker))
+            capture.assert_called_once()
+            self.observe.side_effect = RuntimeError()
+            self.assertEqual(self.request(gate, input=original)[0], 503)
+            capture.assert_called_once()
+            self.observe.side_effect = None
+            capture.side_effect = RuntimeError("private history")
+            self.assertEqual(self.request(gate, input=original)[0], 200)
+            self.assertEqual(gate.evidence[-1]["trial_capture"], "unavailable")
+            self.assertNotIn("private history", str(gate.evidence))
+        with self.gateway("fastest") as gate:
+            self.assertEqual(self.request(gate, input=original, session_id="forged")[0], 200)
+            self.assertNotIn("session_id", self.wire[-1][0])
+            self.assertNotIn("X-OpenRouter-Cache", self.wire[-1][1])
+
+    def test_extended_native_ingress_requires_opt_in(self):
+        # Scale down the normal limit to exercise full HTTP handling without
+        # constructing large JSON or exceeding socket buffers on Windows.
+        with patch("lantern.transport.MAX_REQUEST_BYTES", 512):
+            with self.gateway("fastest") as gate:
+                self.assertEqual(self.request(gate, input="a" * 1024)[0], 413)
+            with self.gateway("fastest", long_native_history=True) as gate:
+                self.assertEqual(self.request(gate, input="a" * 1024)[0], 200)
+
+    def test_parallel_rolling_speaker_has_separate_checkpoint_billing_and_native_clock(self):
+        speaker, control = [TrialIdentity("period", p) for p in ("batched", "compaction")]
+        clock = {"input_tokens": 5000, "output_tokens": 100, "total_tokens": 5100}
+        control_hooks = {"identity": control, "reserve": Mock(return_value="checkpoint"),
+                         "observe": Mock(), "finish": Mock(), "settle": Mock()}
+        finish = Mock()
+        capture = Mock(return_value=lambda: clock)
+
+        class Rolling:
+            def admit(self, request, _native, *, reserve, **_kwargs):
+                wire = {**request, "input": [{"role": "user", "content": "selected suffix"}]}
+                return wire, json.dumps(wire).encode(), reserve(wire, rolling_context={})
+
+        with self.gateway("fastest", trial_rolling=Rolling(), trial_identity=speaker, finish=finish,
+                          trial_compaction_hooks=control_hooks, on_trial_admitted=capture) as gate:
+            status, response = self.request(gate, input=[{"role": "user", "content": "full native history"}])
+            self.assertEqual(status, 200)
+            self.assertEqual(self.wire[-1][0]["instructions"].splitlines()[0], speaker.marker)
+            self.assertIn("selected suffix", json.dumps(self.wire[-1][0]["input"]))
+            sample = capture.call_args.kwargs
+            counterpart = sample["compaction_wire"]
+            self.assertTrue(counterpart["instructions"].startswith(control.marker))
+            self.assertIn("full native history", json.dumps(counterpart["input"]))
+            self.assertEqual(sample["visible_policy"], "batched")
+            terminal = json.loads(response.split(b"data: ")[1])
+            self.assertEqual(terminal["response"]["usage"], clock)
+            self.assertEqual(finish.call_args.args, (31, Decimal("0.000041")))
+            self.assertEqual(gate.evidence[-1]["input_tokens"], 100)
+            self.assertEqual(gate.evidence[-1]["trial_carrier_usage"], "measured")
+            control_hooks["finish"].assert_not_called()
+            capture.return_value = lambda: None
+            status, response = self.request(gate)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(response.split(b"data: ")[1])["response"]["usage"]["input_tokens"], 100)
+            self.assertEqual(gate.evidence[-1]["trial_carrier_usage"], "unavailable")
+            self.assertEqual(self.request(gate, tools=[])[0], 200)
+            checkpoint = self.wire[-1][0]
+            self.assertTrue(checkpoint["instructions"].startswith(control.marker))
+            control_hooks["reserve"].assert_called_once_with(checkpoint)
+            control_hooks["observe"].assert_called_once_with(checkpoint)
+            self.assertEqual(control_hooks["finish"].call_args.args, ("checkpoint", Decimal("0.000041")))
+            self.assertEqual(capture.call_count, 2)
 
     def test_tool_provider_exclusion_tracks_whether_calls_are_enabled(self):
         named = {"type": "function", "name": "chess"}

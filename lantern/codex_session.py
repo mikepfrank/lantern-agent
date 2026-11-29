@@ -66,6 +66,33 @@ DISABLED_FEATURES = (
 MAX_FRAME = 4 * 1024 * 1024
 
 
+def needs_native_restore(home, thread_id, *, byte_threshold):
+    """Measure the resident response items since the last native checkpoint.
+
+    Only call at a transition away from a pinned rolling speaker. Its most
+    recent upstream usage describes a selected suffix rather than this carrier.
+    """
+    from .history_calls import MAX_LINE, _record
+    from .thread_upgrade import _room_rollout
+
+    if not thread_id:
+        return False
+    if type(byte_threshold) is not int or byte_threshold < 1:
+        raise ValueError("A positive native restoration threshold is required.")
+    size = 0
+    with _room_rollout(home, thread_id).open("rb") as stream:
+        for line in iter(lambda: stream.readline(MAX_LINE + 1), b""):
+            if len(line) > MAX_LINE or not line.endswith(b"\n"):
+                raise CodexError("Cannot measure an incomplete or oversized native history record.")
+            record = _record(line)
+            if record["type"] == "compacted":
+                size = len(json.dumps(record["payload"].get("replacement_history") or [],
+                                      ensure_ascii=False, separators=(",", ":")).encode())
+            elif record["type"] == "response_item":
+                size += len(line)
+    return size >= byte_threshold
+
+
 def _isolation_args(model: str, provider: str, base_url: str | None) -> list[str]:
     settings = [
         'sandbox_mode="read-only"', 'approval_policy="never"', 'web_search="disabled"',
@@ -353,7 +380,7 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
                    confirm_steer: Callable[[int | None], None] | None = None,
                    on_steer_sent: Callable[[int | None], None] | None = None,
                    env: dict[str, str] | None = None, base_url: str | None = None,
-                   timeout: float = 180.0) -> TurnResult:
+                   timeout: float = 180.0, rolling_input=False, restore_native=False) -> TurnResult:
     """Start or resume with a local gateway URL or the caller's isolated config.toml.
 
     on_thread runs before inference so the caller can durably record a new thread.
@@ -367,12 +394,21 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
     """
     if take_input is not None and return_input is None:
         raise ValueError("Steering requires a way to return undelivered input")
+    if restore_native and (not thread_id or rolling_input):
+        raise ValueError("Native restoration requires a resumed compaction turn.")
     workspace = workspace.resolve(strict=True)
     home = codex_home.resolve(strict=True)
     if thread_id is not None:
         UUID(thread_id)
+    native_args = _isolation_args(model, provider, base_url)
+    if rolling_input:
+        # The gateway sizes the actual upstream window. The native client only
+        # carries a local transcript to that gateway and must not summarize it.
+        # Overrides belong to this process only; resuming compaction restores
+        # the ordinary thread settings without modifying its configuration file.
+        native_args.extend(["-c", "model_context_window=33554432", "-c", "model_auto_compact_token_limit=33554432"])
     process = await asyncio.create_subprocess_exec(
-        codex_bin, "app-server", "--stdio", "--strict-config", *_isolation_args(model, provider, base_url),
+        codex_bin, "app-server", "--stdio", "--strict-config", *native_args,
         cwd=workspace, env=_child_environment(home, env or {}),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=MAX_FRAME,
@@ -409,6 +445,14 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
             peer.thread_id = tid
             if on_thread:
                 on_thread(tid)
+            if restore_native:
+                # One native checkpoint before starting the real input. Its own
+                # events have a different turn ID and cannot bind the room turn.
+                checkpoint_peer = _Peer(process, [], dispatch, None, on_compaction, on_context_window, None)
+                checkpoint_peer.seq, checkpoint_peer.thread_id = peer.seq, tid
+                await checkpoint_peer.request("thread/compact/start", {"threadId": tid})
+                await checkpoint_peer.finish_turn(None, None)
+                peer.seq = checkpoint_peer.seq
             resp = await peer.request("turn/start", {
                 "threadId": tid, "model": model, "approvalPolicy": "never",
                 "environments": [], "runtimeWorkspaceRoots": [],

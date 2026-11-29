@@ -80,7 +80,7 @@ def _compare_requests(rows):
         if prior is None:
             continue
         # A rollout may be upgraded mid-period, so skip boundary comparisons across modes.
-        if row.get("mode") == prior.get("mode") and row.get("batch_size") == prior.get("batch_size"):
+        if all(row.get(field) == prior.get(field) for field in ("mode", "batch_size", "trial_scope", "trial_mode")):
             field = "oldest_ref" if row.get("mode") in ("max_fit", "batched") else "oldest_fingerprint"
             if row.get(field) and prior.get(field):
                 row["oldest_changed"] = row[field] != prior[field]
@@ -146,9 +146,11 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
     rows.sort(key=lambda r: (r.get("at") is None, r.get("at") or "", r["id"]))
     _compare_requests(rows)
     _mark_first_tool_dispatches(rows)
-    groups, kinds, rolling = defaultdict(list), defaultdict(list), defaultdict(list)
+    groups, kinds, rolling, trials = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
     for row in rows:
         groups[row.get("mode"), row.get("provider")].append(row)
+        if row.get("trial_scope"):
+            trials[row["trial_scope"], row["trial_mode"], row["mode"], row.get("provider")].append(row)
         if row.get("request_kind"):
             kinds[row["request_kind"]].append(row)
         if row.get("mode") in ("max_fit", "batched"):
@@ -160,6 +162,13 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
         "requests_by_mode_and_provider": [{"mode": mode, "provider": provider, **_summarize(group)}
             for (mode, provider), group in sorted(groups.items(), key=lambda kv: tuple(s or "" for s in kv[0]))],
         "requests_by_observed_kind": {kind: _summarize(group) for kind, group in sorted(kinds.items())},
+        "room_trial_requests": [
+            {"scope": scope, "selection": selection, "speaker": speaker, "provider": provider,
+             "native_clock_measured": sum(r.get("trial_carrier_usage") == "measured" for r in group),
+             "native_clock_unavailable": sum(r.get("trial_carrier_usage") == "unavailable" for r in group),
+             **_summarize(group)}
+            for (scope, selection, speaker, provider), group in
+            sorted(trials.items(), key=lambda kv: tuple(s or "" for s in kv[0]))],
         "rolling_requests_by_phase": [
             {"mode": mode, "batch_size": size, "phase": phase, **_summarize(group)}
             for (mode, size, phase), group in sorted(rolling.items())],
@@ -175,7 +184,8 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
             "in tokens, zero if every paired estimate covered usage, or null if no pairs exist. "
             "Settled spend includes confirmed zero charges and is a lower bound while any charge is outstanding. "
             "TTFT includes the first generated delta on every request with observed timing. "
-            "Opening comparisons use adjacent admissions with the same thread, mode and batch size. "
+            "Opening comparisons use adjacent admissions with the same thread, mode, batch size and trial selection. "
+            "Room trial requests cover the visible policy. Separate hidden-arm ledgers join through the trial manifest. "
             "Rolling tracks the original event reference. Compaction uses a fingerprint of the first visible item. "
             "The post-compaction request sample starts at an observed usable, completed native compaction "
             "response and counts the first subsequent tool-enabled upstream dispatch in that thread and interval. "

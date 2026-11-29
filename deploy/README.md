@@ -20,6 +20,61 @@ The default run uses an offline responder. An operator can explicitly select Ope
 
 Both rolling modes initially budget one token per UTF-8 byte of text. Compare the estimates with actual provider input tokens in the `context-costs` report before interpreting costs at a given window size. Use `--bytes-per-token` to apply the same calibrated estimate to both modes. Each run saves that setting, the window size, output reserve, batch size, route and input digest in `run.json`.
 
+### Selecting a policy in the private room
+
+Once the trial worker is installed, Mike can send one command on its own line in the signed-in web room or operator terminal. The Service replies in the conversation. Each admitted turn, including its tool continuations, keeps the policy chosen at its start. A command sent during a turn takes effect when the worker starts the next turn. Lantern has no tool for changing this setting.
+
+| Operator command | Effect |
+| --- | --- |
+| `/context status` | Report the selected policy and the policy of an ongoing turn. |
+| `/context compaction` | Choose the native checkpoint policy to answer. |
+| `/context max-fit` | Choose the largest recent window of original history that fits. |
+| `/context batched` | Choose the rolling policy that drops older history in batches. |
+| `/context parallel` | Keep the selected speaker and run both other policies privately on matching requests. Compaction speaks if the trial was off. |
+| `/context single` | Continue with the same speaker alone. |
+| `/context off` | End the trial and return to ordinary, unmarked compaction. |
+
+**Sequential interaction.** Select a policy and use `/context single` if a parallel comparison is already running. Each of your follow-ups can respond to the chosen policy’s actual reply. Switching policies keeps the same conversation, trial identifier, policy markers and saved rolling-window positions. Turning the trial off and starting another creates fresh markers and a new comparison directory. For a comparison over separate time periods, record the switch times, allow for warm-up, and keep the real gaps between your turns.
+
+**Parallel comparison.** All three policies receive the shared conversation up to the same request and can generate real replies. Only the selected speaker sends messages to the room or executes tools. Its actual messages and tool results are the shared history for the next request. Each hidden context receives its own Luna screen. If it requires escalation, the observer skips that sample. The hidden calls can overlap one another and the room request. Their launch order alternates across matched steps, and each policy processes its steps chronologically. Send `/context batched` during parallel operation, for example, to put that policy in the room and move the previous speaker into the background. The worker drains prior comparisons at a speaker change. `/context single` and `/context off` stop pending comparisons. Requests already dispatched may incur charges.
+
+Throughout parallel operation, the native thread retains the compaction policy’s checkpoints. When a rolling policy speaks, its counterpart can use a checkpoint to generate a hidden reply, and the rolling policy can still retrieve the original history. The native checkpoint scheduler can wait up to 30 seconds for the hidden compaction call’s input and output counts. Missing measurements can change subsequent checkpoint timing. The provider’s original charges and token counts remain assigned to each actual call.
+
+The default comparison records up to 32 matched tool-enabled steps per trial, with up to two hidden Qwen replies per step. Native checkpoint summaries are additional calls. A slow observer can fill the two-step queue. Skipped steps and local rejections remain in the comparison records. Restarts do not repeat an already claimed step. Visible calls across all speaker choices share the usual $10 UTC-day room allowance. Each policy’s hidden requests have a separate $10 UTC-day allowance within that trial directory. Hidden native summaries use the compaction policy’s private allowance. Starting a fresh trial creates separate private ledgers. Provider billing includes actual charges across all directories and any paid supervisory reviews.
+
+On Lightsail, private trial results live under `~/.local/state/lantern/rolling-trials/SCOPE/`. Substitute the directory for the trial you want to inspect:
+
+```sh
+state=~/.local/state/lantern
+run_dir="$state/rolling-trials/SCOPE"
+python -m lantern rolling-trial-compare "$run_dir/receipts.json" \
+  --room-ledger "$state/usage.sqlite" \
+  --compaction "$run_dir/compaction/usage.sqlite" \
+  --max-fit "$run_dir/max_fit/usage.sqlite" \
+  --batched "$run_dir/batched/usage.sqlite"
+```
+
+The manifest links the actual admission IDs and identifies the speaker for each step. Each policy’s numbered JSON files hold its private replies or outcomes on steps when it was hidden. The `arms` table in `pairs.sqlite` records skipped and failed comparisons. A pending entry after an interrupted worker can have unknown cost. `parallel_compaction_summary_calls_in_scope` reports the tool-free compaction charges across both the room and private compaction ledgers, separately from ordinary matched replies. It covers the whole parallel phase within the trial scope, including checkpoints outside the matched steps. Examine reported provider, cached-token coverage, time to first token, cost and actual answer quality together.
+
+Service settings for the live trial include `LANTERN_TRIAL_PROVIDER` (optional exact endpoint), `LANTERN_TRIAL_WINDOW_TOKENS`, `LANTERN_TRIAL_BATCH_SIZE`, `LANTERN_TRIAL_BYTES_PER_TOKEN` and `LANTERN_TRIAL_SHADOW_STEPS`. For a controlled cost comparison, choose an endpoint with reported cache reads for all three policies. Requests carry distinct stable instruction markers and session IDs, and turn off OpenRouter’s whole-response cache. Re-run with ordinary routing separately to measure the operator’s typical experience.
+
+### Rehearsing the cache-isolation check
+
+Run this example offline to verify the nine synthetic requests and their ordering:
+
+```sh
+python -m lantern rolling-cache-check trial-cache-offline --endpoint nebius/fp4
+```
+
+For a real measurement, supply an OpenRouter key in the environment and a new private output directory:
+
+```sh
+python -m lantern rolling-cache-check trial-cache-measured --endpoint nebius/fp4 \
+  --openrouter --max-requests 9 --max-usd 11
+```
+
+The dollar limit bounds the worst-case reservations at admission. Inspect `check.json` for warm controls, each marker's first use, return visits and endpoint consistency. A fixture-only run supplies no evidence about a provider's cache. The preflight uses a synthetic tool schema, so repeat the check with representative timing and account for the room’s shared tool-template size when interpreting real observations.
+
 ## Install a reviewed revision
 
 For routine worker updates on the existing Lightsail host, sign in as `ec2-user` and run `/usr/local/bin/lantern-update-worker`. From the laptop, use `ssh lightsail /usr/local/bin/lantern-update-worker`. The command fetches the public repository's `main`, runs the regression suite, and invokes the worker-only installer at an idle boundary. If the worker is busy, rerun the command after the current turn and usage settlement finish. If the running worker already matches `main`, the command exits immediately after the version check. Pass a full commit SHA to require that exact revision at the tip of `main`.
@@ -192,6 +247,32 @@ ssh -t lightsail "sudo -iu lantern lantern"
 Within an existing `lantern` shell, run `lantern`. Use `lantern status`, `lantern history`, and `lantern usage` for one-shot checks. The system unit is enabled across boots. Worker logs are available to the administrator with `sudo journalctl -u lantern-chat.service`.
 
 The unit passes `--heartbeat-minutes 60`. At startup the worker uses its active configuration to synchronize the native tool definitions in the private room's header and its same-thread compaction checkpoints. This covers additions, removals and revised schemas. The worker holds its exclusive lock and takes a private backup before changing the saved metadata and history offsets. Current migrations store the original rollout and the target registry under `operator-backups/room-tools-v2/`. The pinned persona, messages and thread ID survive the update. A later restart uses the saved heartbeat cadence. Inspect it with `lantern schedule`. The worker reads and writes project files under `workspace/files/` through supervised tools.
+
+## What Qwen receives after a checkpoint
+
+The Responses request has three parts relevant to this diagram. The provider applies its own chat template when tokenizing them.
+
+| Request field | Contents |
+| --- | --- |
+| `instructions` | This field serves as the system prompt. The gateway prepends private operator and room identity, reviewer and attachment handling, guidance on enabled capabilities, source of the current turn (where applicable), and standing policy to the native base instructions. The base instructions identify Lantern, explain its review and reporting duties, and direct it to use the registered tools. A near-limit request can carry a handoff reminder at the end. During an active trial, the policy's stable marker is the first line of this field. |
+| `input` | Ordered messages and tool records. The native runtime supplies Lantern's pinned persona as developer material. The gateway inserts a fresh developer message immediately before the most recent user-role input, carrying Central time, the latest compaction notice when applicable, and the current callable tool names. |
+| `tools` | The machine-readable function definitions, including argument schemas. The model name, output allowance, tool choice and provider routing are separate request fields. |
+
+The request settings include the model, streaming enabled, storage disabled, a 32,768-token output allowance, tool choice, parallel tool calls disabled, and provider price limits and routing preferences. The gateway forwards native reasoning and include options when supplied. Images from permitted room uploads or PDF tool results appear as content parts. Up to four recent images retain their pixels; earlier images receive text labels. Room history can contain user, assistant, developer and native reasoning items, plus structured calls and outputs linked by call ID. Service wakes can occupy the user role and have their origin identified by the harness. Retrieved history only enters the request through tool outputs or messages that contain it.
+
+For an ordinary new message after native compaction, the ordered input can look like this:
+
+```text
+Retained user-role inputs and native developer material (persona, skills, permissions)
+Retained native environment context and user text, if present
+Synthetic user-role message holding the checkpoint summary
+Any subsequent room turns, assistant replies and tool exchanges
+Fresh developer reminder for this request
+Newest operator message or scheduled input
+Any assistant/tool exchanges already completed during that turn
+```
+
+The native tool-free compaction request first sees the old context and asks for a summary. If it contains web-reader history the gateway appends an instruction about retaining source attribution. Codex installs the resulting replacement history. Its stored sequence determines the ordering of the retained inputs and persona. The summary ends that sequence in observed checkpoints. If the summary itself is still the most recent user-role item, the fresh reminder goes immediately before it. The Service line in the room records when compaction occurred. Its event reference and time can appear in the reminder. The summary text lives in the model history. With either rolling policy, the gateway uses a suffix of original events and supplies a brief scroll notice in the reminder when the opening moves.
 
 ## Browser
 

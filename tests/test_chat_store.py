@@ -18,6 +18,88 @@ class ChatStoreTests(unittest.TestCase):
         self.state = Path(self.enterContext(TemporaryDirectory()))
         self.store = ChatStore(self.state)
 
+    def test_trial_switches_at_turn_boundary_and_holds_followups(self):
+        store = self.store
+        store.submit("First message")
+        original = store.claim()
+        self.assertEqual(original.context_trial.mode, "off")
+        first_epoch = store.submit("/context max-fit", "choice")
+        followup = store.submit("Answer using the new policy.")
+        self.assertEqual(store.claim_steer(original.id), ())
+        self.assertIn("Turn 1 is using ordinary compaction", store.recent(1)[0].text)
+        restarted = ChatStore(self.state)
+        rolling = restarted.context_trial()
+        self.assertEqual((rolling.mode, rolling.epoch), ("max_fit", first_epoch))
+        self.assertRegex(rolling.scope, "^[0-9a-f]{32}$")
+        self.assertEqual(first_epoch, restarted.submit("/context max-fit", "choice"))
+        restarted.complete(original.id, "Done with first turn")
+        batch = restarted.claim()
+        self.assertEqual(batch.context_trial, rolling)
+        self.assertEqual([followup], [msg.id for msg in batch.messages])
+        restarted.complete(batch.id, "Done")
+        for command, mode, speaker in (("parallel", "parallel", "max_fit"),
+                                       ("batched", "parallel", "batched"),
+                                       ("status", "parallel", "batched"),
+                                       ("single", "batched", "batched"),
+                                       ("compaction", "compaction", "compaction"),
+                                       ("off", "off", "compaction")):
+            restarted.submit("/context " + command)
+            self.assertIsNone(restarted.claim(include_scheduled=False))
+            current = restarted.context_trial()
+            self.assertEqual((mode, speaker, rolling.epoch, rolling.scope),
+                             (current.mode, current.speaker, current.epoch, current.scope))
+        second_epoch = restarted.submit("/context parallel")
+        self.assertIsNone(restarted.claim(include_scheduled=False))
+        self.assertEqual(restarted.context_trial().epoch, second_epoch)
+        self.assertEqual(restarted.context_trial().speaker, "compaction")
+        self.assertNotEqual(restarted.context_trial().scope, rolling.scope)
+
+    def test_earlier_trial_settings_migrate_with_their_actual_speakers(self):
+        # Simulate the schema that recorded only mode, including a then-active parallel batch.
+        with self.store._connect(write=True) as db:
+            db.execute("DROP TABLE room_trial_batches")
+            db.execute("DROP TABLE room_trial_changes")
+            db.execute("""CREATE TABLE room_trial_changes (event_id INTEGER PRIMARY KEY REFERENCES events(id),
+                mode TEXT NOT NULL, epoch INTEGER NOT NULL REFERENCES events(id), scope TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE room_trial_batches (batch_id INTEGER PRIMARY KEY REFERENCES batches(id),
+                change_id INTEGER NOT NULL REFERENCES room_trial_changes(event_id))""")
+            first = self.store._append(db, "operator", "/context batched")
+            second = self.store._append(db, "operator", "/context parallel")
+            db.executemany("INSERT INTO room_trial_changes VALUES(?,?,?,?)",
+                           [(first, "batched", first, "old-run"), (second, "parallel", first, "old-run")])
+            batch_id = db.execute("INSERT INTO batches(status) VALUES('active')").lastrowid
+            db.execute("INSERT INTO room_trial_batches VALUES(?,?)", (batch_id, second))
+        upgraded = ChatStore(self.state)
+        self.assertEqual((upgraded.context_trial().mode, upgraded.context_trial().speaker), ("parallel", "compaction"))
+        upgraded.submit("/context max-fit")
+        upgraded.submit("Next turn, please.")
+        self.assertEqual(upgraded.claim_steer(batch_id), ())
+        self.assertIn("Turn 1 is using compaction for the room reply", upgraded.recent(1)[0].text)
+        with upgraded._connect() as db:
+            saved = db.execute("SELECT speaker FROM room_trial_changes WHERE event_id=?", (first,)).fetchone()
+        self.assertEqual(saved["speaker"], "batched")
+        upgraded.complete(batch_id, "Finished earlier turn")
+        selected = ChatStore(self.state).claim().context_trial
+        self.assertEqual((selected.mode, selected.speaker, selected.scope), ("parallel", "max_fit", "old-run"))
+
+    def test_trial_commands_require_explicit_text_only_operator_input(self):
+        image = parse_image(upload(png()))
+        self.store.submit("/context", image=image)
+        self.store.submit("/context batched\nwith accompanying text")
+        self.store.submit("/context unknown")
+        self.store.submit("/context status")
+        self.assertIsNone(self.store.claim(include_scheduled=False))
+        self.assertEqual(self.store.context_trial().mode, "off")
+        replies = [e.text for e in self.store.events() if e.role == "system"]
+        self.assertEqual(sum("was declined" in r for r in replies), 3)
+        self.assertIn("/context status", replies[-1])
+        request = self.store.submit("/contextual language and /context batched are ordinary text")
+        batch = self.store.claim()
+        self.assertEqual([request], [e.id for e in batch.messages])
+        self.store.complete(batch.id, "/context batched")
+        self.assertIsNone(self.store.claim(include_scheduled=False))
+        self.assertEqual(self.store.context_trial().epoch, 0)
+
     def test_approval_is_queued_behind_operator_and_obeys_budget(self):
         # A pending scheduled input can predate the approval if the operator disabled scheduling.
         with self.store._connect(write=True) as db:

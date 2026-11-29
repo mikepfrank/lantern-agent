@@ -19,7 +19,8 @@ DAILY_USD = Decimal("10")
 TIMING_FIELDS = ("response_start_ms", "first_token_ms", "first_output_ms", "response_end_ms")
 CONTEXT_FIELDS = ("mode", "batch_size", "native_context_window", "input_budget_tokens", "output_budget_tokens",
                   "history_items", "history_bytes", "history_tokens_estimate", "image_parts", "oldest_ref", "oldest_fingerprint",
-                  "evicted_items", "request_kind", "newest_ref", "prepared_input_tokens_estimate")
+                  "evicted_items", "request_kind", "newest_ref", "prepared_input_tokens_estimate",
+                  "trial_scope", "trial_mode", "trial_carrier_usage")
 REQUEST_OUTCOMES = ("usable", "empty_output", "timeout", "interrupted", "failed", "incomplete", "local", "superseded")
 
 
@@ -119,7 +120,8 @@ class Budget:
                 image_parts INTEGER, oldest_ref TEXT, oldest_fingerprint TEXT, evicted_items INTEGER, request_kind TEXT,
                 newest_ref TEXT, prepared_input_tokens_estimate INTEGER)""")
             columns = {r[1] for r in db.execute("PRAGMA table_info(request_context)")}
-            for key, kind in (("newest_ref", "TEXT"), ("prepared_input_tokens_estimate", "INTEGER")):
+            for key, kind in (("newest_ref", "TEXT"), ("prepared_input_tokens_estimate", "INTEGER"),
+                              ("trial_scope", "TEXT"), ("trial_mode", "TEXT"), ("trial_carrier_usage", "TEXT")):
                 if key not in columns:
                     db.execute(f"ALTER TABLE request_context ADD COLUMN {key} {kind}")
             db.execute("""CREATE TABLE IF NOT EXISTS handoff_events (
@@ -147,19 +149,50 @@ class Budget:
             return reached_threshold
 
     @staticmethod
-    def _rolling_cursor(db, thread, mode, batch_size):
+    def _rolling_cursor(db, thread, mode, batch_size, trial_scope=None):
         row = db.execute("""SELECT c.oldest_ref, c.newest_ref FROM request_details d
                             JOIN request_context c ON c.request_id=d.id
-                            WHERE d.thread=? AND c.mode=? AND c.batch_size=? ORDER BY d.rowid DESC LIMIT 1""",
-                         (thread, mode, batch_size)).fetchone()
+                            WHERE d.thread=? AND c.mode=? AND c.batch_size=? AND c.trial_scope IS ?
+                            ORDER BY d.rowid DESC LIMIT 1""",
+                         (thread, mode, batch_size, trial_scope)).fetchone()
         return row if row else (None, None)
 
-    def latest_rolling_cursor(self, thread, mode, batch_size):
+    @staticmethod
+    def _attach_cursor(db, path):
+        # The speaker uses the room ledger and observers use private ledgers.
+        # Advance their shared rolling cursor atomically with the paid admission.
+        path = Path(path)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        db.execute("ATTACH DATABASE ? AS trial", (str(path),))
+        db.execute("""CREATE TABLE IF NOT EXISTS trial.cursors (
+            scope TEXT, thread TEXT, policy TEXT, batch INTEGER, oldest TEXT, newest TEXT,
+            PRIMARY KEY(scope, thread, policy, batch))""")
+
+    @staticmethod
+    def _shared_cursor(db, key):
+        row = db.execute("SELECT oldest,newest FROM trial.cursors WHERE scope=? AND thread=? AND policy=? AND batch=?",
+                         key).fetchone()
+        return row if row else (None, None)
+
+    def latest_rolling_cursor(self, thread, mode, batch_size, trial_scope=None, *, cursor_db=None):
         with closing(sqlite3.connect(self.path)) as db:
-            return self._rolling_cursor(db, thread, mode, batch_size)
+            if cursor_db is not None:
+                if not trial_scope:
+                    raise ValueError("Shared rolling cursors require a trial scope.")
+                self._attach_cursor(db, cursor_db)
+                return self._shared_cursor(db, (trial_scope, thread, mode, batch_size))
+            return self._rolling_cursor(db, thread, mode, batch_size, trial_scope)
+
+    def needs_carrier_check(self, thread):
+        """A pinned rolling receipt measures its selected input, not the native resident history."""
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("""SELECT c.mode,c.trial_mode,c.trial_carrier_usage FROM request_details d
+                JOIN request_context c ON c.request_id=d.id WHERE d.thread=?
+                AND d.status='completed' ORDER BY d.rowid DESC LIMIT 1""", (thread,)).fetchone()
+        return bool(row and row[0] in ("max_fit", "batched") and row[2] != "measured")
 
     def reserve(self, payload: dict, *, thread=None, batch_id=None, trigger=None, native_context_window=None,
-                compaction_in_progress=False, rolling_context=None) -> str:
+                compaction_in_progress=False, rolling_context=None, trial_scope=None, trial_mode=None, cursor_db=None) -> str:
         # The worker supplies a batch ID for every admission from the managed room.
         # Measure the prepared request before taking the shared budget writer lock.
         if rolling_context is not None:
@@ -169,6 +202,8 @@ class Budget:
         context = (measure_context(payload, native_context_window=native_context_window,
                                    compaction_in_progress=compaction_in_progress)
                    if batch_id is not None else None)
+        if context is not None:
+            context.update(trial_scope=trial_scope, trial_mode=trial_mode)
         if rolling_context is not None:
             if context is None or context["request_kind"] != "tool_enabled":
                 raise ValueError("Missing rolling request measurement.")
@@ -177,11 +212,21 @@ class Budget:
         # Independent of token estimates: reserve for the model's full context
         # at the per-token price ceilings applied by the gateway.
         with closing(sqlite3.connect(self.path)) as db, db:
+            shared_cursor = rolling_context is not None and cursor_db is not None
+            if shared_cursor:
+                if not trial_scope:
+                    raise ValueError("Shared rolling cursors require a trial scope.")
+                self._attach_cursor(db, cursor_db)
+                key = (trial_scope, thread, context["mode"], context["batch_size"])
             db.execute("BEGIN IMMEDIATE")
             if rolling_context is not None:
-                prior = self._rolling_cursor(db, thread, context["mode"], context["batch_size"])
+                prior = (self._shared_cursor(db, key) if shared_cursor else
+                         self._rolling_cursor(db, thread, context["mode"], context["batch_size"], trial_scope))
                 if prior != (rolling_context["previous_oldest"], rolling_context["previous_newest"]):
                     raise StaleRollingCursor("The trial cursor changed before admission; reload the last recorded window.")
+                if shared_cursor:
+                    db.execute("INSERT OR REPLACE INTO trial.cursors VALUES (?,?,?,?,?,?)",
+                               (*key, context["oldest_ref"], context["newest_ref"]))
             now = datetime.now(timezone.utc)
             day = now.date().isoformat()
             used, = db.execute(
@@ -231,6 +276,9 @@ class Budget:
             # Explicit OpenRouter charges (including zero) retain the provider's precision.
             reported = str(cost) if cost is not None and charge_source == "openrouter" else None
             if updated.rowcount:
+                carrier = evidence.get("trial_carrier_usage")
+                if carrier in ("measured", "unavailable"):
+                    db.execute("UPDATE request_context SET trial_carrier_usage=? WHERE request_id=?", (carrier, request_id))
                 timings = [evidence.get(key) for key in TIMING_FIELDS]
                 timings = [t if type(t) is int and 0 <= t < 2**63 else None for t in timings]
                 outcome = evidence.get("request_outcome")

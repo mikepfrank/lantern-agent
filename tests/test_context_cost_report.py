@@ -17,9 +17,10 @@ class ContextCostReportTests(unittest.TestCase):
     def test_rolling_opening_uses_event_identity_within_the_same_batch_policy(self):
         row = {"thread_id": "room", "mode": "batched", "batch_size": 4, "oldest_ref": "a/1", "oldest_fingerprint": "same"}
         rows = [row, {**row, "oldest_ref": "b/1"},
-                {**row, "oldest_ref": "b/1", "oldest_fingerprint": "updated-image"}, {**row, "batch_size": 2}]
+                {**row, "oldest_ref": "b/1", "oldest_fingerprint": "updated-image"}, {**row, "batch_size": 2},
+                {**row, "batch_size": 2, "trial_scope": "second-trial"}]
         _compare_requests(rows)
-        self.assertEqual([r.get("oldest_changed") for r in rows], [None, True, False, None])
+        self.assertEqual([r.get("oldest_changed") for r in rows], [None, True, False, None, None])
 
     def setUp(self):
         self.state = Path(self.enterContext(TemporaryDirectory()))

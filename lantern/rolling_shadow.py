@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from .budget import Budget, MODEL_CONTEXT_TOKENS
 from .digest_prefix import normalize_digest_prefix
@@ -20,9 +21,10 @@ from .rolling_window import group_turn
 from .routing import validate_route
 from .transport import (MAX_COMPLETION_PRICE, MAX_OUTPUT_TOKENS, MAX_PROMPT_PRICE, MAX_REQUEST_BYTES, MODEL,
                         UPSTREAM_DEADLINE_SECONDS, OpenRouterGateway, _frames)
+from .trial_identity import POLICIES, TrialIdentity
 
 
-ARMS = ("compaction", "max_fit", "batched")
+ARMS = POLICIES
 _TOOL = {"name": "trial_lookup", "description": "Return the observation recorded for this fixture.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}}
 _RESERVATION = Decimal(MODEL_CONTEXT_TOKENS * MAX_PROMPT_PRICE + MAX_OUTPUT_TOKENS * MAX_COMPLETION_PRICE) / 1_000_000
@@ -117,9 +119,9 @@ def _write(path, obj):
     os.replace(tmp, path)
 
 
-def _dispatch(gateway, items):
+def _dispatch(gateway, items, *, instructions="Answer the recorded task from the supplied evidence."):
     body = json.dumps({"model": MODEL, "stream": True, "tools": [{"type": "function", "name": _TOOL["name"]}],
-                       "input": items, "instructions": "Answer the recorded task from the supplied evidence."})
+                       "input": items, "instructions": instructions})
     if len(body.encode()) > MAX_REQUEST_BYTES:
         raise ValueError("The frozen request exceeds the gateway limit.")
     with closing(HTTPConnection("127.0.0.1", urlsplit(gateway.base_url).port,
@@ -147,30 +149,9 @@ def _dispatch(gateway, items):
         return {"outcome": "no_completed_response"}
 
 
-def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest", window_tokens=258400,
-                     batch_size=4, bytes_per_token=1, max_requests=None, max_usd=None, expected_sha256=None, api_key=None):
-    """Replay at most 32 matched text steps. A fresh directory is a single run; never retry it.
-
-    All arms receive the same verified active suffix, tool registry, output reserve and route.
-    The operator supplies the control prefix and is responsible for its provenance. Each
-    arm sees the same recorded tool results even if its own response would have differed.
-    Local answer files are for subsequent scoring; model calls are never executed.
-    """
-    digest, cases = _load(cases_path)
-    validate_route(route)
-    if type(bytes_per_token) not in (int, float) or not 1 <= bytes_per_token <= 8:
-        raise ValueError("Supply a text-size estimate between 1 and 8 UTF-8 bytes per token.")
-
-    def estimate_text(text):
-        return max(1, math.ceil(len(text.encode("utf-8", errors="backslashreplace")) / bytes_per_token))
-
-    if (mode not in ("offline", "openrouter") or type(window_tokens) is not int
-            or not MAX_OUTPUT_TOKENS < window_tokens <= MODEL_CONTEXT_TOKENS
-            or type(batch_size) is not int or not 1 <= batch_size <= 256):
-        raise ValueError("Invalid trial mode, context window, or batch size.")
-    if expected_sha256 is not None and not digest.startswith(normalize_digest_prefix(expected_sha256)):
-        raise ValueError("Frozen case digest does not match.")
-    attempts = len(ARMS) * len(cases)
+def validate_trial_limits(mode, attempts, max_requests, max_usd, api_key):
+    if mode not in ("offline", "openrouter"):
+        raise ValueError("Choose an offline or OpenRouter trial.")
     if max_requests is None and mode == "offline":
         max_requests = attempts
     if type(max_requests) is not int or not attempts <= max_requests <= 96:
@@ -182,10 +163,43 @@ def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest",
     if ceiling is not None and (not ceiling.is_finite() or ceiling < 0):
         raise ValueError("Supply a finite nonnegative dollar cap.")
     if mode == "openrouter":
-        if not expected_sha256 or not isinstance(api_key, str) or not api_key.strip() or ceiling is None:
-            raise ValueError("Paid dispatch requires the case digest, an explicit USD cap, request cap and provider key.")
+        if not isinstance(api_key, str) or not api_key.strip() or ceiling is None:
+            raise ValueError("Paid dispatch requires an explicit USD cap, request cap and provider key.")
         if _RESERVATION * attempts > ceiling:
             raise ValueError(f"The full trial could reserve {_RESERVATION * attempts} USD, above the supplied cap.")
+    return max_requests
+
+
+def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest", window_tokens=258400,
+                     batch_size=4, bytes_per_token=1, max_requests=None, max_usd=None, expected_sha256=None,
+                     api_key=None, endpoint=None):
+    """Replay at most 32 matched text steps. A fresh directory is a single run; never retry it.
+
+    All arms receive the same verified active suffix, tool registry, output reserve and route.
+    The operator supplies the control prefix and is responsible for its provenance. Each
+    arm sees the same recorded tool results even if its own response would have differed.
+    Local answer files are for subsequent scoring; model calls are never executed.
+    """
+    digest, cases = _load(cases_path)
+    validate_route(route)
+    scope = uuid4().hex
+    identities = {arm: TrialIdentity(scope, arm, endpoint) for arm in ARMS}
+    if type(bytes_per_token) not in (int, float) or not 1 <= bytes_per_token <= 8:
+        raise ValueError("Supply a text-size estimate between 1 and 8 UTF-8 bytes per token.")
+
+    def estimate_text(text):
+        return max(1, math.ceil(len(text.encode("utf-8", errors="backslashreplace")) / bytes_per_token))
+
+    if (type(window_tokens) is not int
+            or not MAX_OUTPUT_TOKENS < window_tokens <= MODEL_CONTEXT_TOKENS
+            or type(batch_size) is not int or not 1 <= batch_size <= 256):
+        raise ValueError("Invalid trial mode, context window, or batch size.")
+    if expected_sha256 is not None and not digest.startswith(normalize_digest_prefix(expected_sha256)):
+        raise ValueError("Frozen case digest does not match.")
+    attempts = len(ARMS) * len(cases)
+    if mode == "openrouter" and not expected_sha256:
+        raise ValueError("Paid dispatch requires the reviewed fixture's digest.")
+    max_requests = validate_trial_limits(mode, attempts, max_requests, max_usd, api_key)
 
     destination = Path(output_dir)
     # Refuse old or concurrent runs even if their comparison manifest is incomplete.
@@ -193,6 +207,7 @@ def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest",
     destination.mkdir(mode=0o700, exist_ok=False)
     ledgers = {arm: Budget(destination / arm / "usage.sqlite", _RESERVATION) for arm in ARMS}
     _write(destination / "run.json", {"mode": mode, "model": MODEL, "route": route, "cases_sha256": digest,
+           "trial_scope": scope, "endpoint": endpoint,
            "window_tokens": window_tokens, "batch_size": batch_size, "output_reserve": MAX_OUTPUT_TOKENS,
            "estimated_text_bytes_per_token": bytes_per_token, "steps": len(cases), "admission_cap": max_requests,
            "maximum_at_risk_usd": str(_RESERVATION * attempts) if mode == "openrouter" else "0"})
@@ -234,7 +249,7 @@ def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest",
                                    reserve=reserve, settle=ledger.settle, finish=ledger.finish,
                                    observe=lambda _: None, unregistered=lambda *_: None,
                                    managed_registry=True, resuming=True, trial_rolling=policy,
-                                   open_upstream=upstream) as gateway:
+                                   trial_identity=identities[arm], open_upstream=upstream) as gateway:
                 result = _dispatch(gateway, [*prefix, *active.items])
             _write(destination / arm / f"{n + 1:03}.json", {"step": key, **result})
             outcomes[arm].append(result["outcome"])

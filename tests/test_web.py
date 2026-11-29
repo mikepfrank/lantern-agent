@@ -79,6 +79,17 @@ class WebRoomTests(unittest.TestCase):
         self.assertEqual(200, self.request("POST", "/api/messages", headers={
             "Origin": f"http://127.0.0.1:{self.room.server_port}"}, body=message)[0])
 
+    def test_room_context_command_reuses_signed_in_message_flow(self):
+        body = {"text": "/context batched", "client_id": str(uuid.uuid4())}
+        self.assertEqual(self.request("POST", "/api/messages", auth=False, body=body)[0], 401)
+        receipt = self.request("POST", "/api/messages", body=body)[2]
+        self.assertIsNone(self.store.claim(include_scheduled=False))
+        self.assertEqual(self.request("POST", "/api/messages", body=body)[2], receipt)
+        events = self.store.events()
+        self.assertEqual([e.role for e in events], ["operator", "system"])
+        self.assertIn("batched rolling context", events[1].text)
+        self.assertEqual(self.store.status()["queued"], 0)
+
     def open_review(self):
         self.store.submit("Review this private note.")
         batch = self.store.claim()

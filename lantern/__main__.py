@@ -19,7 +19,7 @@ from threading import Thread
 
 from .budget import Budget, BudgetUnavailable, MODEL_CONTEXT_TOKENS
 from .chess_tool import CHESS_TOOL, analyze_position
-from .codex_session import CodexError, run_turn
+from .codex_session import CodexError, needs_native_restore, run_turn
 from .chat_store import ChatStore
 from .operator_review import ReviewRoom
 from .pdf_tool import PDF_TOOL, view_pdf_page
@@ -45,6 +45,7 @@ from .luna import Luna
 from .review_policy import STANDING_POLICY
 from .review_vendors import DEFAULT_DAILY_USD, ReviewBudgetUnavailable, ReviewerVendors
 from .routing import ROUTES, ROUTE_TOOL
+from .room_trial import RoomPolicyTrial
 from .supervision import Supervisor, review_summary, supervised_tools
 from .transport import (
     MAX_COMPLETION_PRICE, MAX_OUTPUT_TOKENS, MAX_PROMPT_PRICE, MODEL, PRIVATE_CLI_OPERATOR, OpenRouterGateway,
@@ -108,13 +109,21 @@ def arguments():
     shadow.add_argument("--max-requests", type=int, help="Maximum admissions across all arms")
     shadow.add_argument("--max-usd", help="Maximum total USD at risk across all arms")
     shadow.add_argument("--route", choices=ROUTES, default="fastest")
+    shadow.add_argument("--endpoint", help="Pin all policies to one OpenRouter provider endpoint")
     shadow.add_argument("--window-tokens", type=int, default=258400)
     shadow.add_argument("--batch-size", type=int, default=4)
     shadow.add_argument("--bytes-per-token", type=float, default=1,
                         help="Text sizing estimate shared by both rolling arms; calibrate against provider receipts")
+    cache_check = commands.add_parser("rolling-cache-check", help="Check cache separation with synthetic text")
+    cache_check.add_argument("output_dir", type=Path, help="New private directory for the comparison receipts")
+    cache_check.add_argument("--endpoint", required=True, help="Exact OpenRouter provider endpoint slug")
+    cache_check.add_argument("--openrouter", action="store_true", help="Send nine paid synthetic requests")
+    cache_check.add_argument("--max-requests", type=int)
+    cache_check.add_argument("--max-usd")
     compare = commands.add_parser("rolling-trial-compare", help="Compare explicitly matched trial receipts from separate ledgers")
     compare.add_argument("manifest", type=Path, help="JSON file mapping each trial step to its admitted request IDs")
     compare.add_argument("--compaction", type=Path, required=True, help="Compaction arm usage.sqlite")
+    compare.add_argument("--room-ledger", type=Path, help="Visible room ledger when the speaker can change")
     compare.add_argument("--max-fit", type=Path, help="Maximum-fit arm usage.sqlite")
     compare.add_argument("--batched", type=Path, help="Batched arm usage.sqlite")
     flags = commands.add_parser("flags", help="Read Luna's recorded reasons for flagging context or tools")
@@ -179,19 +188,25 @@ def arguments():
 
 
 async def main(args):
+    if args.command == "rolling-cache-check":
+        from .trial_cache_check import run_cache_isolation_check
+        print(json.dumps(run_cache_isolation_check(args.output_dir, endpoint=args.endpoint,
+            mode="openrouter" if args.openrouter else "offline", max_requests=args.max_requests,
+            max_usd=args.max_usd, api_key=os.environ.get("OPENROUTER_API_KEY") if args.openrouter else None), indent=2))
+        return
     if args.command == "rolling-shadow":
         from .rolling_shadow import run_frozen_trial
         print(json.dumps(run_frozen_trial(
             args.cases, args.output_dir, mode="openrouter" if args.openrouter else "offline", route=args.route,
             window_tokens=args.window_tokens, batch_size=args.batch_size, bytes_per_token=args.bytes_per_token,
             max_requests=args.max_requests,
-            max_usd=args.max_usd, expected_sha256=args.expected_sha256,
+            max_usd=args.max_usd, expected_sha256=args.expected_sha256, endpoint=args.endpoint,
             api_key=os.environ.get("OPENROUTER_API_KEY") if args.openrouter else None), indent=2))
         return
     if args.command == "rolling-trial-compare":
         from .rolling_compare import compare_trial_receipts
         ledgers = {mode: getattr(args, mode) for mode in ("compaction", "max_fit", "batched") if getattr(args, mode)}
-        print(json.dumps(compare_trial_receipts(args.manifest, ledgers), indent=2))
+        print(json.dumps(compare_trial_receipts(args.manifest, ledgers, room_ledger=args.room_ledger), indent=2))
         return
     if args.command == "rolling-trial-rehearsal":
         from .rolling_trial import run_rehearsal
@@ -380,6 +395,7 @@ async def main(args):
     for directory in (codex_home, workspace):
         directory.mkdir(exist_ok=True, mode=0o700)
     store = ChatStore(state) if args.command == "worker" else None
+    room_trial = RoomPolicyTrial(state, store, key) if store is not None else None
     # Codex reports its effective window in usage notifications. Keep only the
     # latest observation for this worker's bound room and fixed model.
     native_windows = {}
@@ -445,8 +461,11 @@ async def main(args):
         return supervised_tools(tools)
 
     async def turn(prompt, route, thread=None, *, on_thread=None, take_input=None, return_input=None,
-                   notify=None, on_message=None, scheduled=False, batch_id=None, trigger=None, input_parts=None):
+                   notify=None, on_message=None, scheduled=False, batch_id=None, trigger=None, input_parts=None,
+                   context_trial=None):
         persona = personas.select(thread, supplied)
+        trial = (await asyncio.to_thread(room_trial.start_turn, context_trial, codex_home, persona, thread, ledger)
+                 if context_trial else None)
         positions = []
         tools = tool_registry(notify)
         context = operator_context
@@ -559,15 +578,19 @@ async def main(args):
                 compacting_item = None
             store.record_compaction(batch_id, thread_id, item_id, phase, at_ms)
 
-        def reserve(payload):
+        def reserve(payload, **measurements):
             nonlocal hold_day
             if hold_day == datetime.now(timezone.utc).date().isoformat():
                 raise ReviewBudgetUnavailable(hold_day)
             try:
+                if trial is not None:
+                    measurements.update(trial_mode=context_trial.mode, trial_scope=context_trial.scope)
+                    if "rolling_context" in measurements:
+                        measurements["cursor_db"] = room_trial.cursor_db(context_trial)
                 return ledger.reserve(payload, thread=supervisor.thread, batch_id=batch_id,
                                       trigger=trigger or args.command,
                                       native_context_window=native_windows.get(supervisor.thread),
-                                      compaction_in_progress=compacting_item is not None)
+                                      compaction_in_progress=compacting_item is not None, **measurements)
             except BudgetUnavailable as exc:
                 hold_day = exc.day
                 raise
@@ -671,7 +694,27 @@ async def main(args):
 
         delivery = RoomReplyDelivery(on_message) if on_message is not None else None
         in_room = store is not None and batch_id is not None
+        rolling = trial.rolling if trial else None
+        capture_comparison = None
+        compaction_hooks = None
+        if trial and context_trial.mode == "parallel":
+            review = partial(room_trial.review_hidden, context_trial, supervisor, batch_id, context, supervisor_limit())
+            capture_comparison = partial(room_trial.compare, context_trial, trial, supervisor,
+                                         batch_id, review)
+            if rolling:
+                compaction_hooks = room_trial.compaction_hooks(context_trial, trial, supervisor,
+                                                              batch_id, native_windows, review)
+        pinned_rolling = bool(rolling and not capture_comparison)
+        restore_native = False
+        if context_trial and thread and not pinned_rolling and ledger.needs_carrier_check(thread):
+            # Compare native resident bytes conservatively with the effective prompt
+            # allowance. A checkpoint, if needed, belongs to the compaction policy.
+            allowance = max(1, (native_windows.get(thread) or 258400) - MAX_OUTPUT_TOKENS)
+            restore_native = await asyncio.to_thread(needs_native_restore, codex_home, thread, byte_threshold=allowance)
         gateway = OpenRouterGateway(key, route=route, route_source=route_source, tools=tools, reserve=reserve,
+                                    trial_identity=trial.identity if trial else None, trial_rolling=rolling,
+                                    on_trial_admitted=capture_comparison, trial_compaction_hooks=compaction_hooks,
+                                    long_native_history=bool(context_trial),
                                     on_response_messages=delivery.confirm if delivery else None,
                                     latest_compaction=(lambda: store.latest_compaction(supervisor.thread)) if in_room else None,
                                     image_by_digest=store.image_data_by_digest if store is not None else None,
@@ -699,9 +742,11 @@ async def main(args):
                     tools=tools, dispatch=dispatch,
                     thread_id=thread,
                     on_thread=record_thread, take_input=take_input, return_input=return_input,
+                    on_turn_started=trial.history.on_turn_started if trial else None, rolling_input=pinned_rolling,
+                    restore_native=restore_native,
                     on_message=delivery.receive if delivery else None,
-                    on_compaction=record_compaction if in_room else None,
-                    on_context_window=native_windows.__setitem__ if in_room else None,
+                    on_compaction=record_compaction if in_room and not rolling else None,
+                    on_context_window=native_windows.__setitem__ if in_room and not pinned_rolling else None,
                     capture_steer=gateway.capture_steer, on_steer_sent=gateway.begin_steer,
                     confirm_steer=gateway.confirm_steer,
                     env={"LANTERN_GATEWAY_TOKEN": gateway.token},
@@ -745,9 +790,12 @@ async def main(args):
             if operator_room:
                 operator_room.recover_finals()
 
-        await serve(state, store, turn, args.route, heartbeat_minutes=heartbeat_minutes,
-                    budget_check=partial(can_start_request, ledger, vendors) if independent else None,
-                    on_start=prepare_room)
+        try:
+            await serve(state, store, turn, args.route, heartbeat_minutes=heartbeat_minutes,
+                        budget_check=partial(can_start_request, ledger, vendors) if independent else None,
+                        on_start=prepare_room)
+        finally:
+            room_trial.close()
         return
     if args.command == "say":
         result, _ = await turn(args.message, args.route, args.thread)

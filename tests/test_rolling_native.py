@@ -10,11 +10,12 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from lantern.codex_session import run_turn
+from lantern.codex_session import needs_native_restore, run_turn
 from lantern.rolling_gateway import NativeTrialHistory, RollingArm
 from lantern.rolling_history import iter_rollout_turns
 from lantern.thread_upgrade import _room_rollout
 from lantern.transport import MODEL, OpenRouterGateway, _prepare
+from lantern.trial_identity import TrialIdentity
 from test_codex_smoke import reply
 
 
@@ -162,12 +163,69 @@ class RollingNativeTests(unittest.TestCase):
         self.assertIn("COBALT-91", json.dumps(requests[5][1]["input"]))
 
     def test_resume_above_control_threshold_preserves_original_until_compaction_restored(self):
+        self._exercise_restore(5500)
+
+    def test_restore_when_the_rolling_wire_was_short_but_original_history_is_long(self):
+        self._exercise_restore(100, " ".join(f"reading-{i:05}" for i in range(6000)))
+
+    def test_parallel_rolling_speaker_drives_native_compaction_from_the_control_receipt(self):
+        persona = "Synthetic trial persona."
+        tool = {"name": "chess_analyze", "description": "Chess", "inputSchema": {"type": "object"}}
+        original, summary = "The reading is MARBLE-71.", "Control checkpoint; readings filed."
+        speaker, control = [TrialIdentity("period", p) for p in ("max_fit", "compaction")]
+        attempts, snapshots = [], []
+
+        @contextmanager
+        def provider(body, _headers):
+            request = json.loads(body)
+            attempts.append(request)
+            text = original if len(attempts) == 1 else "Ordinary reply." if request["tools"] else summary
+            item = {"type": "message", "role": "assistant", "id": f"msg_{len(attempts)}", "status": "completed",
+                    "content": [{"type": "output_text", "text": text}]}
+            yield reply(len(attempts), item, input_tokens=100)
+
+        def capture(**sample):
+            snapshots.append(sample["compaction_wire"])
+            return lambda: {"input_tokens": 5500, "output_tokens": 10, "total_tokens": 5510}
+
+        with TemporaryDirectory() as tmp:
+            home, work = Path(tmp) / "home", Path(tmp) / "work"
+            home.mkdir()
+            work.mkdir()
+            (home / "config.toml").write_text("model_auto_compact_token_limit = 4200\n", encoding="utf-8")
+            tid = None
+            for prompt in ("Take the reading.", "Recall the reading."):
+                bound = NativeTrialHistory(home, persona)
+                rolling = RollingArm(history_source=bound, mode="max_fit", window_tokens=110000)
+                hooks = {"identity": control, "reserve": lambda *_: 2, "observe": lambda *_: None,
+                         "settle": lambda *_: None, "finish": None}
+                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=lambda *_, **_kw: 1,
+                        settle=lambda *_: None, observe=lambda *_: None, unregistered=lambda *_: None,
+                        trial_rolling=rolling, long_native_history=True, trial_identity=speaker,
+                        trial_compaction_hooks=hooks, on_trial_admitted=capture, open_upstream=provider,
+                        resuming=tid is not None) as gate:
+                    result = asyncio.run(run_turn(
+                        codex_bin=os.environ.get("LANTERN_CODEX_BIN") or shutil.which("codex"),
+                        codex_home=home, workspace=work, model=MODEL, provider="lantern", persona=persona,
+                        prompt=prompt, tools=[tool], dispatch=lambda *_: {}, thread_id=tid,
+                        base_url=gate.base_url, env={"LANTERN_GATEWAY_TOKEN": gate.token}, timeout=28,
+                        on_turn_started=bound.on_turn_started))
+                tid = result.thread_id
+        self.assertEqual([r["instructions"].splitlines()[0] for r in attempts],
+                         [speaker.marker, control.marker, speaker.marker])
+        self.assertEqual([bool(r["tools"]) for r in attempts], [True, False, True])
+        self.assertIn(original, json.dumps(attempts[-1]["input"]))
+        self.assertNotIn(summary, json.dumps(attempts[-1]["input"]))
+        self.assertIn(summary, json.dumps(snapshots[-1]["input"]))
+        self.assertTrue(all(r["instructions"].startswith(control.marker) for r in snapshots))
+
+    def _exercise_restore(self, rolling_usage, first_report=""):
         tool = {"name": "chess_analyze", "description": "Chess", "inputSchema": {"type": "object"}}
         prompts = ["Record the measurement.", "Recall the measurement.", "Continue after the switch."]
         marker = "The original reading was MICA-27."
         summary = "Checkpoint from the synthetic provider."
         pressure = 5500
-        requests, lifecycle = [], []
+        requests, lifecycle, windows = [], [], [[], [], []]
 
         @contextmanager
         def provider(body, headers):
@@ -175,37 +233,58 @@ class RollingNativeTests(unittest.TestCase):
             requests.append(request)
             serial = len(requests)
             ordinary = bool(request["tools"])
-            text = marker if serial == 1 else ("Acknowledged." if ordinary else summary)
+            text = marker + first_report if serial == 1 else ("Acknowledged." if ordinary else summary)
             item = {"type": "message", "role": "assistant", "id": f"msg_{serial}", "status": "completed",
                     "content": [{"type": "output_text", "text": text}]}
-            # Both pre-switch turns report identical pressure above the control threshold.
-            yield reply(serial, item, input_tokens=pressure if serial <= 2 and ordinary else 100)
+            tokens = pressure if serial == 1 else rolling_usage if serial == 2 else 100
+            yield reply(serial, item, input_tokens=tokens)
 
-        with TemporaryDirectory() as tmp, patch("lantern.transport._open_upstream", provider):
+        with TemporaryDirectory() as tmp:
             state = Path(tmp).resolve()
             home, work = state / "codex", state / "work"
             home.mkdir()
             work.mkdir()
             tid = None
-            for turn, threshold in enumerate((16000, 16000, 4200)):
-                (home / "config.toml").write_text(f"model_auto_compact_token_limit = {threshold}\n",
-                                                  encoding="utf-8")
-                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=lambda _: 1,
+            (home / "config.toml").write_text("model_context_window = 16000\nmodel_auto_compact_token_limit = 4200\n",
+                                              encoding="utf-8")
+            for turn in range(3):
+                bound = NativeTrialHistory(home, "Test.")
+                arm = RollingArm(history_source=bound, mode="batched", window_tokens=110000, batch_size=4) if turn == 1 else None
+                restore = turn == 2 and needs_native_restore(home, tid, byte_threshold=65000)
+                if turn == 2:
+                    self.assertEqual(restore, rolling_usage == 100)
+                if restore:
+                    self.enterContext(patch("lantern.transport.MAX_REQUEST_BYTES", 64000))
+                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=lambda *_, **_kw: 1,
                         settle=lambda *_: None, observe=lambda *_: None, unregistered=lambda *_: None,
-                        resuming=tid is not None) as gate:
+                        trial_rolling=arm, long_native_history=turn > 0, resuming=tid is not None, open_upstream=provider) as gate:
                     result = asyncio.run(run_turn(
                         codex_bin=os.environ.get("LANTERN_CODEX_BIN") or shutil.which("codex"),
                         codex_home=home, workspace=work, model=MODEL, provider="lantern", persona="Test.",
                         prompt=prompts[turn], tools=[tool], dispatch=lambda *_: {}, thread_id=tid,
                         base_url=gate.base_url, env={"LANTERN_GATEWAY_TOKEN": gate.token}, timeout=28,
+                        rolling_input=bool(arm), restore_native=restore, on_turn_started=bound.on_turn_started,
+                        on_context_window=lambda _thread, n: windows[turn].append(n),
                         on_compaction=lambda _thread, _item, phase, _at: lifecycle.append(phase)))
+                    gate.assert_turn_complete()
+                    if restore:
+                        self.assertTrue(any(e.get("retry_native_compaction") for e in gate.evidence))
                 if tid:
                     self.assertEqual(result.thread_id, tid)
                 tid = result.thread_id
                 if turn < 2:
                     self.assertEqual([bool(r["tools"]) for r in requests], [True] * (turn + 1))
                     self.assertEqual(lifecycle, [])
-            self.assertIn(marker, json.dumps(requests[1]["input"]))
-            self.assertEqual([bool(r["tools"]) for r in requests], [True, True, False, True])
-            self.assertEqual(lifecycle, ["started", "completed"])
+            if rolling_usage > 100:
+                self.assertIn(marker, json.dumps(requests[1]["input"]))
+            checkpoints = requests[2:-1]
+            self.assertTrue(checkpoints)
+            self.assertTrue(all(not req["tools"] for req in checkpoints))
+            self.assertTrue(requests[-1]["tools"])
+            self.assertEqual(lifecycle, ["started", "completed"] * len(checkpoints))
             self.assertIn(summary, json.dumps(requests[-1]["input"]))
+            if rolling_usage == 100:
+                self.assertLess(len(json.dumps(requests[-1])), 64000)
+            self.assertTrue(all(windows), windows)
+            self.assertEqual(windows[0][-1], windows[2][-1], windows)
+            self.assertGreater(windows[1][-1], windows[0][-1], windows)
