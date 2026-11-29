@@ -4,7 +4,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from lantern.rolling_history import iter_rollout_turns, read_dispatch_history
+from lantern.codex_session import BASE_INSTRUCTIONS
+from lantern.rolling_history import iter_rollout_turns, read_dispatch_history, read_dispatch_sources
 
 
 def line(kind, payload):
@@ -120,3 +121,54 @@ class RawHistoryTests(unittest.TestCase):
 
         with patch.object(Path, "stat", advance), self.assertRaisesRegex(ValueError, "changed while reading"):
             read_dispatch_history(self.path, "fixture", "t1")
+
+    def test_compaction_removes_only_its_own_receipted_model_output(self):
+        def usage(response):
+            return line("token_usage_record", {"thread_id": "fixture", "turn_id": "t1", "response_id": response})
+
+        before = (self.first + self.result
+                  + event("item_completed", "t1", item={"type": "AgentMessage", "id": "visible"})
+                  + item("message", role="assistant", id="visible", content="Shared wording"))
+        generated = (item("reasoning", summary=[{"text": "checkpoint reasoning"}])
+                     + item("message", role="assistant", id="summary", content="Shared wording") + usage("checkpoint"))
+        marker = line("compacted", {"compaction_response_id": "checkpoint", "replacement_history": []})
+        tail = item("message", role="user", content="Continue")
+        self.path.write_bytes(self.header + before + usage("ordinary") + generated + marker + tail)
+        _, current = read_dispatch_history(self.path, "fixture", "t1")
+        self.assertEqual([i.get("id") for i in current.items], [None, None, None, "visible", None])
+        # A missing ordinary receipt must never drop its independently visible answer.
+        self.path.write_bytes(self.header + before + generated + marker + tail)
+        with self.assertRaisesRegex(ValueError, "model-only"):
+            read_dispatch_history(self.path, "fixture", "t1")
+        self.path.write_bytes(self.header + before + usage("ordinary") + generated
+                              + line("compacted", {"compaction_response_id": "other"}) + tail)
+        with self.assertRaisesRegex(ValueError, "Cannot isolate"):
+            read_dispatch_history(self.path, "fixture", "t1")
+
+    def test_native_scaffolding_comes_from_verified_header_and_recorded_persona(self):
+        first = line("session_meta", {"id": "fixture", "base_instructions": {"text": BASE_INSTRUCTIONS}})
+        parts = [{"type": "input_text", "text": "Trial persona."}, {"type": "input_text", "text": "Harness limits."}]
+        meta = {"content_item_kinds": ["generic.developer_instructions", "permissions.instructions"],
+                "content_item_metadata": [{"provenance": {"type": "developer_instructions"}},
+                                          {"provenance": {"type": "harness", "hook": False}}]}
+
+        def store(header, metadata):
+            self.path.write_bytes(header + event("task_started", "t1") + item(
+                "message", role="developer", id="persona", content=parts,
+                internal_chat_message_metadata_passthrough=metadata)
+                + item("message", role="user", content="Question"))
+
+        store(first, meta)
+        src = read_dispatch_sources(self.path, "fixture", "t1", persona="Trial persona.")
+        self.assertEqual(src.trusted_scaffold[1]["content"], parts)
+        self.assertEqual(src.trusted_scaffold[0]["content"][0]["text"], BASE_INSTRUCTIONS)
+        self.assertNotIn("internal_chat_message_metadata_passthrough", src.trusted_scaffold[1])
+        with self.assertRaisesRegex(ValueError, "persona"):
+            read_dispatch_sources(self.path, "fixture", "t1", persona="Different persona")
+        meta["content_item_metadata"][1]["provenance"]["type"] = "user"
+        store(first, meta)
+        with self.assertRaisesRegex(ValueError, "privileged content"):
+            read_dispatch_sources(self.path, "fixture", "t1", persona="Trial persona.")
+        store(self.header, meta)
+        with self.assertRaisesRegex(ValueError, "base instructions"):
+            read_dispatch_sources(self.path, "fixture", "t1", persona="Trial persona.")

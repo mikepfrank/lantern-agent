@@ -8,6 +8,10 @@ class RollingWindowError(ValueError):
     """The available history and budget cannot produce a valid rolling request."""
 
 
+class StaleRollingCursor(RollingWindowError):
+    """Another admission advanced this trial arm's persisted window."""
+
+
 @dataclass(frozen=True)
 class RollingUnit:
     """One raw event or indivisible call/result group inside a native turn."""

@@ -8,6 +8,7 @@ import sqlite3
 from uuid import uuid4
 
 from .context_measurement import measure_context
+from .rolling_window import StaleRollingCursor
 from .routing import ROUTES, safe_provider
 
 
@@ -180,7 +181,7 @@ class Budget:
             if rolling_context is not None:
                 prior = self._rolling_cursor(db, thread, context["mode"], context["batch_size"])
                 if prior != (rolling_context["previous_oldest"], rolling_context["previous_newest"]):
-                    raise ValueError("The trial cursor changed before admission; reload the last recorded window.")
+                    raise StaleRollingCursor("The trial cursor changed before admission; reload the last recorded window.")
             now = datetime.now(timezone.utc)
             day = now.date().isoformat()
             used, = db.execute(

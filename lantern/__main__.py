@@ -100,6 +100,18 @@ def arguments():
     replay.add_argument("--batch-size", type=int, required=True, help="Oldest turns to drop per batched scroll")
     replay.add_argument("--details", action="store_true", help="Include boundaries and counts for each sampled turn")
     commands.add_parser("rolling-trial-rehearsal", help="Exercise the three trial modes locally with synthetic requests")
+    shadow = commands.add_parser("rolling-shadow", help="Run matched tasks from a frozen text fixture in a separate trial directory")
+    shadow.add_argument("cases", type=Path, help="Operator-prepared JSON fixture")
+    shadow.add_argument("output_dir", type=Path, help="New private directory for this run's answers and receipts")
+    shadow.add_argument("--openrouter", action="store_true", help="Send the selected fixture to OpenRouter (default is offline)")
+    shadow.add_argument("--expected-sha256", help="SHA-256 or prefix printed by the offline run")
+    shadow.add_argument("--max-requests", type=int, help="Maximum admissions across all arms")
+    shadow.add_argument("--max-usd", help="Maximum total USD at risk across all arms")
+    shadow.add_argument("--route", choices=ROUTES, default="fastest")
+    shadow.add_argument("--window-tokens", type=int, default=258400)
+    shadow.add_argument("--batch-size", type=int, default=4)
+    shadow.add_argument("--bytes-per-token", type=float, default=1,
+                        help="Text sizing estimate shared by both rolling arms; calibrate against provider receipts")
     compare = commands.add_parser("rolling-trial-compare", help="Compare explicitly matched trial receipts from separate ledgers")
     compare.add_argument("manifest", type=Path, help="JSON file mapping each trial step to its admitted request IDs")
     compare.add_argument("--compaction", type=Path, required=True, help="Compaction arm usage.sqlite")
@@ -167,6 +179,15 @@ def arguments():
 
 
 async def main(args):
+    if args.command == "rolling-shadow":
+        from .rolling_shadow import run_frozen_trial
+        print(json.dumps(run_frozen_trial(
+            args.cases, args.output_dir, mode="openrouter" if args.openrouter else "offline", route=args.route,
+            window_tokens=args.window_tokens, batch_size=args.batch_size, bytes_per_token=args.bytes_per_token,
+            max_requests=args.max_requests,
+            max_usd=args.max_usd, expected_sha256=args.expected_sha256,
+            api_key=os.environ.get("OPENROUTER_API_KEY") if args.openrouter else None), indent=2))
+        return
     if args.command == "rolling-trial-compare":
         from .rolling_compare import compare_trial_receipts
         ledgers = {mode: getattr(args, mode) for mode in ("compaction", "max_fit", "batched") if getattr(args, mode)}

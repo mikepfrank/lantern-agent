@@ -2,6 +2,24 @@
 
 The systemd worker serves the private `lantern` account over its local SQLite chat queue. The private SSH room and the optional administrator HTTPS room use that same queue.
 
+## Rolling-context trial on the development branch
+
+Use a checkout of `codex/rolling-context` for trial commands. To check the gateway, the native runtime and the return to ordinary compaction on Lightsail, run `bash deploy/test-rolling-branch FULL_REVIEWED_SHA` as `ec2-user`. It stages a temporary release and runs the test suite with loopback networking. The normal worker can continue serving the room.
+
+For a small matched run, use a new private output directory. This example uses an invented reading and a hand-written control summary. It checks the procedure and receipt linkage. A cost or retrieval comparison needs a representative task and an actual compaction prefix for the control.
+
+```sh
+python -m lantern rolling-shadow tests/fixtures/rolling-shadow-readings.json trial-readings
+python -m lantern rolling-trial-compare trial-readings/receipts.json \
+  --compaction trial-readings/compaction/usage.sqlite \
+  --max-fit trial-readings/max_fit/usage.sqlite \
+  --batched trial-readings/batched/usage.sqlite
+```
+
+The default run uses an offline responder. An operator can explicitly select OpenRouter with `--openrouter`, the reviewed fixture's `--expected-sha256` prefix, and total limits in `--max-requests` and `--max-usd`. Use a fresh output directory. Only run this mode on fixture text selected for sending to the provider. The trial uses its own ledgers, keeps answers private for scoring and replays the specified tool outcomes. Inspect unmapped steps, unpriced attempts and provider changes before interpreting any comparison.
+
+Both rolling modes initially budget one token per UTF-8 byte of text. Compare the estimates with actual provider input tokens in the `context-costs` report before interpreting costs at a given window size. Use `--bytes-per-token` to apply the same calibrated estimate to both modes. Each run saves that setting, the window size, output reserve, batch size, route and input digest in `run.json`.
+
 ## Install a reviewed revision
 
 For routine worker updates on the existing Lightsail host, sign in as `ec2-user` and run `/usr/local/bin/lantern-update-worker`. From the laptop, use `ssh lightsail /usr/local/bin/lantern-update-worker`. The command fetches the public repository's `main`, runs the regression suite, and invokes the worker-only installer at an idle boundary. If the worker is busy, rerun the command after the current turn and usage settlement finish. If the running worker already matches `main`, the command exits immediately after the version check. Pass a full commit SHA to require that exact revision at the tip of `main`.

@@ -19,7 +19,8 @@ def _steps(manifest, arms):
     if len(raw) > 1024 * 1024:
         raise ValueError("The receipt manifest exceeds 1 MiB.")
     doc = json.loads(raw)
-    if not isinstance(doc, dict) or set(doc) != {"steps"} or not isinstance(doc["steps"], list):
+    if (not isinstance(doc, dict) or set(doc) - {"steps", "source"} or not isinstance(doc.get("steps"), list)
+            or ("source" in doc and doc["source"] not in ("offline_fixture", "openrouter"))):
         raise ValueError("Expected a JSON object containing a steps array.")
     steps = doc["steps"]
     if not 1 <= len(steps) <= 1000:
@@ -40,7 +41,7 @@ def _steps(manifest, arms):
             if not isinstance(receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", receipt) or receipt in seen:
                 raise ValueError("Each admission ID must be 32 lowercase hex digits and occur once in its arm.")
             seen.add(receipt)
-    return steps
+    return steps, doc.get("source", "operator_supplied")
 
 
 def _receipts(path, ids):
@@ -91,7 +92,7 @@ def compare_trial_receipts(manifest, ledgers):
     paths = {arm: Path(p).resolve(strict=True) for arm, p in ledgers.items()}
     if len({(s.st_dev, s.st_ino) for s in (p.stat() for p in paths.values())}) != len(paths):
         raise ValueError("Each comparison arm needs a distinct usage ledger.")
-    steps = _steps(manifest, paths)
+    steps, source = _steps(manifest, paths)
     records = {arm: _receipts(path, [s[arm] for s in steps if s[arm]]) for arm, path in paths.items()}
     valid = {arm: [] for arm in paths}
     paired = {arm: [] for arm in paths}
@@ -127,7 +128,10 @@ def compare_trial_receipts(manifest, ledgers):
             values = {receipt.get(field) for receipt in receipts.values()}
             comparisons[-1]["same_" + field] = len(values) == 1 if complete and None not in values else None
     matched = sum(c["all_modes_verified"] for c in comparisons)
-    return {"steps": comparisons, "matched_steps": matched,
+    return {"source": source,
+            "spend_basis": ("Simulated zero-charge fixture receipts. These do not measure provider cost or cache use."
+                            if source == "offline_fixture" else "Settled charges in the explicitly supplied ledgers."),
+            "steps": comparisons, "matched_steps": matched,
             "route_agreement": _agreement(comparisons, "same_route"),
             "provider_agreement": _agreement(comparisons, "same_provider"),
             "links_by_arm": {arm: dict(Counter(c["arms"][arm]["link"] for c in comparisons)) for arm in paths},

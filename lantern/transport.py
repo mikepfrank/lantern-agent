@@ -19,7 +19,7 @@ from .attachments import MAX_IMAGE_BYTES, MAX_TURN_IMAGES, SIGNATURE
 from .image_ref import parse_reference
 from .local_time import central_time
 from .routing import ROUTES, TOOL_PROVIDER_EXCLUSIONS, safe_provider
-from .rolling_window import RollingWindowError
+from .rolling_window import RollingWindowError, StaleRollingCursor
 from .workspace import WORKSPACE_EDITS
 
 
@@ -585,6 +585,8 @@ class OpenRouterGateway:
     def _reserve(self, prepared, **metadata):
         try:
             return self.reserve(prepared, **metadata)
+        except StaleRollingCursor:
+            raise
         except Exception as exc:
             raise _ReservationRefused from exc
 
@@ -751,6 +753,9 @@ class OpenRouterGateway:
                             reviewed_calls=gateway.reviewed_calls if gateway.resuming else None,
                             image_loader=gateway.image_loader, page_image_loader=gateway.page_image_loader,
                             image_by_digest=gateway.image_by_digest)
+                except StaleRollingCursor as exc:
+                    evidence["error"] = str(exc)
+                    return self.fail(409, evidence["error"])
                 except _ReservationRefused:
                     evidence["error"] = "budget reservation refused"
                     return self.fail(402, evidence["error"])

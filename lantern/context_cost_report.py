@@ -15,6 +15,27 @@ def _fraction(part, total):
     return round(part / total, 6) if total else None
 
 
+def _input_estimate_calibration(rows):
+    pairs = []
+    for row in rows:
+        estimate = row.get("prepared_input_tokens_estimate")
+        reported = row.get("input_tokens")
+        if type(estimate) is int and estimate > 0 and type(reported) is int and reported >= 0:
+            pairs.append((estimate, reported))
+    estimated_tokens = sum(estimate for estimate, _ in pairs)
+    reported_tokens = sum(reported for _, reported in pairs)
+    shortfalls = [max(0, reported - estimate) for estimate, reported in pairs]
+    return {
+        "paired_requests": len(pairs), "unpaired_requests": len(rows) - len(pairs),
+        "coverage": _fraction(len(pairs), len(rows)),
+        "paired_estimated_tokens": estimated_tokens if pairs else None,
+        "paired_reported_tokens": reported_tokens if pairs else None,
+        "reported_to_estimated_ratio": _fraction(reported_tokens, estimated_tokens),
+        "underestimated_requests": sum(gap > 0 for gap in shortfalls),
+        "worst_underestimate_tokens": max(shortfalls, default=None),
+    }
+
+
 def _summarize(rows):
     measured_cache = [r for r in rows if r.get("cache_reads") is not None and r.get("input_tokens") is not None
                       and 0 <= r["cache_reads"] <= r["input_tokens"]]
@@ -29,6 +50,7 @@ def _summarize(rows):
     switches = [r["provider_switched"] for r in rows if r.get("provider_switched") is not None]
     return {
         "admitted_requests": len(rows), "context_samples": sum(r.get("mode") is not None for r in rows),
+        "input_estimate_calibration": _input_estimate_calibration(rows),
         **_request_reliability(rows),
         "cache_samples": len(measured_cache), "cache_coverage": _fraction(len(measured_cache), len(rows)),
         "paired_input_tokens": paired_input if measured_cache else None,
@@ -147,6 +169,10 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
         "basis": (
             "Requests use UTC admission days across the Qwen ledger. Null mode indicates missing context telemetry. "
             "Cache fractions pool tokens only on requests with valid reported input and cache reads. "
+            "Input estimate calibration pairs a positive full-request estimate with the provider's total "
+            "input tokens on the same admission, including cached input. The ratio divides paired reported "
+            "tokens by paired estimated tokens. The worst underestimate is the largest positive shortfall "
+            "in tokens, zero if every paired estimate covered usage, or null if no pairs exist. "
             "Settled spend includes confirmed zero charges and is a lower bound while any charge is outstanding. "
             "TTFT includes the first generated delta on every request with observed timing. "
             "Opening comparisons use adjacent admissions with the same thread, mode and batch size. "

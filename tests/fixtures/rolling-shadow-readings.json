@@ -1,0 +1,27 @@
+{
+  "turns": [
+    {
+      "id": "first-reading",
+      "items": [
+        {"type": "message", "role": "user", "content": "The copper sample weighed 17 grams. Record its mass."},
+        {"type": "message", "role": "assistant", "content": "I recorded the copper sample at 17 grams."}
+      ]
+    },
+    {
+      "id": "reading-check",
+      "items": [
+        {"type": "message", "role": "user", "content": "Which sample did we weigh, and what was its mass?"}
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "step": "reading-check.open",
+      "turn": "reading-check",
+      "through": 1,
+      "compacted_prefix": [
+        {"type": "message", "role": "user", "content": "Prior observations: the copper sample weighed 17 grams."}
+      ]
+    }
+  ]
+}

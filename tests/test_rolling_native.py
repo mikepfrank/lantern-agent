@@ -12,12 +12,85 @@ from unittest.mock import patch
 
 from lantern.codex_session import run_turn
 from lantern.rolling_gateway import NativeTrialHistory, RollingArm
-from lantern.transport import MODEL, OpenRouterGateway
+from lantern.rolling_history import iter_rollout_turns
+from lantern.thread_upgrade import _room_rollout
+from lantern.transport import MODEL, OpenRouterGateway, _prepare
 from test_codex_smoke import reply
 
 
 @unittest.skipUnless(os.environ.get("LANTERN_TEST_CODEX") == "1", "requires native Codex")
 class RollingNativeTests(unittest.TestCase):
+    def test_fixed_local_checkpoint_bounds_large_native_envelopes(self):
+        """Feasibility only: use fixed local replies without enabling resets on a worker."""
+        tool = {"name": "fixture_lookup", "description": "Fetch the fixture reading.",
+                "inputSchema": {"type": "object"}}
+        prompts = [f"reading-{i}: " + "x" * 32760 for i in range(9)]
+        sizes, ids, resets, calls = {}, {}, [], []
+        serial = 0
+
+        def measure(native, *args, **kwargs):
+            # Measure the native envelope before gateway selection, framing and image expansion.
+            if native.get("tools"):
+                sizes[turn] = len(json.dumps(native, separators=(",", ":")).encode())
+                messages = [i for i in native["input"] if i.get("role") == "user"]
+                ids[turn] = [i["id"] for i in messages if i.get("id")]
+            return _prepare(native, *args, **kwargs)
+
+        @contextmanager
+        def local_reply(body, _headers):
+            nonlocal serial
+            serial += 1
+            req = json.loads(body)
+            ordinary = bool(req["tools"])
+            asking = ordinary and turn == 2 and not any(i.get("call_id") == "lookup-2" for i in req["input"])
+            if asking:
+                output = {"type": "function_call", "id": "fc_lookup", "call_id": "lookup-2",
+                          "status": "completed", "name": tool["name"], "arguments": "{}"}
+            else:
+                if not ordinary:
+                    resets.append(turn)
+                output = {"type": "message", "role": "assistant", "id": f"msg_fixed_{serial}", "status": "completed",
+                          "content": [{"type": "output_text", "text": "Done." if ordinary else "LOCAL_RESET"}]}
+            yield reply(serial, output, input_tokens=5300 if ordinary and not asking else 100)
+
+        def dispatch(call_id, name, _args):
+            calls.append((call_id, name))
+            return {"reading": "data" * 2048}
+
+        with TemporaryDirectory() as tmp, patch("lantern.transport._prepare", measure):
+            home, work = Path(tmp) / "codex", Path(tmp) / "work"
+            home.mkdir()
+            work.mkdir()
+            (home / "config.toml").write_text("model_auto_compact_token_limit = 4200\n", encoding="utf-8")
+            tid = None
+            for turn, prompt in enumerate(prompts):
+                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=lambda _: 1,
+                        settle=lambda *_: None, observe=lambda *_: None, unregistered=lambda *_: None,
+                        resuming=tid is not None, open_upstream=local_reply) as gate:
+                    result = asyncio.run(run_turn(
+                        codex_bin=os.environ.get("LANTERN_CODEX_BIN") or shutil.which("codex"), codex_home=home,
+                        workspace=work, model=MODEL, provider="lantern", persona="Test.", prompt=prompt, tools=[tool],
+                        dispatch=dispatch, thread_id=tid, base_url=gate.base_url,
+                        env={"LANTERN_GATEWAY_TOKEN": gate.token}, timeout=28))
+                if tid:
+                    self.assertEqual(result.thread_id, tid)
+                tid = result.thread_id
+            originals = list(iter_rollout_turns(_room_rollout(home, tid), tid))
+
+        self.assertEqual(calls, [("lookup-2", tool["name"])])
+        self.assertEqual(set(resets), set(range(1, len(prompts))))
+        self.assertEqual(len(originals), len(prompts))
+        saved_ids = [next(i["id"] for i in t.items if i.get("role") == "user"
+                          and i.get("content") == [{"type": "input_text", "text": prompt}])
+                     for t, prompt in zip(originals, prompts)]
+        self.assertEqual(len(set(saved_ids)), len(prompts))
+        for turn, saved in enumerate(saved_ids):
+            self.assertIn(saved, ids[turn])
+        self.assertNotIn(saved_ids[0], ids[len(prompts) - 1])
+        tail = [sizes[t] for t in range(len(prompts) - 4, len(prompts))]
+        self.assertLess(max(tail) - min(tail), len(prompts[0]) // 2)
+        self.assertLess(max(tail), sum(len(p) for p in prompts) * 0.8)
+
     def test_real_checkpoint_then_rolling_tool_continuation_and_resume(self):
         tool = {"name": "chess_analyze", "description": "Look up the test reading.",
                 "inputSchema": {"type": "object"}}

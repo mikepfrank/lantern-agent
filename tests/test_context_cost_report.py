@@ -87,6 +87,33 @@ class ContextCostReportTests(unittest.TestCase):
         self.assertEqual(turns["by_live_compaction"]["contains_live_compaction"]["settled_qwen_usd"], "0.09")
         self.assertEqual(turns["by_live_compaction"]["first_finished_turn_after_live_compaction"]["failed_turns"], 1)
 
+    def test_calibration_pairs_the_same_admission_within_each_mode_and_provider(self):
+        samples = [
+            ("max_fit", "A", 90, 100), ("max_fit", "A", 60, 100), ("max_fit", "A", 150, 100),
+            ("max_fit", "A", None, 3500), ("max_fit", "A", 2500, None),
+            ("max_fit", "B", 40, 0), ("batched", "A", 300, 600), ("compaction", "A", None, 900),
+        ]
+        for index, (mode, provider, estimate, reported) in enumerate(samples):
+            receipt = self.receipt(1, DAY + f"T00:{index:02}:00Z", provider, "0", reported, None, mode=mode)
+            with closing(sqlite3.connect(self.ledger.path)) as db, db:
+                db.execute("UPDATE request_context SET prepared_input_tokens_estimate=? WHERE request_id=?",
+                           (estimate, receipt))
+        result = context_cost_report(self.state, DAY, DAY)
+        by_group = {(r["mode"], r["provider"]): r["input_estimate_calibration"]
+                    for r in result["requests_by_mode_and_provider"]}
+        self.assertEqual(by_group["max_fit", "A"], {
+            "paired_requests": 3, "unpaired_requests": 2, "coverage": 0.6, "paired_estimated_tokens": 300,
+            "paired_reported_tokens": 300, "reported_to_estimated_ratio": 1.0,
+            "underestimated_requests": 2, "worst_underestimate_tokens": 40,
+        })
+        self.assertEqual(by_group["batched", "A"]["worst_underestimate_tokens"], 300)
+        self.assertEqual(by_group["max_fit", "B"]["worst_underestimate_tokens"], 0)
+        self.assertEqual(by_group["max_fit", "B"]["reported_to_estimated_ratio"], 0)
+        self.assertEqual(by_group["compaction", "A"]["coverage"], 0)
+        self.assertIsNone(by_group["compaction", "A"]["worst_underestimate_tokens"])
+        self.assertIsNone(by_group["compaction", "A"]["reported_to_estimated_ratio"])
+        self.assertEqual(result["requests"]["input_estimate_calibration"]["paired_requests"], 5)
+
     def test_first_normal_dispatch_requires_a_completed_usable_compaction(self):
         def attempt(time, **kwargs):
             return self.receipt(1, DAY + "T00:" + time + "Z", "A", "0", 25, 10, **kwargs)
