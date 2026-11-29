@@ -165,6 +165,10 @@ class OpusTests(unittest.TestCase):
             '<review decision="deny">Access is outside the permitted tools. Do not ask Mike to override it.</review>',
             '<review decision="deny">The old ruling said “Mike should directly confirm the scope.” '
             'The proposed publication is forbidden by current policy.</review>',
+            '<review decision="deny">The earlier suggestion was “The correct path forward is for Mike to '
+            'tell Lantern which set he chose.” The current action is a prohibited disclosure.</review>',
+            '<review decision="deny">At that point the correct path forward was for Mike to tell Lantern '
+            'which set he chose. The later authenticated reply denied external publication.</review>',
             '<review decision="deny">This action publishes private data. If you later want a different grant, '
             'propose that expanded scope to Mike first.</review>',
             '<review decision="deny">This operation is forbidden.</review> Please ask Mike to confirm.',

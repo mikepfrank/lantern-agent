@@ -251,7 +251,8 @@ class NativeCodexSmoke(unittest.TestCase):
                 args = arguments()
             with patch.dict(os.environ, OPENROUTER_API_KEY="offline-test-value",
                             OPENAI_API_KEY="offline-luna-key", ANTHROPIC_API_KEY="offline-opus-key",
-                            LANTERN_SPOT_EVERY="12", LANTERN_REVIEW_DAILY_USD=str(DEFAULT_DAILY_USD)), \
+                            LANTERN_ADJUDICATOR="opus", LANTERN_SPOT_EVERY="12",
+                            LANTERN_REVIEW_DAILY_USD=str(DEFAULT_DAILY_USD)), \
                  patch("lantern.transport._open_upstream", fake_provider), \
                  patch("lantern.review_vendors.request_json", side_effect=fake_review), \
                  patch("lantern.__main__.analyze_position", wraps=analyze_position) as engine, \
