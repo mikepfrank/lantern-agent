@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from lantern import opus
+from lantern import opus, sonnet
 from lantern.luna import MODEL as LUNA_MODEL
 from lantern.opus_report import opus_report
 from lantern.review_vendors import HTTPRejection, ReviewerVendors, VendorError
@@ -68,6 +68,29 @@ class OpusAuditTests(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_sonnet_reply_uses_private_capture_and_distinct_metered_model(self):
+        text = json.dumps({"decision": "deny", "reason": "The transfer would expose a private file."})
+        data = {"model": sonnet.SONNET_MODEL, "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": text}],
+                "usage": {"input_tokens": 1000, "output_tokens": 20}}
+        body = json.dumps(data).encode()
+        self.connection.getresponse.return_value = http_response(body)
+        self.assertEqual(sonnet.review(self.call, {"tool": "workspace_write"})["decision"], "deny")
+        row, = self.rows()
+        self.assert_archived(row, body)
+        receipt, = opus_report(self.state)["responses"]
+        self.assertEqual((receipt["reviewer"], receipt["validation"]), ("sonnet", "verdict_deny"))
+        usage, = self.vendors.today()["by_purpose"]
+        self.assertEqual((usage["vendor"], usage["purpose"], Decimal(usage["estimated_usd"])),
+                         ("sonnet", "escalation", Decimal(".0033")))
+        data["model"] = opus.OPUS_MODEL
+        self.connection.getresponse.return_value = http_response(json.dumps(data).encode())
+        with self.assertRaisesRegex(opus.OpusResponseError, "unexpected_model"):
+            sonnet.review(self.call, {"tool": "workspace_write"})
+        latest = opus_report(self.state)["responses"][0]
+        self.assertEqual((latest["reviewer"], latest["billing_status"], latest["failure_code"]),
+                         ("sonnet", "ambiguous", "unexpected_model"))
 
     def test_original_entity_preserved_separately_from_audit_metadata(self):
         body = wire_reply('<review decision="deny">Ask Mike first — privé.</review>')

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from lantern.luna import MODEL
-from lantern.review_vendors import HTTPRejection, ReviewBudgetUnavailable, ReviewerVendors, VendorError, usage_cost
+from lantern.review_vendors import SONNET_MODEL, HTTPRejection, ReviewBudgetUnavailable, ReviewerVendors, VendorError, usage_cost
 
 
 class ReviewVendorTests(unittest.TestCase):
@@ -28,6 +28,25 @@ class ReviewVendorTests(unittest.TestCase):
         self.assertEqual(usage_cost("luna", usage)[-1], Decimal(".02453"))
         self.assertEqual(usage_cost("opus", {"input_tokens": 1000, "output_tokens": 20})[-1],
                          Decimal(".0165"))
+
+    def test_sonnet_cache_rates_and_admission(self):
+        usage = {"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 100,
+                 "cache_creation_input_tokens": 30, "cache_creation": {"ephemeral_1h_input_tokens": 10,
+                                                                        "ephemeral_5m_input_tokens": 20}}
+        self.assertEqual(usage_cost("sonnet", usage), (1130, 50, 100, 30, Decimal(".003915")))
+        with self.assertRaises(VendorError):
+            usage_cost("sonnet", {**usage, "service_tier": "priority"})
+        with self.assertRaises(VendorError):
+            usage_cost("sonnet", {**usage, "cache_creation_input_tokens": 10})
+        with patch.dict("os.environ", ANTHROPIC_API_KEY="fixture"), patch("lantern.review_vendors.request_json") as post:
+            body = {"model": SONNET_MODEL, "max_tokens": 100, "service_tier": "standard_only"}
+            with self.assertRaises(VendorError):
+                self.ledger.call("sonnet", body, purpose="consult")
+            with self.assertRaises(VendorError):
+                self.ledger.call("sonnet", {**body, "service_tier": "auto"}, purpose="escalation")
+            with self.assertRaises(ReviewBudgetUnavailable):
+                ReviewerVendors(self.state, Decimal(".001")).call("sonnet", body, purpose="context_review")
+            post.assert_not_called()
 
     def test_one_day_grant_admits_one_more_request_and_expires_with_process_running(self):
         self.ledger = ReviewerVendors(self.state, Decimal(".001"))

@@ -35,7 +35,8 @@ context_flagged context_clear tool_flagged tool_clear tool_review_unreadable too
 invalid_chess_arguments chess_engine_failure
 opus_allowed opus_denied opus_asked_operator opus_advice unregistered_blocked unregistered_clear unregistered_flagged
 unregistered_review_unreadable unregistered_review_unavailable unregistered_screen_unavailable
-unregistered_opus_allow unregistered_opus_deny context_repeat context_review_unavailable""".split())
+unregistered_opus_allow unregistered_opus_deny sonnet_allowed sonnet_denied sonnet_asked_operator
+unregistered_sonnet_allow unregistered_sonnet_deny context_repeat context_review_unavailable""".split())
 OPUS_CODES = set("""invalid_json unexpected_model output_limit incomplete_response invalid_content
 response_text_too_long forbidden_xml malformed_xml nested_elements empty_element invalid_verdict
 invalid_advice search_limit invalid_search verdict_allow verdict_deny ask_operator advice search invalid_usage
@@ -103,7 +104,7 @@ def _record(kind, row):
         if type(value) is int and value >= 0:
             event[name] = value
     for name, allowed in [
-        ("tool", TOOLS), ("model", {"luna", "opus", "qwen", "claude-sonnet-4-6"}),
+        ("tool", TOOLS), ("model", {"luna", "opus", "sonnet", "qwen", "claude-sonnet-4-6"}),
         ("purpose", {"tool", "spot", "consult", "escalation", "context_review", "shadow_review"}),
         ("trigger", {"operator", "import_approval", "heartbeat", "alarm", "continuation", "turn", "worker"}),
         ("charge_source", {"openrouter", "router_no_eligible_endpoint"}), ("route", ROUTES),
@@ -169,7 +170,7 @@ def _queries(db, tables, columns):
         tool = "c.tool" if "tool" in columns else "NULL"
         audit = "review.opus_responses" in tables
         fields = ",a.http_status,a.capture_status,a.failure_code,a.validation" if audit else ""
-        join = " LEFT JOIN review.opus_responses a ON a.request_id=c.id AND c.vendor='opus'" if audit else ""
+        join = " LEFT JOIN review.opus_responses a ON a.request_id=c.id AND c.vendor IN ('opus','sonnet')" if audit else ""
         yield "review", f"""SELECT c.rowid rid,c.at,c.id source_id,{batch} batch_id,{tool} tool,
           c.vendor model,c.purpose,c.status,c.input_tokens,c.output_tokens,c.cache_reads,c.cache_writes,
           c.ms duration_ms,c.cost,c.reserved {fields} FROM review.calls c {join}"""
@@ -196,19 +197,28 @@ def _queries(db, tables, columns):
         coding = ""
         if "supervision.actions" in tables:
             joins += """ LEFT JOIN supervision.actions a ON a.thread=e.thread AND a.call_id=e.call_id
-                AND (e.event IN ('tool_review_unreadable','tool_review_unavailable','opus_denied')
-                OR (e.tool IN ('coding_run','chess_analyze') AND e.event IN ('tool_clear','opus_allowed')))"""
+                AND (e.event IN ('tool_review_unreadable','tool_review_unavailable','opus_denied','sonnet_denied')
+                OR (e.tool IN ('coding_run','chess_analyze') AND e.event IN ('tool_clear','opus_allowed','sonnet_allowed')))"""
             # Only emit named outcomes and typed scalars. The action payload
             # also contains stdout/stderr and must never enter a report.
             safe = "CASE WHEN json_valid(a.result) THEN a.result ELSE '{}' END"
             error = f"json_extract({safe},'$.error')"
-            coding = f""",CASE WHEN e.tool='chess_analyze' AND e.event IN ('tool_clear','opus_allowed')
+            coding = f""",CASE WHEN e.tool='chess_analyze' AND e.event IN ('tool_clear','opus_allowed','sonnet_allowed')
                     AND json_type({safe},'$.error') IS NULL AND json_type({safe},'$.fen')='text'
                     AND json_type({safe},'$.candidates')='array' THEN 'chess_analysis_returned'
-                WHEN e.event='opus_denied' THEN 'opus_denied'
-                WHEN e.event='tool_review_unreadable' THEN 'opus_response_unreadable'
+                WHEN e.event IN ('opus_denied','sonnet_denied') THEN e.event
+                WHEN e.event='tool_review_unreadable' THEN
+                    CASE WHEN json_extract({safe},'$.reviewer')='sonnet' OR {error} LIKE 'Sonnet %'
+                         THEN 'sonnet_response_unreadable' ELSE 'reviewer_response_unreadable' END
                 WHEN e.event='tool_review_unavailable' THEN
                     CASE WHEN {error} LIKE 'Luna review unavailable.%' THEN 'luna_unavailable'
+                         WHEN {error} LIKE 'Sonnet %unavailable (insufficient daily supervisor allowance).%'
+                             THEN 'sonnet_budget_unavailable'
+                         WHEN {error} LIKE 'Sonnet %unavailable (provider connection failed or was interrupted).%'
+                             THEN 'sonnet_transport_error'
+                         WHEN {error} LIKE 'Sonnet %unavailable (case exceeds the host%review packet limit).%'
+                             THEN 'sonnet_case_too_large'
+                         WHEN {error} LIKE 'Sonnet %unavailable%' THEN 'sonnet_unavailable'
                          WHEN {error} LIKE 'Opus %unavailable (insufficient daily supervisor allowance).%'
                              THEN 'opus_budget_unavailable'
                          WHEN {error} LIKE 'Opus %unavailable (provider connection failed or was interrupted).%'
@@ -216,7 +226,7 @@ def _queries(db, tables, columns):
                          WHEN {error} LIKE 'Opus %unavailable (case exceeds the host%review packet limit).%'
                              THEN 'opus_case_too_large'
                          WHEN {error} LIKE 'Opus %unavailable%' THEN 'opus_unavailable' END END outcome_code,
-                CASE WHEN e.tool<>'coding_run' OR e.event NOT IN ('tool_clear','opus_allowed')
+                CASE WHEN e.tool<>'coding_run' OR e.event NOT IN ('tool_clear','opus_allowed','sonnet_allowed')
                           OR a.result IS NULL THEN NULL
                 WHEN json_type({safe},'$.error')='text' THEN
                     CASE WHEN json_extract({safe},'$.error') LIKE 'The coding runner is unavailable.%'

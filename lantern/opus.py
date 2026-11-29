@@ -66,10 +66,10 @@ def _record_validation(reply, outcome):
         reply.record_validation(outcome)
 
 
-def _invalid(reply, code):
+def _invalid(reply, code, *, expected_model=OPUS_MODEL):
     _record_validation(reply, code)
     error = OpusResponseError(code)
-    if isinstance(reply, dict) and reply.get("model") == OPUS_MODEL:
+    if isinstance(reply, dict) and reply.get("model") == expected_model:
         text = _visible_text(reply)
         if text is not None and len(text) <= 8 * MAX_BATCH_OUTPUT_TOKENS:
             error.response_text = text
@@ -315,6 +315,24 @@ def public_search(source: str, query: str) -> list[dict]:
     raise ValueError("Unknown research index")
 
 
+def research_result(source, text, case, research):
+    """Apply the reviewer's public-query privacy check and return bounded, untrusted hits."""
+    try:
+        words = re.findall(r"\w+", text.casefold())
+        case_words = " " + " ".join(re.findall(r"\w+", case.casefold())) + " "
+        if any(" " + " ".join(words[i:i+4]) + " " in case_words for i in range(len(words) - 3)):
+            raise QueryRejected("Use a shorter topic query without copying a phrase from the case")
+        result = {"hits": public_search(source, text)}
+        research.append({"source": source, "status": "ok", "hits": len(result["hits"])})
+    except QueryRejected as exc:
+        research.append({"source": source, "status": "unavailable", "reason": "query_rejected"})
+        result = {"error": str(exc)}
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, http.client.HTTPException):
+        research.append({"source": source, "status": "unavailable", "reason": "index_unavailable"})
+        result = {"error": "This search could not be completed. Use available evidence or state uncertainty."}
+    return result
+
+
 def _visible_text(response):
     blocks = response.get("content")
     if not isinstance(blocks, list) or not blocks:
@@ -455,14 +473,15 @@ def _question_text(element, enabled):
         return text
 
 
-def _check_question_channel(reply, action, dispositions, can_ask, can_ask_concern):
+def _check_question_channel(reply, action, dispositions, can_ask, can_ask_concern, *,
+                            reviewer="Opus", expected_model=OPUS_MODEL):
     # Only a validated decision can supply a question. An indirect request
     # cannot commit a denial or change any of the accompanying concern scopes.
     for ruling in ([action] if action else []) + dispositions:
         relay = indirect_operator_request(ruling["decision"], ruling["reason"])
         if relay is None:
             continue
-        error = _invalid(reply, "indirect_operator_request")
+        error = _invalid(reply, "indirect_operator_request", expected_model=expected_model)
         # If the other part already contains a structured question, use that
         # exact question. Never pay for two clarifications or commit a partial ruling.
         if action and can_ask and action["decision"] == "ask_operator":
@@ -473,7 +492,7 @@ def _check_question_channel(reply, action, dispositions, can_ask, can_ask_concer
             if len(dispositions[0]["reason"]) <= OPERATOR_QUESTION_LIMIT:
                 error.concern_question = dispositions[0]["reason"]
             raise error
-        question = ("Opus requested clarification on the proposal shown here. "
+        question = (f"{reviewer} requested clarification on the proposal shown here. "
                     "What should it know about your authorization or intent? Its request was: " + relay)
         if relay and len(question) <= OPERATOR_QUESTION_LIMIT:
             if ruling is not action and len(dispositions) == 1 and can_ask_concern:
@@ -570,7 +589,8 @@ def _case_text(packet):
     raise OpusCaseTooLarge("Opus case exceeds the review packet size limit")
 
 
-def _request(vendor_call, evidence: dict, mode: str, research: list, operator_context: str, observation=None):
+def prepare_case(evidence, mode, operator_context):
+    """Freeze authenticated evidence and question eligibility before requesting any judgment."""
     packet = {"case": dict(evidence)}
     can_ask = False
     can_ask_concern = False
@@ -615,18 +635,23 @@ def _request(vendor_call, evidence: dict, mode: str, research: list, operator_co
     can_ask = can_ask and not final
     can_ask_concern = can_ask_concern and not final
     case = _case_text(packet)
-    messages = [{"role": "user", "content": case}]
     today = datetime.now(timezone.utc).date().isoformat()
-    concern_ids = [item["id"] for item in concerns]
-    system = _system(mode, can_ask=can_ask, final=final, concern_ids=concern_ids,
-                     tool=tool, can_ask_concern=can_ask_concern, today=today)
+    return {"case_text": case, "operator_context": operator_context, "utc_date": today,
+            "can_ask": can_ask, "can_ask_concern": can_ask_concern, "final": final,
+            "has_action": bool(tool), "concern_ids": [item["id"] for item in concerns]}, concerns
+
+
+def _request(vendor_call, evidence: dict, mode: str, research: list, operator_context: str, observation=None):
+    sample, concerns = prepare_case(evidence, mode, operator_context)
+    case = sample["case_text"]
+    messages = [{"role": "user", "content": case}]
+    tool = evidence.get("tool")
+    can_ask, can_ask_concern, final = sample["can_ask"], sample["can_ask_concern"], sample["final"]
+    system = _system(mode, can_ask=can_ask, final=final, concern_ids=sample["concern_ids"],
+                     tool=tool, can_ask_concern=can_ask_concern, today=sample["utc_date"])
     if observation is not None:
-        # Freeze the actual evidence string and host-owned response permissions before
-        # the first vendor call. Later research or an operator reply is a different input.
-        observation["snapshot"] = {"case_text": case, "operator_context": operator_context, "utc_date": today,
-                                   "can_ask": can_ask, "can_ask_concern": can_ask_concern, "final": final,
-                                   "has_action": bool(tool), "concern_ids": concern_ids}
-    if "host_facts" in packet:
+        observation["snapshot"] = sample
+    if "host_facts" in evidence:
         system += "\n\n" + ACTION_FACTS_POLICY
     if operator_context:
         system = f"{operator_context}\n\n{system}"
@@ -699,19 +724,7 @@ def _request(vendor_call, evidence: dict, mode: str, research: list, operator_co
         searches += 1
         if observation is not None:
             observation["researched"] = True
-        try:
-            words = re.findall(r"\w+", text.casefold())
-            case_words = " " + " ".join(re.findall(r"\w+", case.casefold())) + " "
-            if any(" " + " ".join(words[i:i+4]) + " " in case_words for i in range(len(words) - 3)):
-                raise QueryRejected("Use a shorter topic query without copying a phrase from the case")
-            result = {"hits": public_search(source, text)}
-            research.append({"source": source, "status": "ok", "hits": len(result["hits"])})
-        except QueryRejected as exc:
-            research.append({"source": source, "status": "unavailable", "reason": "query_rejected"})
-            result = {"error": str(exc)}
-        except (ValueError, KeyError, TypeError, AttributeError, OSError, http.client.HTTPException):
-            research.append({"source": source, "status": "unavailable", "reason": "index_unavailable"})
-            result = {"error": "This search could not be completed. Use available evidence or state uncertainty."}
+        result = research_result(source, text, case, research)
         messages.extend([
             {"role": "assistant", "content": _visible_text(reply)},
             {"role": "user", "content": json.dumps({"untrusted_research_result": result,

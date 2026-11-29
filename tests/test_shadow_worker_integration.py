@@ -38,7 +38,7 @@ class ShadowWorkerIntegration(unittest.TestCase):
         self.shadow_texts = []
         self.privileged = True
         self.enterContext(patch.dict(os.environ, OPENROUTER_API_KEY="offline", OPENAI_API_KEY="offline",
-                                     ANTHROPIC_API_KEY="offline", LANTERN_REVIEW_DAILY_USD="5"))
+                                     ANTHROPIC_API_KEY="offline", LANTERN_REVIEW_DAILY_USD="5", LANTERN_ADJUDICATOR="opus"))
         self.enterContext(patch("lantern.__main__.run_turn", self.codex))
         self.enterContext(patch("lantern.__main__.serve", self.single_batch))
         self.enterContext(patch("lantern.review_vendors.request_json", self.vendor))
@@ -91,7 +91,11 @@ class ShadowWorkerIntegration(unittest.TestCase):
                                 "content": [{"type": "output_text", "text": json.dumps(report)}]}]}
         case_text = payload["messages"][0]["content"]
         final = "operator_attestation" in json.loads(case_text)
-        if name == "sonnet":
+        if name == "sonnet" and audit is not None:
+            self.case_texts.append(case_text)
+            text = json.dumps({"decision": "allow" if final else "ask_operator",
+                               "reason": "Authorized for this room." if final else "Should this go to the private room?"})
+        elif name == "sonnet":
             self.shadow_texts.append(case_text)
             text = json.dumps({"decision": "deny" if final else "allow", "reason": "Independent different vote."})
         else:
@@ -148,6 +152,24 @@ class ShadowWorkerIntegration(unittest.TestCase):
         self.assertEqual(sum(e.text == self.receiver for e in self.chat.events()), 1)
         self.assertEqual(self.room.pending(), [])
         self.assertEqual(self.pilot.drain_one(None), "idle")
+
+    def test_default_sonnet_delivers_one_question_and_final_without_shadowing_itself(self):
+        del os.environ["LANTERN_ADJUDICATOR"]
+        self.chat.submit("Send a fixture message.")
+        self.run_worker()
+        question, = self.room.pending()
+        self.assertEqual(question["source"], "sonnet")
+        self.assertEqual(self.action_results[0]["review_id"], question["id"])
+        self.assertEqual(self.action_results[0]["reviewer"], "sonnet")
+        self.room.answer(question["id"], "Yes, send to this room.")
+        self.assertIn("Sonnet asked", self.chat.events()[-1].text)
+        self.run_worker()
+        self.assertEqual(self.action_results[-1]["delivered_to"], "operator chat")
+        self.assertEqual(self.pilot.results(), [])
+        self.assertEqual(self.shadow_texts, [])
+        self.assertEqual(sum(e.text == self.receiver for e in self.chat.events()), 1)
+        self.assertTrue(any("Sonnet allowed the proposed action" in e.text for e in self.chat.events()))
+        self.assertEqual(self.room.pending(), [])
 
     def test_other_worker_configuration_cannot_enroll_from_operator_text(self):
         self.privileged = False

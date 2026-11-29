@@ -219,6 +219,8 @@ def resource_evidence(state: Path, *sources, tool=None):
                     continue
                 records, more, status = [], False, "unavailable"
             item = {"kind": kind, "selector": value, "status": status, "records": records, "more_records": more}
+            if ledger == "repository" and records:
+                item["requested_purpose_source"] = "Lantern's clone request"
             packet_chars += len(json.dumps(item, ensure_ascii=False))
             if packet_chars > 12000:
                 lookups.append({"kind": kind, "selector": value, "status": "unavailable", "records": []})

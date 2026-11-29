@@ -40,10 +40,10 @@ from .thread_upgrade import install_room_tools
 from .workspace import WORKSPACE_TOOLS, workspace_tool
 from .web_reader import WEB_READ_TOOL, read_web_page, remember_search
 from .persona import ThreadPersonas
-from . import opus
+from . import opus, sonnet
 from .luna import Luna
 from .review_policy import STANDING_POLICY
-from .review_vendors import DEFAULT_DAILY_USD, ReviewBudgetUnavailable, ReviewerVendors
+from .review_vendors import DEFAULT_DAILY_USD, REVIEWER_NAMES, ReviewBudgetUnavailable, ReviewerVendors
 from .routing import ROUTES, ROUTE_TOOL
 from .supervision import Supervisor, review_summary, supervised_tools
 from .transport import (
@@ -58,6 +58,13 @@ def default_state() -> Path:
     if os.name == "nt":
         return Path(os.environ["LOCALAPPDATA"]) / "Lantern"
     return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "lantern"
+
+
+def adjudicator():
+    vendor = os.environ.get("LANTERN_ADJUDICATOR", "sonnet")
+    if vendor not in REVIEWER_NAMES:
+        raise ValueError("LANTERN_ADJUDICATOR must be sonnet or opus")
+    return vendor
 
 
 def supervisor_limit():
@@ -95,7 +102,7 @@ def arguments():
     flags.add_argument("--batch", type=int, help="Filter to this worker batch")
     flags.add_argument("--limit", type=int, default=20, help="Number of flags per page (1 to 200)")
     flags.add_argument("--before-id", type=int, help="Read flags older than this flag ID")
-    responses = commands.add_parser("opus-responses", help="Locate private Opus replies and inspect validation outcomes")
+    responses = commands.add_parser("reviewer-responses", aliases=["opus-responses"], help="Locate private reviewer replies and inspect validation outcomes")
     responses.add_argument("--batch", type=int, help="Restrict responses to this worker batch")
     responses.add_argument("--limit", type=int, default=20, help="Number of recent responses to show (1 to 200)")
     pilot = commands.add_parser("reviewer-pilot", help="Operate the private Sonnet comparison")
@@ -221,7 +228,7 @@ async def main(args):
         print(json.dumps(flag_report(state, kind=args.kind, batch=args.batch,
                                      limit=args.limit, before_id=args.before_id), indent=2))
         return
-    if args.command == "opus-responses":
+    if args.command in ("reviewer-responses", "opus-responses"):
         from .opus_report import opus_report
         print(json.dumps(opus_report(state, batch=args.batch, limit=args.limit), indent=2))
         return
@@ -331,14 +338,15 @@ async def main(args):
     # Codex reports its effective window in usage notifications. Keep only the
     # latest observation for this worker's bound room and fixed model.
     native_windows = {}
-    operator_room = ReviewRoom(store) if private_chat and store is not None else None
+    reviewer = adjudicator()
+    operator_room = ReviewRoom(store, reviewer=reviewer) if private_chat and store is not None else None
     history_tools = []
     if independent and operator_room:
         history_tools.extend(HISTORY_TOOLS)
         if os.environ.get("LANTERN_CURATED_HISTORY") == "1":
             history_tools.extend(CURATED_HISTORY_TOOLS)
     history_names = {tool["name"] for tool in history_tools}
-    if operator_room is not None and independent:
+    if reviewer == "opus" and operator_room is not None and independent:
         from .shadow_pilot import ShadowPilot
         shadow = ShadowPilot(state)
     else:
@@ -348,9 +356,14 @@ async def main(args):
         files.mkdir(exist_ok=True, mode=0o700)
 
     operator_context = PRIVATE_CLI_OPERATOR if private_chat else ""
+    operator_context += (
+        f"\n\nThe active adjudicator is {REVIEWER_NAMES[reviewer]}. This is the current assignment for "
+        "binding safety decisions, including reviews of code changes. An older persona or earlier room "
+        "record can name a previous adjudicator. consult_opus reaches Claude 3 Opus for voluntary advice."
+    )
     if operator_room:
         operator_context += (
-            "\n\nFor a disputed action, Opus can ask Mike directly in the private web room. The host "
+            "\n\nFor a disputed action, the adjudicator can ask Mike directly in the private web room. The host "
             "records his exact answer with the review ID. If a tool is held for that answer, leave it "
             "pending and continue unrelated work or finish the turn. The host will notify you when "
             "Mike answers. Submit a new proposal only if the action still makes sense in light of "
@@ -543,7 +556,7 @@ async def main(args):
                           opus={"status": event["status"], "verdict": event["opus_result"], "error": event["error"]},
                           exclusion="unmatched_research" if event["status"] == "excluded_research" else None)
 
-        judge = partial(opus.review, vendor_call, operator_context=context)
+        judge = partial(sonnet.review if reviewer == "sonnet" else opus.review, vendor_call, operator_context=context)
         if shadow is not None and batch_id is not None:
             judge = partial(judge, observer=record_shadow)
         supervisor = Supervisor(state, Luna(vendor_call, operator_context=context), judge,
@@ -553,7 +566,7 @@ async def main(args):
                                 draft_evidence=partial(draft_evidence, github_socket) if github_socket else None,
                                 import_evidence=file_grants.evidence if file_grants else None,
                                 clone_evidence=clone_grants.evidence if clone_grants else None,
-                                workspace_root=files if independent else None)
+                                reviewer=reviewer, workspace_root=files if independent else None)
 
         def execute(call_id, name, arguments):
             if name == MESSAGE_TOOL["name"] and notify is not None:

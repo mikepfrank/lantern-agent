@@ -72,7 +72,7 @@ class OperatorReviewTests(unittest.TestCase):
         self.assertIsNone(self.store.claim(budget_check=lambda: False))
         self.assertEqual(1, self.store.status()["queued"])
         wake = next(e for e in self.store.recent() if e.text.startswith("Operator review"))
-        self.assertIn("The host asked about an earlier Opus denial", wake.text)
+        self.assertIn("The host asked about an earlier reviewer denial", wake.text)
         self.assertNotIn("Opus asked", wake.text)
         self.assertEqual(review_id, self.ask(source="prior_denial"))
 
@@ -196,6 +196,26 @@ class OperatorReviewTests(unittest.TestCase):
         migrated = ReviewRoom(old)
         self.assertIsNone(migrated.case("old", "old-scope")["final_tools"])
         migrated.finish_final(1, "same", "allow", "Already decided.")
+
+    def test_migrates_pending_opus_question_without_losing_its_identity_on_rotation(self):
+        old_id = self.ask()
+        with self.store._connect(write=True) as db:
+            db.execute("ALTER TABLE operator_reviews RENAME TO newer_reviews")
+            schema = db.execute("SELECT sql FROM sqlite_master WHERE name='newer_reviews'").fetchone()[0]
+            db.execute(schema.replace('"newer_reviews"', '"operator_reviews"').replace("'opus','sonnet'", "'opus'"))
+            db.execute("INSERT INTO operator_reviews SELECT * FROM newer_reviews")
+            db.execute("DROP TABLE newer_reviews")
+        sonnet = ReviewRoom(self.store, reviewer="sonnet")
+        old, = sonnet.pending()
+        self.assertEqual((old["id"], old["source"]), (old_id, "opus"))
+        sonnet.answer(old_id, "Yes, use the private room.")
+        self.assertIn("Opus asked", self.store.recent(1)[0].text)
+        sonnet.claim_final(old_id, "approved")
+        sonnet.finish_final(old_id, "approved", "allow", "Mike confirmed the room.")
+        self.assertIn("Sonnet allowed", self.store.recent(1)[0].text)
+        new_id = sonnet.open(self.thread, "new", "workspace_read", "next", "Read it", "", "Is this private?")
+        self.assertGreater(new_id, old_id)
+        self.assertEqual(ReviewRoom(self.store).pending()[0]["source"], "sonnet")
 
     def test_recovery_holds_unknown_outcome_and_publishes_each_final_once(self):
         interrupted = self.ask(call="one", scope="one")

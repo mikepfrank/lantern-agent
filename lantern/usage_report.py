@@ -11,6 +11,7 @@ from statistics import median
 from .budget import REQUEST_OUTCOMES, TIMING_FIELDS, UNITS_PER_DOLLAR, reported_usd, routing_receipt_sql
 from .luna import MODEL as LUNA_MODEL
 from .opus import OPUS_MODEL
+from .review_vendors import SONNET_MODEL
 from .routing import ROUTES, safe_provider
 from .transport import MODEL as QWEN_MODEL
 from .turn_metrics import room_turn_metrics
@@ -226,10 +227,15 @@ def _room_review_rates(state, day, daily):
     screens = [r.get("tool_call_id") for r in calls if r["vendor"] == "luna" and r["purpose"] == "tool"]
     proposals = len({call_id for call_id in screens if call_id})
     missing = sum(call_id is None for call_id in screens)
-    opus_calls = sum(r["vendor"] == "opus" and r["purpose"] in ("escalation", "context_review") for r in calls)
+    counts = Counter(r["vendor"] for r in calls if r["vendor"] in ("opus", "sonnet")
+                     and r["purpose"] in ("escalation", "context_review"))
+    opus_calls = counts["opus"]
+    total_reviews = sum(counts.values())
     return {
         "screened_proposals_with_id": proposals, "tool_screens_without_id": missing,
         "operator_questions_opened": questions, "opus_review_calls": opus_calls,
+        "sonnet_review_calls": counts["sonnet"], "adjudicator_review_calls": total_reviews,
+        "adjudicator_review_calls_per_100_proposals": round(100 * total_reviews / proposals, 2) if proposals and not missing else None,
         "questions_per_100_proposals": round(100 * questions / proposals, 2) if proposals and not missing else None,
         "opus_review_calls_per_100_proposals": round(100 * opus_calls / proposals, 2) if proposals and not missing else None,
     }
@@ -248,6 +254,8 @@ def usage_report(state: Path, day: str | None = None, *, calls: bool = False, ba
     # established live model keys, even on days with no calls to those models.
     trial_models = sorted({r["vendor"] for r in daily if r.get("purpose") in ("reviewer_trial", "shadow_review")})
     models = MODELS.copy()
+    if any(r["vendor"] == "sonnet" for r in daily):
+        models["sonnet"] = SONNET_MODEL
     for model in trial_models:
         models.setdefault(model, model)
     unassigned = {model: sum(r["vendor"] == model and r.get("batch_id") is None for r in daily)

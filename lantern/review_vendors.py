@@ -18,6 +18,9 @@ from .opus import AuditedReply, OpusResponseError, OPUS_MODEL, MAX_BATCH_OUTPUT_
 from .opus_audit import OpusCapture
 
 
+SONNET_MODEL = "claude-sonnet-4-6"
+REVIEWER_NAMES = {"opus": "Claude 3 Opus", "sonnet": "Claude Sonnet 4.6"}
+
 DEFAULT_DAILY_USD = Decimal("5")
 MILLION = Decimal(1_000_000)
 
@@ -65,14 +68,14 @@ def request_json(vendor: str, key: str, body: bytes, *, audit: OpusCapture | Non
                 raise HTTPRejection(response.status)
             if audit is not None:
                 if audit.status != "complete":
-                    raise OpusTransportError("Incomplete Opus response")
+                    raise OpusTransportError("Incomplete Reviewer response")
                 if audit.body_bytes > 2_000_000:
                     raise OpusResponseError("response_too_large")
                 try:
                     data = audit.path.read_bytes()
                 except OSError:
                     audit.failure = "archive_error"
-                    raise VendorError("Opus archive could not be read") from None
+                    raise VendorError("Reviewer archive could not be read") from None
                 try:
                     result = json.loads(data)
                 except (ValueError, RecursionError):
@@ -104,6 +107,21 @@ def usage_cost(vendor: str, usage: dict):
         writes = _tokens(usage, "cache_creation_input_tokens", optional=True)
         cost = (inputs * 15 + outputs * 75 + reads * Decimal("1.5") + writes * 30) / MILLION
         return inputs + reads + writes, outputs, reads, writes, cost
+    if vendor == "sonnet":
+        if usage.get("service_tier", "standard") != "standard":
+            raise VendorError("Unexpected Sonnet service tier")
+        reads = _tokens(usage, "cache_read_input_tokens", optional=True)
+        writes = _tokens(usage, "cache_creation_input_tokens", optional=True)
+        split = usage.get("cache_creation") or {}
+        long = _tokens(split, "ephemeral_1h_input_tokens", optional=True)
+        short = (_tokens(split, "ephemeral_5m_input_tokens")
+                 if "ephemeral_5m_input_tokens" in split else writes - long)
+        if short < 0 or short + long != writes:
+            raise VendorError("Inconsistent Sonnet cache counts")
+        cost = (inputs * 3 + outputs * 15 + reads * Decimal(".30") + short * Decimal("3.75") + long * 6) / MILLION
+        return inputs + reads + writes, outputs, reads, writes, cost
+    if vendor != "luna":
+        raise VendorError("Unknown supervisor vendor")
     details = usage.get("input_tokens_details") or {}
     reads = _tokens(details, "cached_tokens", optional=True)
     writes = _tokens(details, "cache_write_tokens", optional=True)
@@ -152,7 +170,10 @@ class ReviewerVendors:
         if vendor == "luna" and purpose in ("tool", "spot") and payload.get("model") == LUNA_MODEL:
             env, output_limit = "OPENAI_API_KEY", LUNA_OUTPUT
             output = payload.get("max_output_tokens")
-        elif vendor == "opus" and purpose in ("consult", "escalation", "context_review") and payload.get("model") == OPUS_MODEL:
+        elif ((vendor == "opus" and payload.get("model") == OPUS_MODEL
+               and purpose in ("consult", "escalation", "context_review"))
+              or (vendor == "sonnet" and payload.get("model") == SONNET_MODEL
+                  and purpose in ("escalation", "context_review") and payload.get("service_tier") == "standard_only")):
             env = "ANTHROPIC_API_KEY"
             output_limit = MAX_BATCH_OUTPUT_TOKENS if purpose == "escalation" else OPUS_OUTPUT
             output = payload.get("max_tokens")
@@ -174,10 +195,12 @@ class ReviewerVendors:
                          for item in payload.get("input", ()))
             input_bound = 1_050_000 if vision else min(1_050_000, byte_bound)
             reserve = (input_bound * Decimal(".25") + output * Decimal(".75")) / MILLION
+        elif vendor == "sonnet":
+            reserve = (byte_bound * 6 + output * 15) / MILLION
         else:
             reserve = (min(200_000, byte_bound) * 15 + output * 75) / MILLION
         request_id = uuid4().hex
-        audit = OpusCapture(self.path, request_id) if vendor == "opus" else None
+        audit = OpusCapture(self.path, request_id) if vendor in REVIEWER_NAMES else None
         held = units(reserve)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -204,7 +227,7 @@ class ReviewerVendors:
                 except OSError:
                     status, charge = "archive_error", 0  # No request was sent.
                     audit.status, audit.failure = "archive_error", "archive_error"
-                    raise VendorError("Opus archive is unavailable") from None
+                    raise VendorError("Reviewer archive is unavailable") from None
                 result = request_json(vendor, key, body, audit=audit)
             else:
                 result = request_json(vendor, key, body)
@@ -214,7 +237,7 @@ class ReviewerVendors:
                     raise VendorError("Unexpected Luna model identity")
                 if result.get("service_tier", "default") != "default":
                     raise VendorError("Unexpected Luna service tier")
-            elif observed != OPUS_MODEL:
+            elif observed != payload["model"]:
                 raise OpusResponseError("unexpected_model")
             try:
                 ins, outs, reads, writes, cost = usage_cost(vendor, result["usage"])
@@ -237,9 +260,9 @@ class ReviewerVendors:
         except (OSError, http.client.HTTPException) as exc:
             if audit is not None:
                 if audit.failure == "archive_error":
-                    raise VendorError("Opus reply could not be archived") from None
+                    raise VendorError("Reviewer reply could not be archived") from None
                 audit.failure = audit.failure or "transport_error"
-                raise OpusTransportError("Opus provider connection failed") from None
+                raise OpusTransportError("Reviewer provider connection failed") from None
             raise VendorError("Supervisor request or usage could not be confirmed") from exc
         except (KeyError, TypeError, AttributeError, ValueError) as exc:
             raise VendorError("Supervisor request or usage could not be confirmed") from exc

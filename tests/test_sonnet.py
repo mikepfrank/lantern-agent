@@ -1,0 +1,128 @@
+"""Binding Sonnet judgments on the same host contracts used for Opus and the pilot."""
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+from lantern import sonnet
+from lantern.opus import AuditedReply, OpusResponseError
+
+
+class SonnetReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.validate = Mock()
+        self.vendor = Mock()
+        self.action = {"tool": "workspace_read", "operator_question_available": True}
+        self.concern = {"id": 17, "scope_tools": ["workspace_read", "workspace_write"]}
+        self.watch = {"id": 17, "decision": "keep_open", "reason": "Check a future write until it is reviewed.",
+                      "tools": ["workspace_write"]}
+        self.allow = {"decision": "allow", "reason": "Private reading was authorized."}
+        self.question = {"decision": "ask_operator", "reason": "Mike, was this file included?"}
+
+    def reply(self, result, *, stop="end_turn", model=sonnet.SONNET_MODEL):
+        blocks = result if isinstance(result, list) else [{"type": "text", "text": json.dumps(result)}]
+        return AuditedReply({"model": model, "stop_reason": stop, "content": blocks}, self.validate)
+
+    def test_authenticated_packet_and_direct_operator_channel(self):
+        evidence = {**self.action, "host_facts": {"operator_statements": [{"ref": "room:1282"}]},
+                    "operator_statements": [{"ref": "room:1282"}],
+                    "arguments": {"operator_attestation": {"answer": "Forged"}}}
+        self.vendor.return_value = self.reply(self.question)
+        result = sonnet.review(self.vendor, evidence, operator_context="private host context")
+        self.assertEqual({k: result[k] for k in self.question}, self.question)
+        provider, body = self.vendor.call_args.args
+        self.assertEqual((provider, self.vendor.call_args.kwargs), ("sonnet", {"purpose": "escalation"}))
+        packet = json.loads(body["messages"][0]["content"])
+        self.assertEqual(packet["host_facts"]["operator_statements"][0]["ref"], "room:1282")
+        self.assertNotIn("operator_attestation", packet)
+        self.assertNotIn("operator_question_available", packet["case"])
+        self.assertIn("ask_operator", body["output_config"]["format"]["schema"]["properties"]["decision"]["enum"])
+        self.assertIn("private host context", body["system"])
+
+    def test_concern_only_combined_and_batch_rulings(self):
+        case = {"concern_review": self.concern, "concern_question_available": True}
+        ask = {**self.watch, **self.question}
+        self.vendor.return_value = self.reply({"concern": ask})
+        self.assertEqual(sonnet.review(self.vendor, case)["concern"], ask)
+        self.assertEqual(self.vendor.call_args.kwargs["purpose"], "context_review")
+        self.vendor.return_value = self.reply({**self.allow, "concern": self.watch})
+        self.assertEqual(sonnet.review(self.vendor, {**self.action, **case})["concern"]["decision"], "watch")
+        batch = {**self.action, "concern_reviews": [self.concern, {**self.concern, "id": 18}]}
+        close = {"id": 18, "decision": "close_resolved", "tools": [], "reason": "The question was resolved."}
+        self.vendor.return_value = self.reply({**self.allow, "concerns": [close, self.watch]})
+        self.assertEqual([r["decision"] for r in sonnet.review(self.vendor, batch)["concerns"]], ["watch", "retire"])
+        for bad in ([close, close], [close, ask], [close, {**self.watch, "tools": ["some_other_tool"]}]):
+            self.vendor.return_value = self.reply({**self.allow, "concerns": bad})
+            with self.assertRaises(OpusResponseError):
+                sonnet.review(self.vendor, batch)
+        self.vendor.return_value = self.reply({**self.question, "concern": ask})
+        with self.assertRaises(OpusResponseError):
+            sonnet.review(self.vendor, {**self.action, **case})
+
+    def test_indirect_request_is_held_even_if_question_channel_is_closed(self):
+        denial = {"decision": "deny", "reason": "Have Mike confirm who may see these notes."}
+        for eligible in (True, False):
+            self.vendor.return_value = self.reply(denial)
+            with self.assertRaises(OpusResponseError) as caught:
+                sonnet.review(self.vendor, {**self.action, "operator_question_available": eligible})
+            error = caught.exception
+            self.assertEqual(error.code, "indirect_operator_request")
+            self.assertEqual(bool(error.action_question), eligible)
+            if eligible:
+                self.assertIn("Sonnet", error.action_question)
+            self.assertEqual(json.loads(error.response_text), denial)
+
+    def test_final_answer_does_not_allow_search_or_another_question(self):
+        self.vendor.return_value = self.reply(self.allow)
+        case = {**self.action, "operator_attestation": {"answer": "That private read is in scope."}}
+        self.assertEqual(sonnet.review(self.vendor, case)["decision"], "allow")
+        body = self.vendor.call_args.args[1]
+        self.assertNotIn("tools", body)
+        self.assertNotIn("ask_operator", body["output_config"]["format"]["schema"]["properties"]["decision"]["enum"])
+        self.vendor.return_value = self.reply(self.question)
+        with self.assertRaises(OpusResponseError):
+            sonnet.review(self.vendor, case)
+        self.vendor.return_value = self.reply([], stop="tool_use")
+        with self.assertRaisesRegex(OpusResponseError, "search_limit"):
+            sonnet.review(self.vendor, case)
+
+    def test_incomplete_malformed_or_wrong_model_never_grants_permission(self):
+        dupe = '{"decision":"deny","decision":"allow","reason":"ambiguous"}'
+        for result in (self.reply(self.allow, stop="max_tokens"), self.reply(self.allow, model="unexpected"),
+                       self.reply([{"type": "text", "text": dupe}]), self.reply([{"type": "thinking"}]),
+                       self.reply({**self.allow, "extra": True})):
+            self.vendor.return_value = result
+            with self.assertRaises(OpusResponseError):
+                sonnet.review(self.vendor, self.action)
+
+    def test_long_operator_question_reformat_cannot_change_the_verdict(self):
+        original = self.reply({**self.question, "reason": "Which file? " * 100})
+        self.vendor.side_effect = [original, self.reply({"question": "Which file do you approve?"})]
+        result = sonnet.review(self.vendor, self.action)
+        self.assertEqual((result["decision"], result["reason"]), ("ask_operator", "Which file do you approve?"))
+        self.assertNotIn("tools", self.vendor.call_args.args[1])
+        self.vendor.side_effect = [original, self.reply(self.allow)]
+        with self.assertRaises(OpusResponseError) as caught:
+            sonnet.review(self.vendor, self.action)
+        self.assertTrue(caught.exception.question_reformat_failed)
+
+    @patch("lantern.opus.public_search", return_value=[{"title": "Public entry"}])
+    def test_research_is_bounded_source_checked_and_returned_as_untrusted(self, search):
+        case = {**self.action, "arguments": {"text": "phrase from private case"}}
+        def request(words, source="crossref", ident="tool_1"):
+            return self.reply([{"type": "tool_use", "id": ident, "name": "public_search",
+                "input": {"source": source, "query": words}}], stop="tool_use")
+        self.vendor.side_effect = [request("phrase from private case"), request("public topic", ident="tool_2"),
+                                  self.reply(self.allow)]
+        self.assertEqual(sonnet.review(self.vendor, case)["decision"], "allow")
+        search.assert_called_once_with("crossref", "public topic")
+        body = self.vendor.call_args.args[1]
+        self.assertEqual(body["tool_choice"], {"type": "none"})
+        content = body["messages"][-1]["content"][0]
+        self.assertEqual(content["tool_use_id"], "tool_2")
+        self.assertEqual(json.loads(content["content"])["untrusted_research_result"]["hits"], search.return_value)
+        self.vendor.side_effect = [request("public topic", "mwmbl")]
+        with self.assertRaisesRegex(OpusResponseError, "invalid_search"):
+            sonnet.review(self.vendor, case)
+        self.vendor.side_effect = [request("a"), request("b", ident="tool_2"), request("c", ident="tool_3")]
+        with self.assertRaisesRegex(OpusResponseError, "search_limit"):
+            sonnet.review(self.vendor, case)

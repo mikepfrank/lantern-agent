@@ -112,9 +112,13 @@ Omitting the limits selects seven days and 100 admitted queries. Smaller whole-n
 
 `hosted_usage` covers every recorded call, including partial jobs. Estimated USD uses the provider's reported input tokens and the rate recorded by the adapter. The query-only figures are a subset of that total. Review unknown-cost and unsettled call counts when comparing to the provider invoice. The room's owner-only `history-shadow/` directory holds controls, receipts and cached vectors. Per-query receipts identify passage locations and contain no query text, passage text or API key.
 
-## Live Sonnet reviewer comparison
+## Binding reviewer
 
-Opus 3 decides each live referral. The private room worker can enqueue the evidence from a completed, audited adjudication for a separate process to send to Anthropic's Sonnet 4.6. Sonnet sees the same case and operator permissions and returns a structured judgment. Its answer is available only to the operator. Cases in which Opus requested research are recorded as exclusions because the reviewers would have seen different evidence. Voluntary consultations and Luna-only approvals do not enter the comparison.
+The worker defaults to Claude Sonnet 4.6 for referrals from Luna, standing concerns, and decisions after an operator answers a review question. Voluntary `consult_opus` calls still use Claude 3 Opus. To roll the binding reviewer back, use `sudo systemctl edit lantern-chat.service` to add `Environment=LANTERN_ADJUDICATOR=opus` under `[Service]`. Restart the worker between turns when the room has no queued work. Change the value to `sonnet` to switch back. The drop-in survives worker updates. Inspect the reviewer on new receipts with `lantern usage --calls`.
+
+## Historical Sonnet reviewer comparison
+
+The matched comparison runs only with Opus 3 as the binding reviewer. The private room worker can enqueue the evidence from a completed, audited adjudication for a separate process to send to Anthropic's Sonnet 4.6. Sonnet sees the same case and operator permissions and returns a structured judgment. Its answer is available only to the operator. Cases in which Opus requested research are recorded as exclusions because the reviewers would have seen different evidence. Voluntary consultations and Luna-only approvals do not enter the comparison.
 
 To activate the seven-day pilot on an installed worker, run these commands on the host. Starting the same campaign again preserves its original deadline, sample, and spend.
 
