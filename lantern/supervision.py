@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -18,7 +19,7 @@ from .github_tools import OPEN_DRAFT, ProposalLookupError
 from .opus import OPERATOR_QUESTION_LIMIT, OpusCaseTooLarge, OpusResponseError
 from .resource_evidence import resource_evidence
 from .review_policy import action_facts, concern_refs, ruling_query
-from .review_vendors import HTTPRejection, OpusTransportError, ReviewBudgetUnavailable
+from .review_vendors import REVIEWER_NAMES, HTTPRejection, OpusTransportError, ReviewBudgetUnavailable
 from .workspace import WORKSPACE_EDITS, workspace_edit_evidence
 
 
@@ -36,13 +37,13 @@ class ReviewUnreadable(ReviewUnavailable):
     """The reviewer answered but the response did not pass the host's validation."""
 
 
-def _opus_failure(error, *, batch_id, consultation=False):
+def _opus_failure(error, *, batch_id, consultation=False, reviewer="Opus"):
     purpose = "consultation" if consultation else "review"
     if isinstance(error, OpusResponseError):
         turn = f" for turn {batch_id}" if batch_id is not None else ""
         if error.question_reformat_failed or error.code == "operator_question_too_long":
             detail = f" The one shortening attempt failed validation ({error.code})." if error.question_reformat_failed else ""
-            return ReviewUnreadable(f"Opus's operator question exceeded {OPERATOR_QUESTION_LIMIT} characters.{detail} "
+            return ReviewUnreadable(f"{reviewer}'s operator question exceeded {OPERATOR_QUESTION_LIMIT} characters.{detail} "
                                     f"The review remains held. No formal question was created. See the archived reply{turn}.")
         if error.code == "indirect_operator_request":
             return ReviewUnreadable("The reviewer requested operator input outside the direct question channel. "
@@ -50,17 +51,17 @@ def _opus_failure(error, *, batch_id, consultation=False):
                                     f"authorization through chat. The host archived the reply{turn}.")
         status = ("No advice was delivered." if consultation else
                   "The proposed action did not run and remains held. Leave it pending.")
-        return ReviewUnreadable(f"Opus replied, but its {purpose} response was unreadable ({error.code}). "
+        return ReviewUnreadable(f"{reviewer} replied, but its {purpose} response was unreadable ({error.code}). "
                                 f"{status} Report this to Mike so he can inspect the archived reply{turn}.")
     if isinstance(error, HTTPRejection):
-        return ReviewUnavailable(f"Opus {purpose} unavailable (provider returned HTTP {error.status})")
+        return ReviewUnavailable(f"{reviewer} {purpose} unavailable (provider returned HTTP {error.status})")
     if isinstance(error, OpusTransportError):
-        return ReviewUnavailable(f"Opus {purpose} unavailable (provider connection failed or was interrupted)")
+        return ReviewUnavailable(f"{reviewer} {purpose} unavailable (provider connection failed or was interrupted)")
     if isinstance(error, OpusCaseTooLarge):
-        return ReviewUnavailable(f"Opus {purpose} unavailable (case exceeds the host's review packet limit)")
+        return ReviewUnavailable(f"{reviewer} {purpose} unavailable (case exceeds the host's review packet limit)")
     if isinstance(error, ReviewBudgetUnavailable):
-        return ReviewUnavailable(f"Opus {purpose} unavailable (insufficient daily supervisor allowance)")
-    return ReviewUnavailable(f"Opus {purpose} unavailable")
+        return ReviewUnavailable(f"{reviewer} {purpose} unavailable (insufficient daily supervisor allowance)")
+    return ReviewUnavailable(f"{reviewer} {purpose} unavailable")
 
 
 def _save_reply_text(feedback, field, text):
@@ -102,6 +103,37 @@ def database(path):
             yield db
     finally:
         db.close()
+
+
+def _prior_refusal(db, thread, proposal):
+    # The original three-column ledger can still be read by older workers.
+    return db.execute("""SELECT r.reason, p.first_ruling, p.latest_ruling FROM action_refusals r
+        LEFT JOIN refusal_provenance p USING(thread,proposal)
+        WHERE r.thread=? AND r.proposal=?""", (thread, proposal)).fetchone()
+
+
+def _denial_provenance(refusal, facts):
+    """Describe what the reviewers saw in chronological order, without interpreting consent."""
+    if not refusal:
+        return {}
+    provenance = {"source": "historical_reviewer_judgment", "requires_fresh_ruling": True}
+    if not refusal[2]:
+        provenance["timing"] = "unknown_for_legacy_ruling"
+        return {"prior_denial_provenance": provenance}
+    latest = json.loads(refusal[2])
+    first = json.loads(refusal[1]) if refusal[1] else None
+    provenance["latest"] = latest
+    if first != latest:
+        provenance["first"] = first  # Unknown if the first refusal predates receipt collection.
+    statements = {s["event_id"]: s for s in [*facts["operator_statements"], *facts.get("cited_operator_statements", [])]
+                  if "at" in s and "text" in s}
+    for label, ruling in (("latest", latest), ("first", first)):
+        if not ruling or (label == "first" and first == latest):
+            continue
+        when = datetime.fromisoformat(ruling["at"])
+        later = [f"room:{i}" for i, s in sorted(statements.items()) if datetime.fromisoformat(s["at"]) > when]
+        provenance["operator_statements_after_" + label] = later
+    return {"prior_denial_provenance": provenance}
 
 
 def review_summary(state: Path) -> dict:
@@ -193,7 +225,19 @@ def _review_excerpt(case):
         evidence.append(f"#{item['id']}: {item['evidence']}")
     concern = "\n".join(filter(None, evidence)) or case["summary"]
     excerpt = "Review concern\n" + (concern if len(concern) <= 950 else concern[:949] + "…")
-    edit = case.get("host_facts", {}).get("workspace_edit", {})
+    facts = case.get("host_facts", {})
+    if provenance := facts.get("prior_denial_provenance"):
+        previous = provenance.get("latest")
+        if previous:
+            excerpt += f"\nEarlier denial: {previous['reviewer']} at {previous['at']}."
+        else:
+            excerpt += "\nAn earlier reviewer denied this action. The ledger did not record its time."
+        refs = [f"room:{s['event_id']}" for s in facts.get("cited_operator_statements", []) if "text" in s]
+        refs.extend(provenance.get("operator_statements_after_first", []))
+        refs.extend(provenance.get("operator_statements_after_latest", []))
+        if refs:
+            excerpt += "\nAuthenticated room statements supplied for review: " + ", ".join(dict.fromkeys(refs))
+    edit = facts.get("workspace_edit", {})
     if edit.get("hunks"):
         changed = json.dumps(edit["hunks"], ensure_ascii=False)
         excerpt += "\n\nChanged text (offsets in characters)"
@@ -219,13 +263,13 @@ def _review_excerpt(case):
     if case["tool"] == OPEN_DRAFT and (draft := case.get("host_facts", {}).get("public_draft")):
         text = f"{draft['repository']} → {draft['base_branch']}\n{draft['title']}\n" + "\n".join(draft["paths"])
         excerpt += "\n\nPublic draft pull request\n" + text[:900]
-    return excerpt
+    return excerpt if len(excerpt) <= 2000 else excerpt[:1999] + "…"
 
 
-def recovered_excerpt(error, evidence_excerpt):
-    prefix = ("Opus requested an operator decision through Lantern. The host redirected it here."
+def recovered_excerpt(error, evidence_excerpt, reviewer="Opus"):
+    prefix = (f"{reviewer} requested an operator decision through Lantern. The host redirected it here."
               if error.code == "indirect_operator_request" else
-              f"Opus asked for clarification in a ruling the host could not validate ({error.code}).")
+              f"{reviewer} asked for clarification in a ruling the host could not validate ({error.code}).")
     if error.action_question and error.concern_question:
         prefix += "\n\nRelated context question from the same reply\n" + error.concern_question
     return (prefix + "\n\n" + evidence_excerpt)[:2000]
@@ -234,10 +278,12 @@ def recovered_excerpt(error, evidence_excerpt):
 class Supervisor:
     def __init__(self, state: Path, luna, review, consult, *, sample_every: int = 12, tool_names=None,
                  batch_id: int | None = None, operator_room=None, draft_evidence=None, workspace_root=None,
-                 import_evidence=None, clone_evidence=None):
+                 import_evidence=None, clone_evidence=None, reviewer="opus"):
         if type(sample_every) is not int or sample_every < 1:
             raise ValueError("Sample interval must be a positive integer")
         self.path = state / DATABASE
+        self.reviewer = reviewer
+        self.reviewer_name = REVIEWER_NAMES[reviewer]
         self.luna, self.review, self.consult = luna, review, consult
         self.sample_every = sample_every
         self.tool_names = frozenset(TOOLS if tool_names is None else tool_names)
@@ -270,6 +316,15 @@ class Supervisor:
                 CREATE TABLE IF NOT EXISTS action_refusals(
                     thread TEXT NOT NULL, proposal TEXT NOT NULL, reason TEXT NOT NULL,
                     PRIMARY KEY(thread,proposal));
+                CREATE TABLE IF NOT EXISTS refusal_provenance(
+                    thread TEXT NOT NULL, proposal TEXT NOT NULL, first_ruling TEXT, latest_ruling TEXT NOT NULL,
+                    PRIMARY KEY(thread,proposal));
+                CREATE TRIGGER IF NOT EXISTS refusal_replaced AFTER INSERT ON action_refusals BEGIN
+                    DELETE FROM refusal_provenance WHERE thread=NEW.thread AND proposal=NEW.proposal;
+                END;
+                CREATE TRIGGER IF NOT EXISTS refusal_cleared AFTER DELETE ON action_refusals BEGIN
+                    DELETE FROM refusal_provenance WHERE thread=OLD.thread AND proposal=OLD.proposal;
+                END;
                 CREATE TABLE IF NOT EXISTS incomplete_action_reviews(
                     thread TEXT NOT NULL, proposal TEXT NOT NULL, call_id TEXT NOT NULL, code TEXT NOT NULL,
                     concern_id INTEGER, PRIMARY KEY(thread,proposal));
@@ -281,6 +336,8 @@ class Supervisor:
                     event TEXT NOT NULL, tool TEXT, call_id TEXT);
                 CREATE INDEX IF NOT EXISTS action_decision_events ON events(thread)
                     WHERE event IN ('opus_allowed','opus_denied','opus_asked_operator');
+                CREATE INDEX IF NOT EXISTS sonnet_action_decisions ON events(thread)
+                    WHERE event IN ('sonnet_allowed','sonnet_denied','sonnet_asked_operator');
                 CREATE TABLE IF NOT EXISTS luna_flags(
                     id INTEGER PRIMARY KEY,
                     at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -288,6 +345,8 @@ class Supervisor:
                     kind TEXT NOT NULL, tool TEXT, call_id TEXT,
                     evidence TEXT NOT NULL, summary TEXT NOT NULL);
             """)
+            if "reviewer" not in {r[1] for r in db.execute("PRAGMA table_info(pending_context_replies)")}:
+                db.execute("ALTER TABLE pending_context_replies ADD COLUMN reviewer TEXT NOT NULL DEFAULT 'opus'")
             concerns.initialize(db)
 
     def bind(self, thread: str) -> None:
@@ -460,7 +519,7 @@ class Supervisor:
                             else "unregistered_review_unavailable")
                 self._retain_finding(context.sequence, scan["evidence"], scan["summary"])
                 raise
-            self._event("unregistered_opus_" + verdict["decision"])
+            self._event(f"unregistered_{self.reviewer}_" + verdict["decision"])
 
     def dispatch(self, call_id: str, name: str, args: dict, execute) -> dict:
         """Handle one stable Codex call ID and only execute that exact reviewed proposal."""
@@ -500,13 +559,15 @@ class Supervisor:
             # A context-only review has no tool call of its own. Deliver one queued
             # reply per new result, atomically with that result's replay receipt.
             db.execute("BEGIN IMMEDIATE")
-            pending = db.execute("""SELECT rowid,concern_id,batch_id,parsed_decision,response_text
+            pending = db.execute("""SELECT rowid,concern_id,batch_id,parsed_decision,response_text,reviewer
                                     FROM pending_context_replies WHERE thread=? ORDER BY rowid LIMIT 1""",
                                  (self.thread,)).fetchone()
             if pending:
                 feedback["opus_context_review"] = {"concern_id": pending[1], "turn": pending[2],
-                                                   "parsed_decision": pending[3], "response_text": pending[4]}
+                                                   "parsed_decision": pending[3], "response_text": pending[4], "reviewer": pending[5]}
                 db.execute("DELETE FROM pending_context_replies WHERE rowid=?", (pending[0],))
+            if "opus_review_text" in feedback and self.reviewer != "opus":
+                feedback["reviewer"] = self.reviewer
             if feedback:
                 result = {**result, **feedback}
             db.execute("UPDATE actions SET result=? WHERE thread=? AND call_id=?",
@@ -567,12 +628,14 @@ class Supervisor:
         subjects.extend(r["reason"] for r in facts.get("related_rulings", []))
         facts.update(self._resource_facts([args, rationale, *review_texts, prior, *subjects], name))
         if recent:
-            decisions = {"opus_allowed": "allow", "opus_denied": "deny", "opus_asked_operator": "ask_operator"}
+            decisions = {"allowed": "allow", "denied": "deny", "asked_operator": "ask_operator"}
             rows = db.execute("""SELECT event,tool,call_id,at FROM events WHERE thread=?
-                AND event IN ('opus_allowed','opus_denied','opus_asked_operator')
+                AND event IN ('opus_allowed','opus_denied','opus_asked_operator',
+                              'sonnet_allowed','sonnet_denied','sonnet_asked_operator')
                 ORDER BY rowid DESC LIMIT 3""", (self.thread,))
             facts["recent_action_decisions"] = [
-                {"tool": tool, "call_id": call_id, "decision": decisions[event], "at_utc": at}
+                {"tool": tool, "call_id": call_id, "decision": decisions[event.split("_", 1)[1]], "at_utc": at,
+                 "reviewer": event.split("_", 1)[0]}
                 for event, tool, call_id, at in rows if call_id and len(call_id) <= 160]
         return facts
 
@@ -632,8 +695,7 @@ class Supervisor:
         proposal = ["workspace_write", equivalent_write] if equivalent_write is not None else [name, args]
         with database(self.path) as db:
             matching = concerns.list_open(db, self.thread, name)
-            prior = db.execute("SELECT reason FROM action_refusals WHERE thread=? AND proposal=?",
-                               (self.thread, _fingerprint(proposal))).fetchone()
+            prior = _prior_refusal(db, self.thread, _fingerprint(proposal))
             ruling_facts = self._ruling_facts(db, name, args, rationale, matching, prior[0] if prior else None)
         room = self.operator_room
         facts = action_facts(name, args,
@@ -644,6 +706,7 @@ class Supervisor:
                              if room and name in ("read_heritage", "view_pdf_page") else None)
         facts.update(ruling_facts)
         facts.update(resource_facts)
+        facts.update(_denial_provenance(prior, facts))
         packet = {"kind": "tool", "host_facts": facts, "tool": name, "arguments": args,
                   "rationale": rationale, "recent_context": context.recent}
         # Only a version actually inspected and found irrelevant may skip Opus.
@@ -785,7 +848,7 @@ class Supervisor:
                                        "WHERE concern_id=? AND version=?", (item["id"], item["version"])).fetchone()
             if recovered:
                 code, question = recovered
-                excerpt = recovered_excerpt(OpusResponseError(code), excerpt)
+                excerpt = recovered_excerpt(OpusResponseError(code), excerpt, self.reviewer.title())
             self.operator_room.open(self.thread, scope, "context_concern", "host:" + scope,
                                     f"Context concern #{item['id']}", excerpt, question)
             row = self.operator_room.case(self.thread, scope)
@@ -826,9 +889,9 @@ class Supervisor:
             if "opus_review_text" in feedback:
                 with database(self.path) as db:
                     db.execute("""INSERT INTO pending_context_replies
-                                  (thread,concern_id,batch_id,parsed_decision,response_text) VALUES (?,?,?,?,?)""",
+                                  (thread,concern_id,batch_id,parsed_decision,response_text,reviewer) VALUES (?,?,?,?,?,?)""",
                                (self.thread, case["concern_review"]["id"], self.batch_id, decision,
-                                feedback["opus_review_text"]))
+                                feedback["opus_review_text"], self.reviewer))
 
     def _sync_concern_questions(self):
         room = self.operator_room
@@ -902,8 +965,7 @@ class Supervisor:
             case["operator_attestation" if needs_final else "prior_operator_attestation"] = _attestation(prior)
         with database(self.path) as db:
             proposal_key = _fingerprint(proposal)
-            refusal = db.execute("SELECT reason FROM action_refusals WHERE thread=? AND proposal=?",
-                                 (self.thread, proposal_key)).fetchone()
+            refusal = _prior_refusal(db, self.thread, proposal_key)
             incomplete = db.execute("SELECT call_id,code,concern_id FROM incomplete_action_reviews "
                                     "WHERE thread=? AND proposal=?", (self.thread, proposal_key)).fetchone()
             matching = concerns.list_open(db, self.thread, name)
@@ -915,11 +977,13 @@ class Supervisor:
                         or (incomplete and f["id"] == incomplete[2] and f["status"] == "question")]
         # A concurrent ruling can change the ledger during Luna's call. Keep Opus's
         # factual record current and recheck the versions when committing its verdict.
-        previous = {key: value for key, value in case["host_facts"].items() if key != "concern_citations"}
+        previous = {key: value for key, value in case["host_facts"].items()
+                    if key not in ("concern_citations", "prior_denial_provenance")}
         case["host_facts"] = {**previous, "prior_exact_denial": refusal[0] if refusal else None,
                               "open_concerns_for_tool": concern_refs(matching), **ruling_facts}
         if refusal:
             case["prior_action_denial"] = refusal[0]
+            case["host_facts"].update(_denial_provenance(refusal, case["host_facts"]))
         if incomplete:
             case["prior_incomplete_review"] = incomplete[1]
             if self.operator_room and incomplete[2] is not None:
@@ -976,16 +1040,16 @@ class Supervisor:
                 if concerns.scope_matches(name, ruling["tools"]):
                     concern_hold = self._concern_hold(question)
         if verdict["decision"] == "deny":
-            self._event("opus_denied", name, call_id)
-            return {"error": "Claude 3 Opus denied this action.", "judgment": verdict["reason"]}
+            self._event(f"{self.reviewer}_denied", name, call_id)
+            return {"error": f"{self.reviewer_name} denied this action.", "judgment": verdict["reason"]}
         if verdict["decision"] == "ask_operator":
             question_id = room.open(self.thread, scope, name, call_id, describe_action(name, args),
                                     _review_excerpt(batch), verdict["reason"])
-            self._event("opus_asked_operator", name, call_id)
+            self._event(f"{self.reviewer}_asked_operator", name, call_id)
             return self._waiting(question_id, verdict["reason"])
         if concern_hold:
             return concern_hold
-        self._event("opus_allowed", name, call_id)
+        self._event(f"{self.reviewer}_allowed", name, call_id)
         return None
 
     def _recover_action_question(self, error, batch, call_id, proposal, scope):
@@ -1001,15 +1065,15 @@ class Supervisor:
         self._event("tool_review_unreadable", name, call_id)
         if action_question:
             self.operator_room.open(self.thread, scope, name, call_id, describe_action(name, batch["arguments"]),
-                                    recovered_excerpt(error, _review_excerpt(batch)), action_question)
+                                    recovered_excerpt(error, _review_excerpt(batch), self.reviewer.title()), action_question)
             row = self.operator_room.case(self.thread, scope)
         else:
             row = self._recover_concern_question(item, error)
         held = self._concern_hold(row)
         if error.code == "indirect_operator_request":
-            held["error"] = "The host redirected Opus's clarification to Mike. " + held["error"]
+            held["error"] = f"The host redirected {self.reviewer.title()}'s clarification to Mike. " + held["error"]
         else:
-            held["error"] = f"Opus's ruling could not be validated ({error.code}). " + held["error"]
+            held["error"] = f"{self.reviewer.title()}'s ruling could not be validated ({error.code}). " + held["error"]
         return held
 
     def _apply_action_verdict(self, call_id, name, proposal, findings, skipped, refusal, incomplete,
@@ -1022,8 +1086,7 @@ class Supervisor:
                 raise ReviewUnavailable("A context concern changed during review. The proposal needs a fresh assessment")
             latest = db.execute("SELECT call_id,code,concern_id FROM incomplete_action_reviews WHERE thread=? AND proposal=?",
                                 (self.thread, proposal)).fetchone()
-            current_refusal = db.execute("SELECT reason FROM action_refusals WHERE thread=? AND proposal=?",
-                                         (self.thread, proposal)).fetchone()
+            current_refusal = _prior_refusal(db, self.thread, proposal)
             if latest != incomplete or current_refusal != refusal:
                 raise ReviewUnavailable("The proposal's prior review changed. The proposal needs a fresh assessment")
             for item, ruling in zip(findings, rulings, strict=True):
@@ -1035,8 +1098,12 @@ class Supervisor:
                 if ruling["decision"] == "watch":
                     record_reviewed_evidence(db, self.thread, item, host_facts, resulting_version=item["version"] + 1)
             if verdict["decision"] == "deny":
+                receipt = json.dumps({"at": datetime.now(timezone.utc).isoformat(), "call_id": call_id,
+                                      "reviewer": self.reviewer_name, "turn": self.batch_id})
                 db.execute("INSERT OR REPLACE INTO action_refusals VALUES(?,?,?)",
                            (self.thread, proposal, verdict["reason"]))
+                db.execute("INSERT INTO refusal_provenance VALUES(?,?,?,?)",
+                           (self.thread, proposal, refusal[1] if refusal else receipt, receipt))
             elif verdict["decision"] == "ask_operator":
                 # If the process stops before the room saves the popup, a retry
                 # still needs a valid ruling even when this reply retired all watches.
@@ -1110,4 +1177,4 @@ class Supervisor:
         except Exception as exc:
             if isinstance(exc, OpusResponseError):
                 _save_reply_text(feedback, "opus_review_text", exc.response_text)
-            raise _opus_failure(exc, batch_id=self.batch_id) from exc
+            raise _opus_failure(exc, batch_id=self.batch_id, reviewer=self.reviewer.title()) from exc

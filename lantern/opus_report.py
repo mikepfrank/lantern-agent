@@ -1,4 +1,4 @@
-"""Read the private Opus response index without loading reply bodies."""
+"""Read the private adjudicator response index without loading reply bodies."""
 
 from contextlib import closing
 from pathlib import Path
@@ -12,7 +12,7 @@ def opus_report(state: Path, *, batch: int | None = None, limit: int = 20) -> di
         raise ValueError("Use a positive batch ID in the SQLite integer range")
 
     report = {
-        "coverage": "Raw replies are available from the introduction of Opus response logging onward.",
+        "coverage": "Private Opus and Sonnet replies are available from the introduction of reply logging for each model.",
         "responses": [],
     }
     path = state / "review-costs.sqlite"
@@ -22,10 +22,10 @@ def opus_report(state: Path, *, batch: int | None = None, limit: int = 20) -> di
         db.row_factory = sqlite3.Row
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='opus_responses'").fetchone():
             return report
-        query = """SELECT a.request_id, c.at AS at_utc, c.thread_id, c.batch_id, c.purpose, c.tool,
+        query = """SELECT a.request_id, c.vendor AS reviewer, c.at AS at_utc, c.thread_id, c.batch_id, c.purpose, c.tool,
                           c.tool_call_id, c.status AS billing_status, a.http_status, a.capture_status,
                           a.body_bytes, a.sha256, a.failure_code, a.validation
-                   FROM opus_responses a JOIN calls c ON c.id=a.request_id WHERE c.vendor='opus'"""
+                   FROM opus_responses a JOIN calls c ON c.id=a.request_id WHERE c.vendor IN ('opus','sonnet')"""
         values = []
         if batch is not None:
             query += " AND c.batch_id=?"

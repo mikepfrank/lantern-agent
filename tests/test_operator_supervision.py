@@ -227,6 +227,24 @@ class OperatorSupervisionTests(unittest.TestCase):
         self.assertTrue(self.write("resubmit")["saved"])
         self.assertEqual(self.review.call_count, 2)
 
+    def test_turn_423_reviewer_requests_become_formal_questions(self):
+        self.luna.screen.return_value = FLAG
+        reasons = (
+            "If you need to inspect additional source files to understand the theorems, "
+            "propose that expanded reading scope to Mike first.",
+            "Mike should directly confirm whether the prior denial is now retired and source reading is approved.",
+        )
+        for n, reason in enumerate(reasons):
+            self.use_opus_reply(f'<review decision="deny">{reason}</review>')
+            args = {"path": f"notes/case-{n}.md", "text": "Record the source-reading status.", "rationale": "Log the review."}
+            held = self.gate.dispatch(f"case-{n}", "workspace_write", args, self.execute)
+            card = next(q for q in self.room.pending() if q["id"] == held["review_id"])
+            self.assertIn(reason, card["question"])
+            self.assertEqual(self.gate.dispatch(f"case-{n}-retry", "workspace_write", args, self.execute)["review_id"],
+                             card["id"])
+        self.assertEqual(len(self.room.pending()), 2)
+        self.execute.assert_not_called()
+
     def test_authenticated_release_outlives_chat_window_and_exact_consult_denial_still_gets_review(self):
         self.luna.screen.return_value = FLAG
         self.review.return_value = {"decision": "deny", "reason": "The draft audience was outside the room."}

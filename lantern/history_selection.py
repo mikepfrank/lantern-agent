@@ -201,10 +201,11 @@ def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", 
     if db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='operator_reviews'").fetchone():
         automatic += """ OR (source='service' AND seq IN (
             SELECT e.id FROM chat.operator_reviews q JOIN chat.events e ON e.role='system' AND e.id>q.wake_id
-            AND e.text='Review #' || q.id || '. Opus ' ||
+            CROSS JOIN (SELECT 'Opus' AS reviewer UNION ALL SELECT 'Sonnet') AS labels
+            WHERE e.text='Review #' || q.id || '. ' || labels.reviewer || ' ' ||
                 CASE q.final_decision WHEN 'allow' THEN 'allowed' WHEN 'deny' THEN 'denied' END ||
                 ' the proposed action.' || char(10) || q.final_reason
-            WHERE q.thread=(SELECT thread_id FROM chat.room WHERE id=1)
+            AND q.thread=(SELECT thread_id FROM chat.room WHERE id=1)
             AND q.status='answered' AND q.final_decision IN ('allow','deny')))"""
     if include_messages:
         # A notification can be the outcome of a turn with no final reply.

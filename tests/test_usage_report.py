@@ -201,5 +201,10 @@ class UsageReportTests(unittest.TestCase):
         rates = _room_review_rates(self.state, DAY, screens + reviews)
         self.assertEqual((rates["screened_proposals_with_id"], rates["questions_per_100_proposals"],
                           rates["opus_review_calls_per_100_proposals"]), (2, 50, 100))
+        mixed = _room_review_rates(self.state, DAY, screens + reviews + [
+            {"vendor": "sonnet", "purpose": "context_review", "thread_id": "private"},
+            {"vendor": "claude-sonnet-4-6", "purpose": "shadow_review", "thread_id": "private"}])
+        self.assertEqual((mixed["opus_review_calls"], mixed["sonnet_review_calls"],
+                          mixed["adjudicator_review_calls_per_100_proposals"]), (2, 1, 150))
         historical = _room_review_rates(self.state, DAY, screens + [dict(screens[0], tool_call_id=None)])
         self.assertIsNone(historical["questions_per_100_proposals"])

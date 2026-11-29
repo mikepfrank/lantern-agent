@@ -21,20 +21,32 @@ def _text(value, limit, label, *, empty=False):
 
 
 class ReviewRoom:
-    def __init__(self, store: ChatStore):
+    def __init__(self, store: ChatStore, *, reviewer="opus"):
+        if reviewer not in ("opus", "sonnet"):
+            raise ValueError("Unknown adjudicator")
+        self.reviewer = reviewer
         self.store = store
         with store._connect(write=True) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS operator_reviews (
+            schema = """CREATE TABLE IF NOT EXISTS operator_reviews (
                     id INTEGER PRIMARY KEY, thread TEXT NOT NULL, scope TEXT NOT NULL,
                     tool TEXT NOT NULL, call_id TEXT NOT NULL, action TEXT NOT NULL,
                     excerpt TEXT NOT NULL, question TEXT NOT NULL,
-                    source TEXT NOT NULL CHECK(source IN ('opus','prior_denial')), asked_at TEXT NOT NULL,
+                    source TEXT NOT NULL CHECK(source IN ('opus','sonnet','prior_denial')), asked_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','answered')),
                     answer TEXT, answered_at TEXT, wake_id INTEGER UNIQUE REFERENCES events(id),
                     final_fingerprint TEXT, final_decision TEXT, final_reason TEXT, final_tools TEXT,
-                    UNIQUE(thread,call_id))""")
+                    UNIQUE(thread,call_id))"""
+            db.execute(schema)
             if "final_tools" not in {row["name"] for row in db.execute("PRAGMA table_info(operator_reviews)")}:
                 db.execute("ALTER TABLE operator_reviews ADD COLUMN final_tools TEXT")
+            old_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='operator_reviews'").fetchone()[0]
+            if "source IN ('opus','prior_denial')" in old_sql:
+                # Preserve IDs, pending questions, exact answers and final claims when widening the source enum.
+                db.execute("ALTER TABLE operator_reviews RENAME TO pre_sonnet_operator_reviews")
+                db.execute(schema)
+                columns = ",".join(row["name"] for row in db.execute("PRAGMA table_info(operator_reviews)"))
+                db.execute(f"INSERT INTO operator_reviews ({columns}) SELECT {columns} FROM pre_sonnet_operator_reviews")
+                db.execute("DROP TABLE pre_sonnet_operator_reviews")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS pending_operator_scope
                        ON operator_reviews(thread,scope) WHERE status='pending'""")
             db.execute("CREATE INDEX IF NOT EXISTS operator_review_history ON operator_reviews(thread,scope,id)")
@@ -47,7 +59,7 @@ class ReviewRoom:
                 WHERE q.status='pending' ORDER BY q.id""")
             return [dict(row) for row in rows]
 
-    def open(self, thread, scope, tool, call_id, action, excerpt, question, source="opus"):
+    def open(self, thread, scope, tool, call_id, action, excerpt, question, source=None):
         """Create one question for this scope, even across concurrent calls or restarts."""
         _text(thread, 256, "room thread")
         _text(scope, 4096, "review scope")
@@ -56,7 +68,8 @@ class ReviewRoom:
         _text(action, 2000, "action description")
         _text(excerpt, 2000, "excerpt", empty=True)
         _text(question, 1200, "question")
-        if source not in ("opus", "prior_denial"):
+        source = self.reviewer if source is None else source
+        if source not in ("opus", "sonnet", "prior_denial"):
             raise ValueError("Unknown question source")
         with self.store._connect(write=True) as db:
             if not db.execute("SELECT 1 FROM room WHERE id=1 AND thread_id=?", (thread,)).fetchone():
@@ -197,7 +210,8 @@ class ReviewRoom:
                 if row["answer"] != text:
                     raise ValueError("This question already has a different answer")
                 return row["wake_id"]
-            origin = "Opus asked" if row["source"] == "opus" else "The host asked about an earlier Opus denial"
+            origin = ("The host asked about an earlier reviewer denial" if row["source"] == "prior_denial"
+                      else f"{row['source'].title()} asked")
             if row["tool"] == "context_concern":
                 next_step = "The host will revisit the context concern using this answer. No new tool proposal is needed."
             else:
@@ -314,9 +328,10 @@ class ReviewRoom:
             if row["final_decision"] is None:
                 db.execute("UPDATE operator_reviews SET final_decision=?,final_reason=?,final_tools=? WHERE id=?",
                            (decision, reason, encoded, review_id))
-                label = {"allow": "Opus allowed the proposed action", "deny": "Opus denied the proposed action",
-                         "retire": "Opus retired the context concern", "watch": "Opus kept the context concern open",
-                         "unavailable": "The host could not confirm an Opus decision"}[decision]
+                reviewer = self.reviewer.title()
+                label = {"allow": f"{reviewer} allowed the proposed action", "deny": f"{reviewer} denied the proposed action",
+                         "retire": f"{reviewer} retired the context concern", "watch": f"{reviewer} kept the context concern open",
+                         "unavailable": f"The host could not confirm the decision from {reviewer}"}[decision]
                 if decision == "watch":
                     label += " for " + ("all tools" if tools == ["*"] else ", ".join(sorted(tools)))
                 notice = f"Review #{review_id}. {label}.\n{reason}"

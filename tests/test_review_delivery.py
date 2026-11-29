@@ -83,6 +83,6 @@ class ReviewDeliveryTests(unittest.TestCase):
         for cid in (1, 2):
             result = self.call(str(cid), resumed)
             self.assertEqual(result["opus_context_review"], {"concern_id": cid, "turn": 19,
-                             "parsed_decision": "retire", "response_text": f"Whole context reply {cid}"})
+                             "parsed_decision": "retire", "response_text": f"Whole context reply {cid}", "reviewer": "opus"})
             self.assertEqual(self.call(str(cid), resumed), result)
         self.assertNotIn("opus_context_review", self.call("empty", resumed))

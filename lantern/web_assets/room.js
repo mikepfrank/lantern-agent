@@ -812,9 +812,10 @@ function openReview(item) {
   reviewId = item.id;
   const priorDenial = item.source === "prior_denial";
   const concern = item.tool === "context_concern";
-  byId("review-title").textContent = priorDenial ? "Clarify a previous Opus denial" : "Opus needs clarification";
+  byId("review-title").textContent = priorDenial ? "Clarify a previous denial"
+    : (item.source === "sonnet" ? "Sonnet" : "Opus") + " needs clarification";
   byId("review-about").textContent = (priorDenial ? "The host is asking about an earlier review. " : "")
-    + "Your reply is recorded under your operator identity and quoted to Opus when this "
+    + "Your reply is recorded under your operator identity and quoted to the reviewer when this "
     + (concern ? "context concern" : "action") + " is reviewed. Lantern will be notified.";
   byId("review-subject").textContent = concern ? "Context concern under review" : "Action under review";
   byId("review-number").textContent = "Question #" + item.id;
@@ -848,7 +849,7 @@ function updateReviewQueue(items) {
   reviewQuestions = items;
   byId("review-next").hidden = items.length < 2;
   reviewInbox.hidden = !items.length;
-  reviewInbox.textContent = items.length > 1 ? "Answer Opus (" + items.length + ")" : "Answer Opus";
+  reviewInbox.textContent = items.length > 1 ? "Answer reviewer (" + items.length + ")" : "Answer reviewer";
   if (!items.length || reviewDialog.open || concernDialog.open || exportDialog.open || document.hidden) return;
   const next = items.find((item) => !deferredReviews.has(item.id) && !stored("review-later." + item.id));
   if (next && !(document.activeElement === draft && draft.value)) openReview(next);
@@ -873,7 +874,7 @@ async function pollReviews() {
     if (authenticated && revision === reviewRevision) {
       const notice = byId("review-notice");
       notice.dataset.offline = "true";
-      notice.textContent = "Couldn’t check for Opus questions. Retrying…";
+      notice.textContent = "Couldn’t check for reviewer questions. Retrying…";
     }
   } finally {
     reviewFetching = false;
@@ -919,7 +920,7 @@ byId("review-form").addEventListener("submit", async (event) => {
     await request("/api/review-questions/" + encodeURIComponent(id) + "/answer", { answer: reviewAnswer.value });
     if (!authenticated) return;
     updateReviewQueue(reviewQuestions.filter((item) => item.id !== id));
-    byId("review-notice").textContent = "Your answer to Opus was recorded.";
+    byId("review-notice").textContent = "Your answer was recorded.";
   } catch (error) {
     if (!authenticated) return;
     if ([404, 409, 410].includes(error.status)) {

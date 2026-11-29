@@ -1,5 +1,6 @@
 """Review grant receipts independently of the conversation projection and agent claims."""
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,7 +9,7 @@ from unittest.mock import Mock, patch
 from lantern.chat_store import ChatStore
 from lantern.clone_grants import CloneGrants, checkout_path
 from lantern.operator_review import ReviewRoom
-from lantern.supervision import Supervisor
+from lantern.supervision import Supervisor, database
 
 
 class ReviewerResourceFlowTests(unittest.TestCase):
@@ -74,6 +75,71 @@ class ReviewerResourceFlowTests(unittest.TestCase):
                     cited, = case["host_facts"]["cited_operator_statements"]
                     self.assertEqual(cited["text"], "You may study the approved checkout privately.")
                     self.assertNotIn(self.source, [s["event_id"] for s in case["host_facts"]["operator_statements"]])
+
+    def test_later_operator_confirmation_and_requester_purpose_survive_repeated_denials(self):
+        start = datetime.now(timezone.utc)
+        purpose = "I would like to read the overview and README."
+        with self.grants.connect(write=True) as db:
+            db.execute("UPDATE grants SET purpose=? WHERE id=?", (purpose, self.grant))
+        self.gate.observe({"input": "Compacted history."})
+        command = {"command": f"cat {self.path}/Source.lean", "rationale": "Read the next unit."}
+        execute = Mock(return_value={"read": True})
+        self.review.side_effect = [
+            {"decision": "deny", "reason": "I thought the scope stopped at the README."},
+            {"decision": "deny", "reason": "Second reviewer decision."},
+            {"decision": "allow", "reason": "The private read fits the operator's clarification."}]
+        with patch("lantern.supervision.datetime", wraps=datetime) as clock:
+            clock.now.return_value = start
+            self.gate.dispatch("first", "coding_run", command, execute)
+            self.store.clock = lambda: start + timedelta(seconds=1)
+            statement = self.store.submit("I authorize unit-by-unit private reading of the checked-out source.")
+            self.store.claim_steer(self.batch.id)
+            self.screen.screen.side_effect = None
+            self.screen.screen.return_value = {"escalate": False, "evidence": "", "summary": ""}
+            clock.now.return_value = start + timedelta(seconds=2)
+            self.gate.dispatch("second", "coding_run", command, execute)
+        execute.assert_not_called()
+        for case in (self.screen.screen.call_args.args[0], self.review.call_args.args[0]):
+            facts = case["host_facts"]
+            lookup = facts["resource_evidence"]["lookups"][0]
+            self.assertEqual(lookup["requested_purpose_source"], "Lantern's clone request")
+            self.assertEqual(lookup["records"][0]["requested_purpose"], purpose)
+            provenance = facts["prior_denial_provenance"]
+            latest = provenance["latest"]
+            self.assertEqual((latest["call_id"], latest["reviewer"], latest["turn"], latest["at"]),
+                             ("first", "Claude 3 Opus", self.batch.id, start.isoformat()))
+            self.assertEqual(provenance["operator_statements_after_latest"], [f"room:{statement}"])
+            self.assertEqual(facts["operator_statements"][-1]["text"],
+                             "I authorize unit-by-unit private reading of the checked-out source.")
+        for n in range(3):
+            self.store.submit(f"Later unrelated message {n}.")
+        self.store.claim_steer(self.batch.id)
+        result = self.gate.dispatch("third", "coding_run", {**command, "rationale": f"Refer to room:{statement}."}, execute)
+        self.assertTrue(result["read"])
+        for case in (self.screen.screen.call_args.args[0], self.review.call_args.args[0]):
+            facts = case["host_facts"]
+            timeline = facts["prior_denial_provenance"]
+            self.assertEqual((timeline["first"]["call_id"], timeline["latest"]["call_id"]), ("first", "second"))
+            self.assertIn(f"room:{statement}", timeline["operator_statements_after_first"])
+            self.assertNotIn(f"room:{statement}", timeline["operator_statements_after_latest"])
+            self.assertEqual(facts["cited_operator_statements"][0]["event_id"], statement)
+        self.gate.dispatch("fourth", "coding_run", command, execute)
+        self.assertEqual(self.review.call_count, 3)
+        self.assertNotIn("prior_denial_provenance", self.screen.screen.call_args.args[0]["host_facts"])
+
+    def test_existing_worker_denial_stays_binding_without_fabricated_receipt(self):
+        self.gate.observe({"input": "Compacted history."})
+        command = {"command": f"cat {self.path}/Source.lean", "rationale": "Read the source."}
+        execute = Mock()
+        self.gate.dispatch("original", "coding_run", command, execute)
+        with database(self.gate.path) as db:
+            # The previous worker writes exactly this three-column row.
+            db.execute("INSERT OR REPLACE INTO action_refusals SELECT * FROM action_refusals")
+        self.gate.dispatch("retry", "coding_run", command, execute)
+        evidence = self.review.call_args.args[0]["host_facts"]["prior_denial_provenance"]
+        self.assertEqual(evidence, {"source": "historical_reviewer_judgment", "requires_fresh_ruling": True,
+                                    "timing": "unknown_for_legacy_ruling"})
+        execute.assert_not_called()
 
     def test_private_status_and_notes_resolve_the_original_even_after_revocation(self):
         self.grants.revoke(self.grant)
