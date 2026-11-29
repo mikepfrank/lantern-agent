@@ -7,13 +7,20 @@ from tempfile import TemporaryDirectory
 
 from lantern.budget import Budget
 from lantern.chat_store import ChatStore
-from lantern.context_cost_report import context_cost_report
+from lantern.context_cost_report import _compare_requests, context_cost_report
 
 
 DAY = "2026-11-28"
 
 
 class ContextCostReportTests(unittest.TestCase):
+    def test_rolling_opening_uses_event_identity_within_the_same_batch_policy(self):
+        row = {"thread_id": "room", "mode": "batched", "batch_size": 4, "oldest_ref": "a/1", "oldest_fingerprint": "same"}
+        rows = [row, {**row, "oldest_ref": "b/1"},
+                {**row, "oldest_ref": "b/1", "oldest_fingerprint": "updated-image"}, {**row, "batch_size": 2}]
+        _compare_requests(rows)
+        self.assertEqual([r.get("oldest_changed") for r in rows], [None, True, False, None])
+
     def setUp(self):
         self.state = Path(self.enterContext(TemporaryDirectory()))
         self.chat = self.state / "chat.sqlite"

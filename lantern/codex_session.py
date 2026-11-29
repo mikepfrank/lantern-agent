@@ -126,13 +126,15 @@ def _check_config(config: dict, model: str, provider: str, expected_url: str | N
 
 
 class _Peer:
-    def __init__(self, process, tools, dispatch, on_message=None, on_compaction=None, on_context_window=None):
+    def __init__(self, process, tools, dispatch, on_message=None, on_compaction=None, on_context_window=None,
+                 on_turn_started=None):
         self.process = process
         self.tools = {tool["name"] for tool in tools}
         self.dispatch = dispatch
         self.on_message = on_message
         self.on_compaction = on_compaction
         self.on_context_window = on_context_window
+        self.on_turn_started = on_turn_started
         self.seq = 0
         self.thread_id = None
         self.turn_id = None
@@ -174,7 +176,10 @@ class _Peer:
     def set_turn(self, turn_id):
         if not isinstance(turn_id, str) or not turn_id or (self.turn_id and turn_id != self.turn_id):
             raise CodexError("Codex returned an unexpected turn ID")
-        self.turn_id = turn_id
+        if self.turn_id is None:
+            self.turn_id = turn_id
+            if self.on_turn_started is not None:
+                self.on_turn_started(self.thread_id, turn_id)
 
     async def handle(self, msg):
         method = msg.get("method")
@@ -338,6 +343,7 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
                    dispatch: Callable[[str, str, dict], dict], thread_id: str | None = None,
                    input_parts: list[dict] | None = None,
                    on_thread: Callable[[str], None] | None = None,
+                   on_turn_started: Callable[[str, str], None] | None = None,
                    on_message: Callable[[str, str], None] | None = None,
                    on_compaction: Callable[[str, str, str, int | None], None] | None = None,
                    on_context_window: Callable[[str, int | None], None] | None = None,
@@ -351,6 +357,7 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
     """Start or resume with a local gateway URL or the caller's isolated config.toml.
 
     on_thread runs before inference so the caller can durably record a new thread.
+    on_turn_started binds the thread and turn once the native process identifies them.
     on_message receives the native item ID and trimmed text of each completed
     visible reply block. TurnResult.text retains the complete joined transcript.
     on_compaction receives the thread ID, item ID, native lifecycle phase and
@@ -370,7 +377,7 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=MAX_FRAME,
     )
-    peer = _Peer(process, tools, dispatch, on_message, on_compaction, on_context_window)
+    peer = _Peer(process, tools, dispatch, on_message, on_compaction, on_context_window, on_turn_started)
     try:
         async with asyncio.timeout(timeout):
             init = await peer.request("initialize", {

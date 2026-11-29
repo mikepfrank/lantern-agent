@@ -1,9 +1,10 @@
-"""Read original, sealed turns from a copy of Lantern's native rollout for offline trials."""
+"""Read original conversation items from Lantern's native rollout for rolling trials."""
 
 from dataclasses import dataclass
 import os
 from pathlib import Path
 
+from .codex_session import BASE_INSTRUCTIONS
 from .history_calls import MAX_LINE, _record
 
 
@@ -11,6 +12,13 @@ from .history_calls import MAX_LINE, _record
 class RawTurn:
     key: str
     items: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class DispatchSources:
+    sealed: tuple[RawTurn, ...]
+    current: RawTurn
+    trusted_scaffold: tuple[dict, ...]
 
 
 def iter_rollout_turns(path: Path, thread_id: str):
@@ -22,33 +30,123 @@ def iter_rollout_turns(path: Path, thread_id: str):
     This reader does not reconstruct system/developer instructions or serialize an
     upstream request. The caller must budget the current harness separately.
     """
+    yield from _read_turns(path, thread_id)
+
+
+def read_dispatch_history(path: Path, thread_id: str, turn_id: str) -> tuple[tuple[RawTurn, ...], RawTurn]:
+    """Return sealed history and the current input from a stable, complete snapshot.
+
+    An active turn can have multiple dispatches. The caller must also match the
+    returned current input against the request for this particular dispatch.
+    """
+    sources = _read_dispatch(path, thread_id, turn_id)
+    return sources.sealed, sources.current
+
+
+def read_dispatch_sources(path: Path, thread_id: str, turn_id: str, *, persona: str) -> DispatchSources:
+    """Bind trial instructions and raw history to the same authenticated native snapshot."""
+    if not isinstance(persona, str) or not persona:
+        raise ValueError("The configured trial persona is required.")
+    return _read_dispatch(path, thread_id, turn_id, persona)
+
+
+def _read_dispatch(path, thread_id, turn_id, persona=None):
+    if not isinstance(turn_id, str) or not turn_id:
+        raise ValueError("An expected active native turn ID is required.")
+    scaffold = []
+    turns = list(_read_turns(path, thread_id, dispatch_turn=turn_id, persona=persona, scaffold=scaffold))
+    current = turns.pop()
+    return DispatchSources(tuple(turns), current, tuple(scaffold))
+
+
+def _persona_item(item, persona):
+    if not item or item.get("role") != "developer" or not isinstance(item.get("id"), str) or not item["id"]:
+        raise ValueError("Missing the native trial persona instructions.")
+    parts = item.get("content")
+    meta = item.get("internal_chat_message_metadata_passthrough") or {}
+    if not isinstance(meta, dict):
+        raise ValueError("Missing native instruction provenance.")
+    kinds = meta.get("content_item_kinds")
+    provenance = meta.get("content_item_metadata")
+    if not (isinstance(parts, list) and parts and all(isinstance(v, dict) for v in parts)
+            and parts[0] == {"type": "input_text", "text": persona} and isinstance(kinds, list)
+            and isinstance(provenance, list) and len(parts) == len(kinds) == len(provenance)
+            and kinds[0] == "generic.developer_instructions" and all(isinstance(k, str) for k in kinds)
+            and len(kinds) == len(set(kinds))):
+        raise ValueError("Native developer instructions do not match the configured trial persona.")
+    origins = {"generic.developer_instructions": "developer_instructions",
+               "host_skills.instructions": "skills", "permissions.instructions": "harness"}
+    for part, kind, metadata in zip(parts, kinds, provenance):
+        source = metadata.get("provenance", {}) if isinstance(metadata, dict) else {}
+        if (kind not in origins or not isinstance(source, dict) or source.get("type") != origins[kind]
+                or source.get("hook") or source.get("from_additional_requirements")
+                or set(part) != {"type", "text"} or part["type"] != "input_text" or not isinstance(part["text"], str)):
+            raise ValueError("Unknown privileged content in the native trial instructions.")
+    return {"type": "message", "role": "developer", "id": item["id"], "content": parts}
+
+
+def _discard_checkpoint_output(items, payload, receipt, visible_messages):
+    # Some native versions persist the checkpoint model's reasoning and answer
+    # immediately before the marker, in addition to its synthetic replacement_history.
+    if not items or (items[-1].get("role") != "assistant" and items[-1]["type"] != "reasoning"):
+        return
+    response_id = payload.get("compaction_response_id") if isinstance(payload, dict) else None
+    if not receipt or not response_id or receipt[0] != response_id or receipt[2] != len(items):
+        raise ValueError("Cannot isolate checkpoint output from original native history.")
+    start = receipt[1]
+    group = items[start:]
+    if not group or any(v.get("id") in visible_messages or (v.get("role") != "assistant" and v["type"] != "reasoning")
+                        for v in group):
+        raise ValueError("Checkpoint receipt does not identify a model-only output group.")
+    del items[start:]
+
+
+def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=None):
     if not isinstance(thread_id, str) or not thread_id:
         raise ValueError("An expected native thread ID is required.")
     with path.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        header = stream.readline(MAX_LINE + 1)
+        snapshot = os.fstat(stream.fileno())
+        size = snapshot.st_size
+        header = stream.readline(min(MAX_LINE + 1, size))
         if not header.endswith(b"\n") or len(header) > MAX_LINE:
             raise ValueError("Invalid native history header.")
         record = _record(header)
         if record["type"] != "session_meta" or record["payload"].get("id") != thread_id:
             raise ValueError("Native history belongs to a different thread.")
+        if persona is not None:
+            base = record["payload"].get("base_instructions")
+            if not isinstance(base, dict) or base.get("text") != BASE_INSTRUCTIONS:
+                raise ValueError("Native trial base instructions do not match the harness.")
+            scaffold.append({"type": "message", "role": "developer",
+                             "content": [{"type": "input_text", "text": BASE_INSTRUCTIONS}]})
 
         key = None
         seen_turns, seen_calls, pending = set(), set(), set()
         items = []
+        visible_messages = set()
+        latest_host = None
+        output_start = 0
+        receipt = None
         while stream.tell() < size:
             line = stream.readline(min(MAX_LINE + 1, size - stream.tell()))
             if len(line) > MAX_LINE:
                 raise ValueError("Native history contains an oversized record.")
             if not line.endswith(b"\n"):
+                if dispatch_turn is not None:
+                    raise ValueError("Native dispatch history ends in an incomplete record.")
                 break
             record = _record(line)
             kind, payload = record["type"], record.get("payload")
             if kind == "session_meta":
                 raise ValueError("Unexpected second thread header.")
             if kind == "compacted":
-                # replacement_history repeats prior input and can insert a synthetic
-                # user message containing the summary. It supplies zero source items.
+                _discard_checkpoint_output(items, payload, receipt, visible_messages)
+                output_start, receipt = len(items), None
+                continue
+            if kind == "token_usage_record" and isinstance(payload, dict):
+                if key and payload.get("turn_id") == key and payload.get("thread_id") == thread_id:
+                    receipt = (payload.get("response_id"), output_start, len(items))
+                    output_start = len(items)
                 continue
             if kind == "event_msg":
                 event = payload.get("type")
@@ -56,6 +154,10 @@ def iter_rollout_turns(path: Path, thread_id: str):
                     raise ValueError("Native event belongs to a different thread.")
                 if event == "thread_rolled_back":
                     raise ValueError("Native history contains a rollback; replay requires its effective history.")
+                item = payload.get("item")
+                if (event == "item_completed" and isinstance(item, dict) and item.get("type") == "AgentMessage"
+                        and isinstance(item.get("id"), str) and payload.get("turn_id") == key):
+                    visible_messages.add(item["id"])
                 if event == "task_started":
                     turn_id = payload.get("turn_id")
                     if key is not None or not isinstance(turn_id, str) or not turn_id or turn_id in seen_turns:
@@ -70,6 +172,8 @@ def iter_rollout_turns(path: Path, thread_id: str):
                     if items:
                         yield RawTurn(key, tuple(items))
                     key, items = None, []
+                    output_start, receipt = 0, None
+                    visible_messages.clear()
                 continue
             if kind == "turn_context":
                 if key != payload.get("turn_id") or key is None:
@@ -81,6 +185,7 @@ def iter_rollout_turns(path: Path, thread_id: str):
             item_type = payload.get("type")
             if item_type == "message":
                 if payload.get("role") in ("system", "developer"):
+                    latest_host = payload
                     continue
                 if payload.get("role") not in ("user", "assistant"):
                     raise ValueError("Unsupported message role in native history.")
@@ -102,3 +207,21 @@ def iter_rollout_turns(path: Path, thread_id: str):
                 else:
                     pending.remove(call_id)
             items.append(payload)
+            if item_type == "function_call_output" or payload.get("role") == "user":
+                output_start = len(items)
+
+        if dispatch_turn is not None:
+            if key != dispatch_turn:
+                raise ValueError("Native history does not end in the expected open turn.")
+            if pending:
+                raise ValueError("The current turn still has an unmatched tool call.")
+            if not items or not (items[-1].get("role") == "user" and items[-1]["type"] == "message"
+                                 or items[-1]["type"] == "function_call_output"):
+                raise ValueError("Native dispatch history must end in user input or a tool result.")
+            latest = path.stat()
+            if (not os.path.samestat(snapshot, latest) or latest.st_size != size
+                    or latest.st_mtime_ns != snapshot.st_mtime_ns):
+                raise ValueError("Native history changed while reading the dispatch cutoff.")
+            if persona is not None:
+                scaffold.append(_persona_item(latest_host, persona))
+            yield RawTurn(key, tuple(items))

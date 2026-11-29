@@ -19,6 +19,7 @@ from .attachments import MAX_IMAGE_BYTES, MAX_TURN_IMAGES, SIGNATURE
 from .image_ref import parse_reference
 from .local_time import central_time
 from .routing import ROUTES, TOOL_PROVIDER_EXCLUSIONS, safe_provider
+from .rolling_window import RollingWindowError
 from .workspace import WORKSPACE_EDITS
 
 
@@ -60,6 +61,10 @@ HANDOFF_REMINDER = (
 
 class ProtocolError(ValueError):
     """Only fixed local messages may be exposed in diagnostics."""
+
+
+class _ReservationRefused(Exception):
+    """The host could not admit this request to its usage ledger."""
 
 
 class UpstreamStreamEnded(ProtocolError):
@@ -547,7 +552,7 @@ class OpenRouterGateway:
     def __init__(self, api_key, *, route, tools, reserve, settle, observe, unregistered, resuming=False,
                  operator_context="", finish=None, handoff_due=None, image_loader=None, page_image_loader=None,
                  managed_registry=False, reviewed_calls=None, image_by_digest=None, route_source=None,
-                 on_response_messages=None, latest_compaction=None):
+                 on_response_messages=None, latest_compaction=None, trial_rolling=None, open_upstream=None):
         if route not in ROUTES or not api_key:
             raise ValueError("a valid route and OpenRouter key are required")
         self.route = route
@@ -561,6 +566,8 @@ class OpenRouterGateway:
         self.operator_context = operator_context
         self.handoff_due = handoff_due
         self.latest_compaction = latest_compaction
+        self.trial_rolling = trial_rolling
+        self.open_upstream = open_upstream
         self.image_loader = image_loader
         self.image_by_digest = image_by_digest
         self.page_image_loader = page_image_loader
@@ -574,6 +581,12 @@ class OpenRouterGateway:
         self._pending_receipts = {}
         self._receipt_lock = Lock()
         self._deferred_receipts = {}
+
+    def _reserve(self, prepared, **metadata):
+        try:
+            return self.reserve(prepared, **metadata)
+        except Exception as exc:
+            raise _ReservationRefused from exc
 
     def capture_steer(self):
         """Capture the precise in-flight request before sending native turn/steer."""
@@ -700,7 +713,8 @@ class OpenRouterGateway:
                     if not 0 < length <= MAX_REQUEST_BYTES:
                         evidence["error"] = "invalid request size"
                         return self.reject_unread(413, "invalid request size")
-                    prepared = _prepare(json.loads(self.rfile.read(length)), route, gateway.tools,
+                    native = json.loads(self.rfile.read(length))
+                    prepared = _prepare(native, route, gateway.tools,
                                         resuming=gateway.resuming, image_loader=gateway.image_loader,
                                         image_by_digest=gateway.image_by_digest,
                                         page_image_loader=gateway.page_image_loader,
@@ -709,7 +723,7 @@ class OpenRouterGateway:
                         # Apply current channel facts even when Codex resumes an older thread.
                         instructions = prepared.get("instructions") or ""
                         prepared["instructions"] = (gateway.operator_context + "\n\n" + instructions).rstrip()
-                    if gateway.handoff_due is not None:
+                    if gateway.handoff_due is not None and gateway.trial_rolling is None:
                         event = _handoff_event(prepared, gateway.handoff_due)
                         if event:
                             evidence["handoff_event"] = event
@@ -723,20 +737,26 @@ class OpenRouterGateway:
                         callable_now = [choice["name"]]
                     else:
                         callable_now = offered
-                    compacted = gateway.latest_compaction() if offered and gateway.latest_compaction else None
-                    prepared["input"] = _with_request_context(prepared["input"],
-                                                              callable_now if gateway.managed_registry else [], compacted)
                     evidence["offered_tools"] = offered
                     evidence["tool_choice"] = choice
-                    body = json.dumps(prepared, allow_nan=False, separators=(",", ":")).encode()
-                except (KeyError, ValueError, TypeError, RecursionError, OSError) as exc:
-                    evidence["error"] = str(exc) if isinstance(exc, ProtocolError) else "malformed request"
-                    return self.fail(400, evidence["error"])
-                try:
-                    reservation = gateway.reserve(prepared)
-                except Exception:
+                    current_tools = callable_now if gateway.managed_registry else []
+                    if gateway.trial_rolling is None:
+                        compacted = gateway.latest_compaction() if offered and gateway.latest_compaction else None
+                        prepared["input"] = _with_request_context(prepared["input"], current_tools, compacted)
+                        body = json.dumps(prepared, allow_nan=False, separators=(",", ":")).encode()
+                        reservation = gateway._reserve(prepared)
+                    else:
+                        prepared, body, reservation = gateway.trial_rolling.admit(
+                            prepared, native["input"], reserve=gateway._reserve, offered_tools=current_tools,
+                            reviewed_calls=gateway.reviewed_calls if gateway.resuming else None,
+                            image_loader=gateway.image_loader, page_image_loader=gateway.page_image_loader,
+                            image_by_digest=gateway.image_by_digest)
+                except _ReservationRefused:
                     evidence["error"] = "budget reservation refused"
-                    return self.fail(402, "budget reservation refused")
+                    return self.fail(402, evidence["error"])
+                except (KeyError, ValueError, TypeError, RecursionError, OSError) as exc:
+                    evidence["error"] = str(exc) if isinstance(exc, (ProtocolError, RollingWindowError)) else "malformed request"
+                    return self.fail(400, evidence["error"])
                 admitted_at = time.monotonic()
 
                 def meter(status, outcome, cost=None, source=None):
@@ -785,7 +805,7 @@ class OpenRouterGateway:
                 try:
                     evidence["dispatch_at"] = datetime.now(timezone.utc).isoformat()
                     dispatched = time.monotonic()
-                    with _open_upstream(body, headers) as upstream:
+                    with (gateway.open_upstream or _open_upstream)(body, headers) as upstream:
                         evidence["response_start_ms"] = elapsed_ms()
                         evidence["http_status"] = upstream.status
                         media_type = upstream.getheader("Content-Type", "").split(";")[0].strip().lower()

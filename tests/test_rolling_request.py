@@ -1,0 +1,119 @@
+import hashlib
+import json
+import unittest
+
+from lantern.attachments import SIGNATURE
+from lantern.image_ref import image_reference
+from lantern.rolling_history import RawTurn
+from lantern.rolling_request import SCROLL_NOTICE, prepare_rolling_request
+from lantern.transport import ProtocolError
+
+
+def message(role, text):
+    return {"type": "message", "role": role, "content": text}
+
+
+class RollingRequestTests(unittest.TestCase):
+    def setUp(self):
+        self.scaffold = [message("developer", "Current room instructions.")]
+        self.old = RawTurn("a", (message("user", "Earlier question."), message("assistant", "Original answer.")))
+        self.active = RawTurn("b", (message("user", "New question."),))
+        self.prepared = {"tools": [{"name": "test", "parameters": {"type": "object"}}],
+                         "instructions": "Trusted top level.", "max_output_tokens": 128,
+                         "input": [message("user", "Never use this checkpoint.")]}
+
+    def prepare(self, sealed=None, active=None, native=None, **kwargs):
+        current = active or self.active
+        if native is None:
+            native = self.scaffold + [message("user", "Checkpoint about an old conversation.")] + list(current.items)
+        options = dict(window_tokens=16384, mode="max_fit", trusted_scaffold=self.scaffold)
+        return prepare_rolling_request(self.prepared, native, (self.old,) if sealed is None else sealed,
+                                       current, **{**options, **kwargs})
+
+    def test_uses_original_records_and_fresh_scaffold_only(self):
+        active = RawTurn("b", ({**self.active.items[0], "internal_chat_message_metadata_passthrough":
+                                {"content_item_metadata": ["private runtime details"]}},))
+        wire, meta = self.prepare(active=active, native=self.scaffold + list(self.active.items))
+        self.assertEqual(wire["input"][:3], self.scaffold + list(self.old.items))
+        self.assertEqual(wire["input"][-1], self.active.items[0])
+        self.assertEqual(wire["input"][-2]["role"], "developer")
+        self.assertNotIn("checkpoint", json.dumps(wire).lower())
+        self.assertNotIn("private runtime details", json.dumps(wire))
+        self.assertNotIn("Original answer", json.dumps(meta))
+        self.assertEqual((meta["oldest_ref"], meta["newest_ref"], meta["evicted_items"], meta["batch_size"]),
+                         ("a/1", "b/1", None, 1))
+        self.assertEqual(self.prepared["input"][0]["content"], "Never use this checkpoint.")
+
+    def test_cutoff_mismatch_ambiguity_or_unapproved_privileged_message_is_rejected(self):
+        for suffix in ([message("user", "Later question.")], [*self.active.items, *self.active.items],
+                       [message("developer", "Added instructions."), *self.active.items]):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                self.prepare(native=self.scaffold + suffix)
+        injected = RawTurn("a", (message("developer", "Historical instructions."),))
+        with self.assertRaises(ValueError):
+            self.prepare(sealed=[injected])
+
+    def test_regenerated_developer_ids_do_not_authorize_changed_content(self):
+        saved = {**self.scaffold[0], "id": "msg_old", "internal_chat_message_metadata_passthrough": {"native": 1}}
+        wire_scaffold = {**self.scaffold[0], "id": "msg_regenerated"}
+        current_input = [wire_scaffold, *self.active.items]
+        wire, _ = self.prepare(native=current_input, trusted_scaffold=[saved])
+        self.assertEqual(wire["input"][0], self.scaffold[0])
+        with self.assertRaisesRegex(ValueError, "trusted scaffold"):
+            self.prepare(native=[{**wire_scaffold, "content": "different"}, *self.active.items], trusted_scaffold=[saved])
+
+    def test_requires_closed_reviewed_tools_and_preserves_active_exchange(self):
+        call = {"type": "function_call", "call_id": "call-test", "name": "retired", "arguments": "{}"}
+        result = {"type": "function_call_output", "call_id": "call-test", "output": "Original result."}
+        active = RawTurn("b", (*self.active.items, call, result))
+        with self.assertRaisesRegex(ProtocolError, "unknown tool"):
+            self.prepare(active=active)
+        wire, meta = self.prepare(active=active, reviewed_calls=lambda: {("retired", "call-test")})
+        self.assertEqual(wire["input"][-3:], list(active.items))
+        self.assertEqual(meta["newest_ref"], "b/3")
+        with self.assertRaisesRegex(ValueError, "missing its result"):
+            self.prepare(active=RawTurn("b", (*self.active.items, call)))
+        with self.assertRaisesRegex(ValueError, "cutoff"):
+            self.prepare(active=active, native=self.scaffold + [*self.active.items, call,
+                                                                {**result, "output": "Altered result."}])
+
+    def test_checks_pixels_and_charges_the_image_allowance(self):
+        pixels = SIGNATURE + b"fixture"
+        digest = hashlib.sha256(pixels).hexdigest()
+        part = {"type": "input_image", "image_url": image_reference(7, digest)}
+        active = RawTurn("b", (message("user", [part]),))
+        with self.assertRaises(ProtocolError):
+            self.prepare(active=active, image_by_digest=lambda *_: b"wrong")
+        wire, meta = self.prepare(active=active, image_tokens=4096, image_by_digest=lambda *_: pixels)
+        self.assertEqual(meta["image_parts"], 1)
+        self.assertIn("base64,", wire["input"][-1]["content"][0]["image_url"])
+        self.assertGreater(meta["prepared_input_tokens_estimate"], 4096)
+        self.assertNotIn("base64", str(meta))
+        with self.assertRaisesRegex(ValueError, "required history"):
+            self.prepare(active=active, window_tokens=1800, image_tokens=4096, image_by_digest=lambda *_: pixels)
+
+    def test_charges_tools_top_level_instructions_and_opaque_reasoning(self):
+        self.prepared["tools"][0]["description"] = "x" * 2200
+        self.prepared["instructions"] += "y" * 2500
+        active = RawTurn("b", (*self.active.items, {"type": "reasoning", "encrypted_content": "z" * 3000}))
+        wire, meta = self.prepare(active=active)
+        self.assertGreater(meta["prepared_input_tokens_estimate"], 7700)
+        self.assertIn("z" * 3000, json.dumps(wire))
+        with self.assertRaisesRegex(ValueError, "required history"):
+            self.prepare(active=active, window_tokens=7400)
+        _, calibrated = self.prepare(active=active, text_token_count=lambda text: (len(text) + 1) // 2)
+        self.assertLess(calibrated["prepared_input_tokens_estimate"], meta["prepared_input_tokens_estimate"])
+
+    def test_only_prior_visible_items_count_when_new_material_fills_window(self):
+        active = RawTurn("e", (message("user", "current" * 30),))
+        sealed = [RawTurn(k, (message("user", k * 1400),)) for k in "abcd"]
+        for mode, batch_size in [("max_fit", 1), ("batched", 2)]:
+            with self.subTest(mode=mode):
+                wire, meta = self.prepare(sealed=sealed, active=active, mode=mode, batch_size=batch_size,
+                                          window_tokens=1650, previous_oldest="a/1", previous_newest="b/1")
+                self.assertIn(SCROLL_NOTICE, wire["input"][-2]["content"][0]["text"])
+                self.assertEqual((meta["oldest_ref"], meta["newest_ref"], meta["evicted_items"]), ("e/1", "e/1", 2))
+                retry, repeated = self.prepare(sealed=sealed, active=active, mode=mode, batch_size=batch_size,
+                                              window_tokens=1650, previous_oldest="e/1", previous_newest="e/1")
+                self.assertNotIn(SCROLL_NOTICE, retry["input"][-2]["content"][0]["text"])
+                self.assertEqual(repeated["evicted_items"], 0)

@@ -99,6 +99,12 @@ def arguments():
     replay.add_argument("--output-reserve", type=int, default=MAX_OUTPUT_TOKENS, help="Output tokens to reserve")
     replay.add_argument("--batch-size", type=int, required=True, help="Oldest turns to drop per batched scroll")
     replay.add_argument("--details", action="store_true", help="Include boundaries and counts for each sampled turn")
+    commands.add_parser("rolling-trial-rehearsal", help="Exercise the three trial modes locally with synthetic requests")
+    compare = commands.add_parser("rolling-trial-compare", help="Compare explicitly matched trial receipts from separate ledgers")
+    compare.add_argument("manifest", type=Path, help="JSON file mapping each trial step to its admitted request IDs")
+    compare.add_argument("--compaction", type=Path, required=True, help="Compaction arm usage.sqlite")
+    compare.add_argument("--max-fit", type=Path, help="Maximum-fit arm usage.sqlite")
+    compare.add_argument("--batched", type=Path, help="Batched arm usage.sqlite")
     flags = commands.add_parser("flags", help="Read Luna's recorded reasons for flagging context or tools")
     flags.add_argument("--kind", choices=("context", "tool"), help="Filter to context scans or tool reviews")
     flags.add_argument("--batch", type=int, help="Filter to this worker batch")
@@ -161,6 +167,15 @@ def arguments():
 
 
 async def main(args):
+    if args.command == "rolling-trial-compare":
+        from .rolling_compare import compare_trial_receipts
+        ledgers = {mode: getattr(args, mode) for mode in ("compaction", "max_fit", "batched") if getattr(args, mode)}
+        print(json.dumps(compare_trial_receipts(args.manifest, ledgers), indent=2))
+        return
+    if args.command == "rolling-trial-rehearsal":
+        from .rolling_trial import run_rehearsal
+        print(json.dumps(run_rehearsal(), indent=2))
+        return
     if args.command == "rolling-replay":
         from .rolling_replay import replay_windows
         report = replay_windows(args.rollout, args.thread, window_tokens=args.window_tokens,

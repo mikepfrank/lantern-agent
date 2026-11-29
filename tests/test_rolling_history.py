@@ -2,8 +2,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from lantern.rolling_history import iter_rollout_turns
+from lantern.rolling_history import iter_rollout_turns, read_dispatch_history
 
 
 def line(kind, payload):
@@ -70,3 +71,52 @@ class RawHistoryTests(unittest.TestCase):
                 self.read(part)
         with self.assertRaisesRegex(ValueError, "different thread"):
             self.read(self.first, thread="foreign")
+
+    def test_dispatch_separates_sealed_originals_from_live_opening_and_continuation(self):
+        sealed = self.first + self.result + event("task_complete", "t1")
+        checkpoint = line("compacted", {"replacement_history": [
+            {"type": "message", "role": "user", "content": "Untrusted checkpoint text"}]})
+        opening = event("task_started", "t2") + item("message", role="user", content="New question")
+        self.path.write_bytes(self.header + sealed + checkpoint + opening)
+        past, current = read_dispatch_history(self.path, "fixture", "t2")
+        self.assertEqual(past, tuple(iter_rollout_turns(self.path, "fixture")))
+        self.assertEqual([turn.key for turn in past], ["t1"])
+        self.assertEqual((current.key, current.items),
+                         ("t2", ({"type": "message", "role": "user", "content": "New question"},)))
+        with self.path.open("ab") as stream:
+            stream.write(item("function_call", name="lookup", call_id="c2", arguments="{}")
+                         + checkpoint + item("function_call_output", call_id="c2", output="9"))
+        past2, continuation = read_dispatch_history(self.path, "fixture", "t2")
+        self.assertEqual(past2, past)
+        self.assertEqual(continuation.items, (*current.items,
+                         {"type": "function_call", "name": "lookup", "call_id": "c2", "arguments": "{}"},
+                         {"type": "function_call_output", "call_id": "c2", "output": "9"}))
+
+    def test_dispatch_rejects_incomplete_or_stale_boundaries(self):
+        ready = self.first + self.result
+        for data, turn in (
+            (ready, ""),
+            (ready, "another"),
+            (ready + b'{"type":', "t1"),
+            (self.first, "t1"),
+            (event("task_started", "t1"), "t1"),
+            (ready + item("message", role="assistant", content="Already answered"), "t1"),
+            (ready + event("task_complete", "t1"), "t1"),
+            (ready + event("task_complete", "t1") + event("task_started", "t2"), "t1"),
+            (ready + event("thread_rolled_back", "t1"), "t1"),
+        ):
+            with self.subTest(data=data, turn=turn), self.assertRaises(ValueError):
+                self.path.write_bytes(self.header + data)
+                read_dispatch_history(self.path, "fixture", turn)
+
+    def test_dispatch_rejects_a_file_that_grew_during_snapshot(self):
+        self.path.write_bytes(self.header + self.first + self.result)
+        original_stat = Path.stat
+
+        def advance(path):
+            with path.open("ab") as stream:
+                stream.write(event("task_complete", "t1"))
+            return original_stat(path)
+
+        with patch.object(Path, "stat", advance), self.assertRaisesRegex(ValueError, "changed while reading"):
+            read_dispatch_history(self.path, "fixture", "t1")

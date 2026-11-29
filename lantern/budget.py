@@ -18,7 +18,7 @@ DAILY_USD = Decimal("10")
 TIMING_FIELDS = ("response_start_ms", "first_token_ms", "first_output_ms", "response_end_ms")
 CONTEXT_FIELDS = ("mode", "batch_size", "native_context_window", "input_budget_tokens", "output_budget_tokens",
                   "history_items", "history_bytes", "history_tokens_estimate", "image_parts", "oldest_ref", "oldest_fingerprint",
-                  "evicted_items", "request_kind")
+                  "evicted_items", "request_kind", "newest_ref", "prepared_input_tokens_estimate")
 REQUEST_OUTCOMES = ("usable", "empty_output", "timeout", "interrupted", "failed", "incomplete", "local", "superseded")
 
 
@@ -115,7 +115,12 @@ class Budget:
                 request_id TEXT PRIMARY KEY REFERENCES request_details(id), mode TEXT NOT NULL,
                 batch_size INTEGER, native_context_window INTEGER, input_budget_tokens INTEGER, output_budget_tokens INTEGER,
                 history_items INTEGER, history_bytes INTEGER, history_tokens_estimate INTEGER,
-                image_parts INTEGER, oldest_ref TEXT, oldest_fingerprint TEXT, evicted_items INTEGER, request_kind TEXT)""")
+                image_parts INTEGER, oldest_ref TEXT, oldest_fingerprint TEXT, evicted_items INTEGER, request_kind TEXT,
+                newest_ref TEXT, prepared_input_tokens_estimate INTEGER)""")
+            columns = {r[1] for r in db.execute("PRAGMA table_info(request_context)")}
+            for key, kind in (("newest_ref", "TEXT"), ("prepared_input_tokens_estimate", "INTEGER")):
+                if key not in columns:
+                    db.execute(f"ALTER TABLE request_context ADD COLUMN {key} {kind}")
             db.execute("""CREATE TABLE IF NOT EXISTS handoff_events (
                 request_id TEXT PRIMARY KEY REFERENCES request_details(id), event TEXT NOT NULL)""")
 
@@ -140,17 +145,42 @@ class Budget:
                     reached_threshold = True
             return reached_threshold
 
+    @staticmethod
+    def _rolling_cursor(db, thread, mode, batch_size):
+        row = db.execute("""SELECT c.oldest_ref, c.newest_ref FROM request_details d
+                            JOIN request_context c ON c.request_id=d.id
+                            WHERE d.thread=? AND c.mode=? AND c.batch_size=? ORDER BY d.rowid DESC LIMIT 1""",
+                         (thread, mode, batch_size)).fetchone()
+        return row if row else (None, None)
+
+    def latest_rolling_cursor(self, thread, mode, batch_size):
+        with closing(sqlite3.connect(self.path)) as db:
+            return self._rolling_cursor(db, thread, mode, batch_size)
+
     def reserve(self, payload: dict, *, thread=None, batch_id=None, trigger=None, native_context_window=None,
-                compaction_in_progress=False) -> str:
+                compaction_in_progress=False, rolling_context=None) -> str:
         # The worker supplies a batch ID for every admission from the managed room.
         # Measure the prepared request before taking the shared budget writer lock.
+        if rolling_context is not None:
+            if batch_id is None or not thread or rolling_context["mode"] not in ("max_fit", "batched"):
+                raise ValueError("Rolling measurements require a trial mode and a bound room turn.")
+            native_context_window = rolling_context["native_context_window"]
         context = (measure_context(payload, native_context_window=native_context_window,
                                    compaction_in_progress=compaction_in_progress)
                    if batch_id is not None else None)
+        if rolling_context is not None:
+            if context is None or context["request_kind"] != "tool_enabled":
+                raise ValueError("Missing rolling request measurement.")
+            for key in ("mode", "batch_size", "oldest_ref", "newest_ref", "evicted_items", "prepared_input_tokens_estimate"):
+                context[key] = rolling_context[key]
         # Independent of token estimates: reserve for the model's full context
         # at the per-token price ceilings applied by the gateway.
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if rolling_context is not None:
+                prior = self._rolling_cursor(db, thread, context["mode"], context["batch_size"])
+                if prior != (rolling_context["previous_oldest"], rolling_context["previous_newest"]):
+                    raise ValueError("The trial cursor changed before admission; reload the last recorded window.")
             now = datetime.now(timezone.utc)
             day = now.date().isoformat()
             used, = db.execute(
@@ -166,7 +196,7 @@ class Budget:
             if context is not None:
                 db.execute(f"INSERT INTO request_context (request_id, {', '.join(CONTEXT_FIELDS)}) "
                            f"VALUES (?, {', '.join('?' for _ in CONTEXT_FIELDS)})",
-                           (request_id, *(context[name] for name in CONTEXT_FIELDS)))
+                           (request_id, *(context.get(name) for name in CONTEXT_FIELDS)))
             # An absent sort in the prepared preferences selects default routing.
             # An explicit null, an unrecognized value or missing preferences are unknown.
             provider = payload.get("provider")

@@ -12,6 +12,29 @@ from lantern.usage_report import usage_report
 
 
 class BudgetTests(unittest.TestCase):
+    def test_rolling_cursor_and_charge_reservation_advance_atomically_across_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "usage.sqlite"
+            ledger = Budget(path, Decimal(".1"))
+            wire = {"max_output_tokens": 32768, "tools": [{"name": "fixture"}],
+                    "input": [{"role": "user", "content": "fixture"}]}
+            context = {"mode": "batched", "batch_size": 4, "native_context_window": 258400,
+                       "prepared_input_tokens_estimate": 250, "oldest_ref": "a/1", "newest_ref": "b/2",
+                       "previous_oldest": None, "previous_newest": None, "evicted_items": None}
+            ledger.reserve(wire, thread="trial", batch_id=1, rolling_context=context)
+            restarted = Budget(path, Decimal(".1"))
+            self.assertEqual(restarted.latest_rolling_cursor("trial", "batched", 4), ("a/1", "b/2"))
+            self.assertEqual(restarted.latest_rolling_cursor("trial", "batched", 2), (None, None))
+            with self.assertRaisesRegex(ValueError, "cursor changed"):
+                restarted.reserve(wire, thread="trial", batch_id=2, rolling_context=context)
+            next_window = {**context, "previous_oldest": "a/1", "previous_newest": "b/2",
+                           "oldest_ref": "b/1", "newest_ref": "c/3", "evicted_items": 1}
+            restarted.reserve(wire, thread="trial", batch_id=2, rolling_context=next_window)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM requests").fetchone(), (2,))
+                self.assertEqual(db.execute("""SELECT oldest_ref,newest_ref,evicted_items,prepared_input_tokens_estimate
+                    FROM request_context ORDER BY rowid DESC LIMIT 1""").fetchone(), ("b/1", "c/3", 1, 250))
+
     def test_context_is_durable_on_admission_and_legacy_receipts_remain_unknown(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "usage.sqlite"

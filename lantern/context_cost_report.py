@@ -58,9 +58,10 @@ def _compare_requests(rows):
         if prior is None:
             continue
         # A rollout may be upgraded mid-period, so skip boundary comparisons across modes.
-        if (row.get("mode") == prior.get("mode") and row.get("oldest_fingerprint")
-                and prior.get("oldest_fingerprint")):
-            row["oldest_changed"] = row["oldest_fingerprint"] != prior["oldest_fingerprint"]
+        if row.get("mode") == prior.get("mode") and row.get("batch_size") == prior.get("batch_size"):
+            field = "oldest_ref" if row.get("mode") in ("max_fit", "batched") else "oldest_fingerprint"
+            if row.get(field) and prior.get(field):
+                row["oldest_changed"] = row[field] != prior[field]
         if row.get("provider") and prior.get("provider"):
             row["provider_switched"] = row["provider"] != prior["provider"]
         current_at, previous_at = dispatch_utc(row.get("dispatch_at")), dispatch_utc(prior.get("dispatch_at"))
@@ -123,16 +124,23 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
     rows.sort(key=lambda r: (r.get("at") is None, r.get("at") or "", r["id"]))
     _compare_requests(rows)
     _mark_first_tool_dispatches(rows)
-    groups, kinds = defaultdict(list), defaultdict(list)
+    groups, kinds, rolling = defaultdict(list), defaultdict(list), defaultdict(list)
     for row in rows:
         groups[row.get("mode"), row.get("provider")].append(row)
         if row.get("request_kind"):
             kinds[row["request_kind"]].append(row)
+        if row.get("mode") in ("max_fit", "batched"):
+            evicted = row.get("evicted_items")
+            phase = "initial" if evicted is None else ("scroll" if evicted else "steady")
+            rolling[row["mode"], row["batch_size"], phase].append(row)
     report = {
         "start_day": start_day, "end_day": end_day, "requests": _summarize(rows),
         "requests_by_mode_and_provider": [{"mode": mode, "provider": provider, **_summarize(group)}
             for (mode, provider), group in sorted(groups.items(), key=lambda kv: tuple(s or "" for s in kv[0]))],
         "requests_by_observed_kind": {kind: _summarize(group) for kind, group in sorted(kinds.items())},
+        "rolling_requests_by_phase": [
+            {"mode": mode, "batch_size": size, "phase": phase, **_summarize(group)}
+            for (mode, size, phase), group in sorted(rolling.items())],
         "first_tool_dispatches_after_usable_compaction":
             _summarize([r for r in rows if r.get("first_tool_dispatch_after_usable_compaction")]),
         "room_turns": room_turn_metrics(state, start_day, end_day, context=True),
@@ -141,8 +149,8 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
             "Cache fractions pool tokens only on requests with valid reported input and cache reads. "
             "Settled spend includes confirmed zero charges and is a lower bound while any charge is outstanding. "
             "TTFT includes the first generated delta on every request with observed timing. "
-            "Comparisons use adjacent admissions in the same thread within the interval. A changed opening "
-            "fingerprint identifies a changed first item; it does not give the count of evicted events. "
+            "Opening comparisons use adjacent admissions with the same thread, mode and batch size. "
+            "Rolling tracks the original event reference. Compaction uses a fingerprint of the first visible item. "
             "The post-compaction request sample starts at an observed usable, completed native compaction "
             "response and counts the first subsequent tool-enabled upstream dispatch in that thread and interval. "
             "Local review holds are skipped. A live room notice separately records when Codex installed a checkpoint. "
