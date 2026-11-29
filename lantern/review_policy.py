@@ -38,7 +38,7 @@ _HUMAN_REVIEW = re.compile(r"\b(?:requires?|pending|awaiting)\s+(?:direct |expli
                            re.IGNORECASE)
 
 
-def indirect_operator_request(decision, reason):
+def indirect_operator_request(decision, reason, *, infer_from_condition=True):
     """Return a relay excerpt, an empty string for an unspecific hold, or None."""
     if decision not in ("deny", "watch", "keep_open"):
         return None
@@ -47,7 +47,10 @@ def indirect_operator_request(decision, reason):
     match = _RELAY.search(masked) or _DECISION_RELAY.search(masked)
     if match:
         return reason[match.start():match.end()].strip()
-    if decision == "deny":
+    # In a structured review the reviewer declares whether Mike's answer would
+    # change the ruling. "Denied until authorized" can simply describe the scope
+    # of a valid prohibition. Direct instructions to seek a decision still count.
+    if infer_from_condition and decision == "deny":
         match = _CONDITIONAL_RELAY.search(masked)
         if match:
             return reason[match.start():match.end()]

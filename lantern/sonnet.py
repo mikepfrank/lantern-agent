@@ -192,7 +192,7 @@ def _validate(value, contract, *, live_reply=None):
     # An indirect request holds the complete ruling. Only the binding reviewer
     # can recover it as a scoped question for the operator.
     _check_question_channel(live_reply, result if action else None, dispositions, ask_action, ask_concern,
-                            reviewer="Sonnet", expected_model=SONNET_MODEL)
+                            reviewer="Sonnet", expected_model=SONNET_MODEL, infer_from_condition=not binding)
     return result
 
 
