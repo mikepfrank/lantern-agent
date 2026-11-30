@@ -33,7 +33,9 @@ def _tool(name, description, properties, required):
 WORKSPACE_TOOLS = (
     _tool("workspace_list", "List one directory of your persistent workspace in name order. Regular files report their size in bytes; directories and links report null.",
           {"path": PATH, "offset": OFFSET, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, []),
-    _tool("workspace_read", "Read a page of a UTF-8 workspace file. sha256 and sha256_prefix cover the whole file.",
+    _tool("workspace_read", "Read a page of a UTF-8 workspace file. offset (zero-based), length, next_offset and "
+          "size_chars count Unicode code points. Use next_offset to continue or stop when it is null. "
+          "size_bytes, sha256 and sha256_prefix describe the whole file.",
           {"path": PATH, "offset": OFFSET, "length": {"type": "integer", "minimum": 1, "maximum": 8000}}, ["path"]),
     _tool("workspace_write", "Save a complete UTF-8 note or source file. Parent directories are created "
           "as needed. To replace a file, copy its sha256_prefix from workspace_read into expected_sha256. "
@@ -330,9 +332,16 @@ def workspace_tool(directory: Path, name: str, arguments: dict) -> dict:
     path = "/".join(parts) or "."
     if name in WORKSPACE_EDITS:
         expected = _check_edit_values(arguments)
-    else:
+    elif listing:
         offset = _integer(arguments, "offset", 0, 0)
-        limit = _integer(arguments, "limit", 30, 1, 100) if listing else _integer(arguments, "length", 2400, 1, 8000)
+        limit = _integer(arguments, "limit", 30, 1, 100)
+    else:
+        try:
+            offset = _integer(arguments, "offset", 0, 0)
+            limit = _integer(arguments, "length", 2400, 1, 8000)
+        except ValueError:
+            return {"path": path, "error": "workspace_read needs an integer offset of 0 or more and an integer "
+                    "length of 1 to 8000 characters. For the next page, use the previous page's next_offset."}
     try:
         create_parents = name == "workspace_write" and expected is None
         with _parent(directory, parts if listing else parts[:-1], create=create_parents) as parent:
@@ -356,10 +365,14 @@ def workspace_tool(directory: Path, name: str, arguments: dict) -> dict:
                 return {"path": path, **_write(parent, parts[-1], data, replacing=original is not None)}
             raw = _read(parent, parts[-1])
             content = raw.decode("utf-8")
-            if offset > len(content):
-                raise ValueError("Offset is past the end of the workspace file.")
-            return {"path": path, "text": content[offset:offset + limit], **_file_revision(raw),
-                    "next_offset": offset + limit if offset + limit < len(content) else None}
+            size_chars = len(content)
+            if offset > size_chars:
+                return {"path": path, "size_chars": size_chars, "size_bytes": len(raw),
+                        "error": f"Offset {offset} is past the end of this file ({size_chars} characters, "
+                                 f"{len(raw)} UTF-8 bytes). Use the previous page's next_offset to continue, "
+                                 "or choose a character offset within the file."}
+            return {"path": path, "text": content[offset:offset + limit], "size_chars": size_chars,
+                    **_file_revision(raw), "next_offset": offset + limit if offset + limit < size_chars else None}
     except _EditConflict as exc:
         return {"path": path, "error": str(exc)}
     except FileNotFoundError:

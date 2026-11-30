@@ -26,7 +26,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((self.root / path).read_bytes(), "🕯\nfirst".encode())
         part = self.call("read", path=path, length=2)
         self.assertEqual(part["text"], "🕯\n")
+        self.assertEqual((part["size_chars"], part["size_bytes"], part["next_offset"]), (7, 10, 2))
         self.assertEqual(self.call("read", path=path, offset=part["next_offset"])["text"], "first")
+        end = self.call("read", path=path, offset=part["size_chars"])
+        self.assertEqual((end["text"], end["next_offset"]), ("", None))
         self.assertEqual(part["sha256"], first["sha256"])
         self.assertIn("error", self.call("write", path=path, text="overwrite"))
         second = self.call("write", path=path, text="second", expected_sha256=part["sha256"])
@@ -118,7 +121,10 @@ class WorkspaceTests(unittest.TestCase):
                      "NUL", "./x", "dir./x", ".lantern-tmp-0", "x\0"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.call("write", path=path, text="")
-        for args in ({"length": False}, {"offset": -1}, {"path": []}, {"offset": 0, "other": ""}):
+        for args in ({"length": False}, {"length": 8001}, {"offset": -1}, {"offset": 1.5}):
+            with self.subTest(args=args):
+                self.assertIn("integer offset", self.call("read", path="a", **args)["error"])
+        for args in ({"path": []}, {"offset": 0, "other": ""}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.call("read", **{"path": "a", **args})
         with self.assertRaises(ValueError):
