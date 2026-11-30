@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
-import math
 from pathlib import Path
 from queue import Empty, Queue
 import re
@@ -18,6 +17,7 @@ import time
 from . import transport
 from .budget import Budget, BudgetUnavailable, MODEL_CONTEXT_TOKENS
 from .rolling_gateway import RollingArm
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
 from .rolling_shadow import _RESERVATION, _write
 from .transport import (GENERATED_DELTAS, MAX_OUTPUT_TOKENS, TERMINAL_EVENTS, _completed_outcome, _frames,
                         _inspect, _inspect_nonstream_response, _no_eligible_endpoint, _observe_output,
@@ -182,8 +182,8 @@ def _receive(body, headers, wire, ledger, receipt, open_upstream, *, native_usag
 class RoomTrialShadow:
     """One observer for all turns of a running worker. Each /context epoch has separate ledgers."""
 
-    def __init__(self, root, api_key, *, still_active, window_tokens=258400, batch_size=4, bytes_per_token=1,
-                 max_steps=32, endpoint=None, open_upstream=None, queue_size=2):
+    def __init__(self, root, api_key, *, still_active, window_tokens=258400, batch_size=4,
+                 bytes_per_token=DEFAULT_BYTES_PER_TOKEN, max_steps=32, endpoint=None, open_upstream=None, queue_size=2):
         if not api_key or not callable(still_active):
             raise ValueError("A shadow comparison requires provider access and a live room selection.")
         if (type(max_steps) is not int or not 1 <= max_steps <= 1000
@@ -284,8 +284,7 @@ class RoomTrialShadow:
                                                               cursor_db=folder / 'rolling-cursors.sqlite')
                 rolling = RollingArm(history_source=lambda: step.snapshot, mode=arm, window_tokens=self.window,
                                      batch_size=batch, previous_oldest=oldest, previous_newest=newest,
-                                     text_token_count=lambda text: max(1, math.ceil(len(text.encode(
-                                         "utf-8", errors="backslashreplace")) / self.bytes_per_token)))
+                                     bytes_per_token=self.bytes_per_token)
                 wire, body, receipt = rolling.admit(identity.prepare(step.prepared), step.native_input,
                                                     reserve=reserve, **step.wire_options)
             _mark(folder, step.seq, (arm,), "admitted", receipt)

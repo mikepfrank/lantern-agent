@@ -152,6 +152,8 @@ def _queries(db, tables, columns):
                     THEN 'codex_provider_or_turn_error'
                WHEN b.status='failed' AND e.text LIKE '%. The provider reached the %,___-token response limit.'
                     THEN 'provider_output_limit'
+               WHEN b.status='failed' AND e.text LIKE '%. Rolling context limit reached. %'
+                    THEN 'rolling_input_limit'
                WHEN b.status='failed' AND e.text LIKE '%. Codex timed out; do not replay a turn automatically'
                     THEN 'codex_timeout'
                WHEN b.status='failed' AND e.text LIKE '%. Codex turn ended without completing'

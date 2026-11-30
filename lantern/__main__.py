@@ -46,6 +46,7 @@ from .review_policy import STANDING_POLICY
 from .review_vendors import DEFAULT_DAILY_USD, REVIEWER_NAMES, ReviewBudgetUnavailable, ReviewerVendors
 from .routing import ROUTES, ROUTE_TOOL
 from .room_trial import RoomPolicyTrial
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
 from .supervision import Supervisor, review_summary, supervised_tools
 from .transport import (
     MAX_COMPLETION_PRICE, MAX_OUTPUT_TOKENS, MAX_PROMPT_PRICE, MODEL, PRIVATE_CLI_OPERATOR, OpenRouterGateway,
@@ -106,6 +107,8 @@ def arguments():
     replay.add_argument("--tokens-per-image", required=True, type=int, help="Estimated token cost per image reference")
     replay.add_argument("--output-reserve", type=int, default=MAX_OUTPUT_TOKENS, help="Output tokens to reserve")
     replay.add_argument("--batch-size", type=int, required=True, help="Oldest turns to drop per batched scroll")
+    replay.add_argument("--bytes-per-token", type=float, default=DEFAULT_BYTES_PER_TOKEN,
+                        help="Estimated UTF-8 bytes per text token for both rolling policies")
     replay.add_argument("--details", action="store_true", help="Include boundaries and counts for each sampled turn")
     commands.add_parser("rolling-trial-rehearsal", help="Exercise the three trial modes locally with synthetic requests")
     shadow = commands.add_parser("rolling-shadow", help="Run matched tasks from a frozen text fixture in a separate trial directory")
@@ -119,7 +122,7 @@ def arguments():
     shadow.add_argument("--endpoint", help="Pin all policies to one OpenRouter provider endpoint")
     shadow.add_argument("--window-tokens", type=int, default=258400)
     shadow.add_argument("--batch-size", type=int, default=4)
-    shadow.add_argument("--bytes-per-token", type=float, default=1,
+    shadow.add_argument("--bytes-per-token", type=float, default=DEFAULT_BYTES_PER_TOKEN,
                         help="Text sizing estimate shared by both rolling arms; calibrate against provider receipts")
     cache_check = commands.add_parser("rolling-cache-check", help="Check cache separation with synthetic text")
     cache_check.add_argument("output_dir", type=Path, help="New private directory for the comparison receipts")
@@ -223,7 +226,8 @@ async def main(args):
         from .rolling_replay import replay_windows
         report = replay_windows(args.rollout, args.thread, window_tokens=args.window_tokens,
                                 output_reserve=args.output_reserve, pinned_tokens=args.pinned_tokens,
-                                image_tokens=args.tokens_per_image, batch_size=args.batch_size, details=args.details)
+                                image_tokens=args.tokens_per_image, batch_size=args.batch_size, details=args.details,
+                                bytes_per_token=args.bytes_per_token)
         print(json.dumps(report, indent=2))
         return
     if args.command == "history-embedding-service":
@@ -788,6 +792,9 @@ async def main(args):
                 raise DailyBudgetHold(dispatched=any(entry["status"] != "rejected" for entry in gateway.evidence),
                                       reset_at=datetime.combine(tomorrow, time.min, timezone.utc)) from exc
             last = gateway.evidence[-1] if gateway.evidence else {}
+            if last.get("status") == "rejected" and last.get("error_code") == "rolling_input_limit":
+                raise CodexError(last["error"] + " This request stopped before dispatch to Qwen. "
+                                 "Continue in a new turn after checking which actions completed.") from exc
             if isinstance(exc, CodexError) and last.get("status") == "incomplete" and (last.get("output_limit_reached")
                                                         or last.get("output_tokens") == MAX_OUTPUT_TOKENS):
                 raise CodexError(f"The provider reached the {MAX_OUTPUT_TOKENS:,}-token response limit.") from exc

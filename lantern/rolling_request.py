@@ -2,8 +2,9 @@
 
 from dataclasses import replace
 
-from .context_measurement import _canonical_bytes, _text_shape, measure_context
-from .rolling_window import RollingWindowError, group_turn, select_window
+from .context_measurement import measure_context
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN, RollingSizer
+from .rolling_window import RollingCapacityError, RollingWindowError, group_turn, select_window
 from .transport import _prepare_input, _with_request_context
 
 
@@ -30,27 +31,7 @@ def _scaffold_message(item):
     return {k: v for k, v in _wire_item(item).items() if k != "id"}
 
 
-def _text_cost(item, text_token_count):
-    data = _canonical_bytes(item)
-    if text_token_count is None:
-        return len(data)
-    count = text_token_count(data.decode("utf-8"))
-    if type(count) is not int or count <= 0:
-        raise RollingWindowError("The text tokenizer returned an invalid size estimate.")
-    return count
-
-
-def _item_cost(item, image_tokens, text_token_count):
-    shaped, images, opaque = _text_shape(item)
-    if opaque:
-        shaped = {**shaped, "encrypted_content": item["encrypted_content"]}
-    # A byte per token is a conservative text projection for this pilot, not
-    # the provider tokenizer. Budget full opaque content and the larger of the
-    # operator's pixel allowance and the gateway's short archived-image label.
-    return _text_cost(shaped, text_token_count) + images * max(image_tokens, 256) + 1
-
-
-def _with_compaction_notices(groups, notices_after, image_tokens, text_token_count):
+def _with_compaction_notices(groups, notices_after, image_tokens, sizer):
     """Keep a room notice with the original group containing its historical position."""
     if not notices_after:
         yield from groups
@@ -69,7 +50,7 @@ def _with_compaction_notices(groups, notices_after, image_tokens, text_token_cou
         after = tuple(marker for offset in range(start + 1, end + 1)
                       for marker in markers.get(offset, ()))
         if before or after:
-            cost = sum(_item_cost(item, image_tokens, text_token_count) for item in before + after)
+            cost = sum(sizer.item_cost(item, image_tokens) for item in before + after)
             group = replace(group, items=before + group.items + after, tokens=group.tokens + cost)
         yield group
         start = end
@@ -79,7 +60,7 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
                             batch_size=1, image_tokens=2048, previous_oldest=None,
                             previous_newest=None, trusted_scaffold=(), reviewed_calls=None,
                             image_loader=None, page_image_loader=None, image_by_digest=None,
-                            offered_tools=(), text_token_count=None):
+                            offered_tools=(), text_token_count=None, bytes_per_token=DEFAULT_BYTES_PER_TOKEN):
     """Return (wire request, content-free measurement) for one verified dispatch.
 
     The caller supplies the authenticated native open-turn cut and trusted
@@ -100,6 +81,7 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
     if (previous_oldest is None) != (previous_newest is None):
         raise RollingWindowError("A prior request needs both rolling cursor references.")
 
+    sizer = RollingSizer(bytes_per_token, text_token_count)
     scaffold = list(trusted_scaffold)
     if any(not isinstance(i, dict) or not _host_item(i) for i in scaffold):
         raise RollingWindowError("Expected a trusted system or developer scaffold.")
@@ -132,22 +114,22 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
                 raise RollingWindowError("Original history contains an unexpected message role.")
             ref = f"{turn.key}/{index}"
             positions[ref] = len(positions)
-            entries.append((ref, item, _item_cost(item, image_tokens, text_token_count)))
+            entries.append((ref, item, sizer.item_cost(item, image_tokens)))
         groups = group_turn(turn.key, entries)
-        units.extend(_with_compaction_notices(groups, turn.notices_after, image_tokens, text_token_count))
+        units.extend(_with_compaction_notices(groups, turn.notices_after, image_tokens, sizer))
     if previous_newest is not None:
         if (previous_newest not in positions or previous_oldest not in positions
                 or positions[previous_newest] < positions[previous_oldest]):
             raise RollingWindowError("The prior request range is absent or invalid in this snapshot.")
 
     host = _with_request_context([], offered_tools)[0]
-    pinned = _text_cost({**prepared, "input": []}, text_token_count)
-    pinned += sum(_item_cost(item, image_tokens, text_token_count) for item in scaffold)
+    pinned = sizer.text_cost({**prepared, "input": []})
+    pinned += sum(sizer.item_cost(item, image_tokens) for item in scaffold)
 
     def select(host_item):
         return select_window(units, mode=mode, window_tokens=window_tokens,
                              output_reserve=prepared["max_output_tokens"],
-                             pinned_tokens=pinned + _item_cost(host_item, image_tokens, text_token_count),
+                             pinned_tokens=pinned + sizer.item_cost(host_item, image_tokens),
                              previous_oldest=previous_oldest, batch_size=batch_size,
                              required_key=f"{current.key}/1")
 
@@ -162,15 +144,18 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
     names = {tool["name"] for tool in prepared["tools"]}
     wire = {**prepared, "input": _prepare_input(items, names, image_loader, page_image_loader,
                                                 reviewed_calls, image_by_digest=image_by_digest)}
-    cost = _text_cost({**wire, "input": []}, text_token_count) + sum(
-        _item_cost(item, image_tokens, text_token_count) for item in wire["input"])
+    cost = sizer.text_cost({**wire, "input": []}) + sum(sizer.item_cost(item, image_tokens) for item in wire["input"])
     if cost + prepared["max_output_tokens"] > window_tokens:
-        raise RollingWindowError("The full prepared rolling request exceeds the input allowance.")
+        raise RollingCapacityError(
+            f"Rolling context limit reached. The prepared input is estimated at {cost:,} tokens. "
+            f"{window_tokens - prepared['max_output_tokens']:,} are available in the {window_tokens:,}-token "
+            f"window after reserving {prepared['max_output_tokens']:,} for output.")
     metadata = measure_context(wire, native_context_window=window_tokens)
     start = positions[selection.oldest_key]
     evicted = (None if previous_oldest is None else
                max(0, min(start, positions[previous_newest] + 1) - positions[previous_oldest]))
     metadata.update(mode=mode, batch_size=batch_size if mode == "batched" else 1,
                     oldest_ref=selection.oldest_key, newest_ref=f"{current.key}/{len(active)}",
-                    evicted_items=evicted, prepared_input_tokens_estimate=cost)
+                    evicted_items=evicted, prepared_input_tokens_estimate=cost,
+                    estimated_text_bytes_per_token=bytes_per_token if text_token_count is None else None)
     return wire, metadata

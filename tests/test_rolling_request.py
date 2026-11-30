@@ -140,16 +140,35 @@ class RollingRequestTests(unittest.TestCase):
         self.prepared["instructions"] += "y" * 2500
         active = RawTurn("b", (*self.active.items, {"type": "reasoning", "encrypted_content": "z" * 3000}))
         wire, meta = self.prepare(active=active)
-        self.assertGreater(meta["prepared_input_tokens_estimate"], 7700)
+        self.assertGreater(meta["prepared_input_tokens_estimate"], 3000 + (2200 + 2500) // 3)
         self.assertIn("z" * 3000, json.dumps(wire))
         with self.assertRaisesRegex(ValueError, "required history"):
-            self.prepare(active=active, window_tokens=7400)
+            self.prepare(active=active, window_tokens=4500)
         _, calibrated = self.prepare(active=active, text_token_count=lambda text: (len(text) + 1) // 2)
-        self.assertLess(calibrated["prepared_input_tokens_estimate"], meta["prepared_input_tokens_estimate"])
+        self.assertGreater(calibrated["prepared_input_tokens_estimate"], meta["prepared_input_tokens_estimate"])
+        self.assertIsNone(calibrated["estimated_text_bytes_per_token"])
+        for factor in (1, 3, 4):
+            base = RawTurn("b", (*self.active.items, {"type": "reasoning", "encrypted_content": ""}))
+            _, before = self.prepare(active=base, bytes_per_token=factor)
+            _, after = self.prepare(active=active, bytes_per_token=factor)
+            self.assertEqual(after["prepared_input_tokens_estimate"] - before["prepared_input_tokens_estimate"], 3000)
+
+    def test_calibrated_default_keeps_previous_turns_and_prices_multibyte_text(self):
+        active = RawTurn("b", (message("user", "x" * 1800 + "中" * 400),))
+        for mode in ("max_fit", "batched"):
+            _, ordinary = self.prepare(mode=mode)
+            _, full = self.prepare(mode=mode, active=active, window_tokens=2000)
+            self.assertEqual(full["oldest_ref"], "a/1")
+            self.assertEqual(full["estimated_text_bytes_per_token"], 3)
+            added_text_bytes = 3000 - len(self.active.items[0]["content"])
+            self.assertAlmostEqual(full["prepared_input_tokens_estimate"] - ordinary["prepared_input_tokens_estimate"],
+                                   added_text_bytes / 3, delta=1)
+            with self.assertRaisesRegex(ValueError, "required history"):
+                self.prepare(mode=mode, active=active, window_tokens=2000, bytes_per_token=1)
 
     def test_only_prior_visible_items_count_when_new_material_fills_window(self):
         active = RawTurn("e", (message("user", "current" * 30),))
-        sealed = [RawTurn(k, (message("user", k * 1400),)) for k in "abcd"]
+        sealed = [RawTurn(k, (message("user", k * 5000),)) for k in "abcd"]
         for mode, batch_size in [("max_fit", 1), ("batched", 2)]:
             with self.subTest(mode=mode):
                 wire, meta = self.prepare(sealed=sealed, active=active, mode=mode, batch_size=batch_size,

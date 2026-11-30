@@ -5,7 +5,6 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 from http.client import HTTPConnection
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -16,6 +15,7 @@ from .budget import Budget, MODEL_CONTEXT_TOKENS
 from .digest_prefix import normalize_digest_prefix
 from .rolling_gateway import RollingArm
 from .rolling_history import RawTurn
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
 from .rolling_trial import _Provider, _message
 from .rolling_window import group_turn
 from .routing import validate_route
@@ -171,8 +171,8 @@ def validate_trial_limits(mode, attempts, max_requests, max_usd, api_key):
 
 
 def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest", window_tokens=258400,
-                     batch_size=4, bytes_per_token=1, max_requests=None, max_usd=None, expected_sha256=None,
-                     api_key=None, endpoint=None):
+                     batch_size=4, bytes_per_token=DEFAULT_BYTES_PER_TOKEN, max_requests=None, max_usd=None,
+                     expected_sha256=None, api_key=None, endpoint=None):
     """Replay at most 32 matched text steps. A fresh directory is a single run; never retry it.
 
     All arms receive the same verified active suffix, tool registry, output reserve and route.
@@ -186,9 +186,6 @@ def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest",
     identities = {arm: TrialIdentity(scope, arm, endpoint) for arm in ARMS}
     if type(bytes_per_token) not in (int, float) or not 1 <= bytes_per_token <= 8:
         raise ValueError("Supply a text-size estimate between 1 and 8 UTF-8 bytes per token.")
-
-    def estimate_text(text):
-        return max(1, math.ceil(len(text.encode("utf-8", errors="backslashreplace")) / bytes_per_token))
 
     if (type(window_tokens) is not int
             or not MAX_OUTPUT_TOKENS < window_tokens <= MODEL_CONTEXT_TOKENS
@@ -227,7 +224,7 @@ def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest",
                 oldest, newest = ledger.latest_rolling_cursor(digest, arm, batch)
                 policy = RollingArm(history_source=lambda: (sealed, active), mode=arm, window_tokens=window_tokens,
                                     batch_size=batch, previous_oldest=oldest, previous_newest=newest,
-                                    text_token_count=estimate_text)
+                                    bytes_per_token=bytes_per_token)
 
             def reserve(payload, **kwargs):
                 nonlocal admissions

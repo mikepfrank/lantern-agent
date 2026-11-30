@@ -8,6 +8,10 @@ class RollingWindowError(ValueError):
     """The available history and budget cannot produce a valid rolling request."""
 
 
+class RollingCapacityError(RollingWindowError):
+    """A locally estimated request exceeds the rolling input allowance."""
+
+
 class StaleRollingCursor(RollingWindowError):
     """Another admission advanced this trial arm's persisted window."""
 
@@ -163,8 +167,10 @@ def select_window(units, *, mode, window_tokens, output_reserve, pinned_tokens,
         start = turn_starts[earliest_turn] if earliest_turn < len(turn_starts) else len(units)
     if start > required:
         needed = sum(unit.tokens for unit in units[required:])
-        raise RollingWindowError(f"The required history needs {needed} input tokens. "
-                                 f"The window allows {max(0, budget)} after pinned input and output reserve.")
+        raise RollingCapacityError(
+            f"Rolling context limit reached. The required history is estimated at {needed:,} tokens. "
+            f"{max(0, budget):,} are available in the {window_tokens:,}-token window after "
+            f"{pinned_tokens:,} for fixed input and {output_reserve:,} reserved for output.")
 
     retained = units[start:]
     evicted = units[previous:start] if previous is not None else None

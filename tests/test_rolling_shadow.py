@@ -44,6 +44,9 @@ class FrozenTrialTests(unittest.TestCase):
         result = compare_trial_receipts(report["receipt_manifest"], {
             arm: self.dest / arm / "usage.sqlite" for arm in ARMS})
         self.assertEqual(result["matched_steps"], 2)
+        for step in result["steps"]:
+            for arm in ("max_fit", "batched"):
+                self.assertEqual(step["arms"][arm]["estimated_text_bytes_per_token"], 3.2)
         self.assertEqual(result["source"], "offline_fixture")
         self.assertIn("Simulated", result["spend_basis"])
         with self.assertRaises(FileExistsError):

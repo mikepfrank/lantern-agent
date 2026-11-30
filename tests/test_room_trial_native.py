@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 from lantern.__main__ import main
 from lantern.chat_worker import process_batch
+from lantern.diagnostics import read_diagnostics
 from lantern.room_trial_shadow import RoomTrialShadow
 from lantern.trial_identity import POLICIES, TrialIdentity
 from test_codex_smoke import reply
@@ -47,6 +48,28 @@ class NativeRoomPolicyTrial(unittest.TestCase):
                 for thread in threading.enumerate():
                     if thread.name == "lantern-settlement":
                         thread.join(timeout=10)
+
+    def test_local_rolling_overflow_identifies_the_limit_in_the_room(self):
+        async def run_room(_, chat, turn, route, **options):
+            options["on_start"]()
+            chat.submit("/context batched")
+            chat.submit("private test input")
+            batch = chat.claim(include_scheduled=False)
+            await process_batch(chat, batch, turn, route)
+            notice = chat.events()[-1]
+            self.assertEqual(notice.role, "system")
+            self.assertIn("Rolling context limit reached.", notice.text)
+            self.assertIn("32,768 reserved for output", notice.text)
+            self.assertIn("before dispatch to Qwen", notice.text)
+            self.assertNotIn("private test input", notice.text)
+            events = read_diagnostics(self.state, {"batch_id": batch.id})["records"]
+            self.assertIn("rolling_input_limit", [event.get("outcome_code") for event in events])
+
+        def unexpected_upstream(*args):
+            self.fail("A local capacity error proceeded to the provider")
+
+        with patch.dict(os.environ, LANTERN_TRIAL_WINDOW_TOKENS="32769"):
+            self.run_fixture(run_room, unexpected_upstream)
 
     def test_selected_contexts_shadow_isolation_and_return_to_normal(self):
         state = self.state

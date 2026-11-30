@@ -1,6 +1,6 @@
 import unittest
 
-from lantern.rolling_window import RollingWindowError, group_turn, select_window
+from lantern.rolling_window import RollingCapacityError, RollingWindowError, group_turn, select_window
 
 
 def message_group(key, cost, turn=None):
@@ -97,10 +97,10 @@ class RollingWindowTests(unittest.TestCase):
 
     def test_output_and_harness_reserves_and_required_group_overflow(self):
         groups = [message_group("earlier", 20), message_group("now", 10)]
-        with self.assertRaisesRegex(RollingWindowError, "needs 10.*allows 9"):
+        with self.assertRaisesRegex(RollingCapacityError, "estimated at 10 tokens.*9 are available.*32,768 reserved"):
             select_window(groups, mode="max_fit", window_tokens=32_782, output_reserve=32_768,
                           pinned_tokens=5)
-        with self.assertRaisesRegex(RollingWindowError, "needs 30.*allows 29"):
+        with self.assertRaisesRegex(RollingCapacityError, "estimated at 30 tokens.*29 are available"):
             select(groups, 29, required_key="earlier")
         with self.assertRaisesRegex(RollingWindowError, "absent"):
             select(groups, 30, previous_oldest="unknown")
@@ -108,7 +108,7 @@ class RollingWindowTests(unittest.TestCase):
             select(groups, 30, required_key="unknown")
         current = [message_group("prompt", 6, "running"), message_group("tool", 6, "running")]
         self.assertEqual(select(current, 10).units, tuple(current[-1:]))
-        with self.assertRaisesRegex(RollingWindowError, "needs 12.*allows 10"):
+        with self.assertRaisesRegex(RollingCapacityError, "estimated at 12 tokens.*10 are available"):
             select(current, 10, "batched")
 
     def test_invalid_policies_keys_and_batched_cursors(self):

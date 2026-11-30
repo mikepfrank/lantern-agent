@@ -19,7 +19,7 @@ from .attachments import MAX_IMAGE_BYTES, MAX_TURN_IMAGES, SIGNATURE
 from .image_ref import parse_reference
 from .local_time import central_time
 from .routing import ROUTES, TOOL_PROVIDER_EXCLUSIONS, safe_provider
-from .rolling_window import RollingWindowError, StaleRollingCursor
+from .rolling_window import RollingCapacityError, RollingWindowError, StaleRollingCursor
 from .workspace import WORKSPACE_EDITS
 
 
@@ -798,6 +798,9 @@ class OpenRouterGateway:
                             control_wire["input"] = _with_request_context(control_wire["input"], current_tools, compacted)
                         prepared, body, reservation = rolling.admit(
                             prepared, native["input"], reserve=gateway._reserve, **wire_options)
+                except RollingCapacityError as exc:
+                    evidence.update(error_code="rolling_input_limit", error=str(exc))
+                    return self.fail(400, evidence["error"], evidence["error_code"])
                 except StaleRollingCursor as exc:
                     evidence["error"] = str(exc)
                     return self.fail(409, evidence["error"])

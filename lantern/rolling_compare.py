@@ -56,7 +56,8 @@ def _receipts(path, ids):
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "request_details" in tables:
             fields, joins = routing_receipt_sql(db, tables, only={"mode", "route", "provider", "reported_cost_usd",
-                "request_outcome", "first_token_ms", "request_kind", "output_budget_tokens", "trial_carrier_usage"})
+                "request_outcome", "first_token_ms", "request_kind", "output_budget_tokens", "trial_carrier_usage",
+                "prepared_input_tokens_estimate", "estimated_text_bytes_per_token"})
             query = f"""SELECT r.actual AS cost, d.status, d.input_tokens, d.cache_reads {fields}
                         FROM requests r LEFT JOIN request_details d ON d.id=r.id {joins} WHERE r.id=?"""
         else:
@@ -143,6 +144,8 @@ def compare_trial_receipts(manifest, ledgers, *, room_ledger=None):
             receipts[arm] = {"id": key, "link": link, "mode": mode, "status": row["status"],
                              "outcome": row["request_outcome"], "route": row["route"], "provider": row["provider"],
                              "kind": row.get("request_kind"), "output_reserve": row.get("output_budget_tokens"),
+                             "prepared_input_tokens_estimate": row.get("prepared_input_tokens_estimate"),
+                             "estimated_text_bytes_per_token": row.get("estimated_text_bytes_per_token"),
                              "settled_usd": _usd(row["cost"]) if row["cost"] is not None else None,
                              "input_tokens": row["input_tokens"], "cache_read_tokens": row["cache_reads"],
                              "ttft_ms": row.get("first_token_ms")}

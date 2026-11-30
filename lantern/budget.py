@@ -20,7 +20,7 @@ TIMING_FIELDS = ("response_start_ms", "first_token_ms", "first_output_ms", "resp
 CONTEXT_FIELDS = ("mode", "batch_size", "native_context_window", "input_budget_tokens", "output_budget_tokens",
                   "history_items", "history_bytes", "history_tokens_estimate", "image_parts", "oldest_ref", "oldest_fingerprint",
                   "evicted_items", "request_kind", "newest_ref", "prepared_input_tokens_estimate",
-                  "trial_scope", "trial_mode", "trial_carrier_usage")
+                  "trial_scope", "trial_mode", "trial_carrier_usage", "estimated_text_bytes_per_token")
 REQUEST_OUTCOMES = ("usable", "empty_output", "timeout", "interrupted", "failed", "incomplete", "local", "superseded")
 
 
@@ -121,7 +121,8 @@ class Budget:
                 newest_ref TEXT, prepared_input_tokens_estimate INTEGER)""")
             columns = {r[1] for r in db.execute("PRAGMA table_info(request_context)")}
             for key, kind in (("newest_ref", "TEXT"), ("prepared_input_tokens_estimate", "INTEGER"),
-                              ("trial_scope", "TEXT"), ("trial_mode", "TEXT"), ("trial_carrier_usage", "TEXT")):
+                              ("trial_scope", "TEXT"), ("trial_mode", "TEXT"), ("trial_carrier_usage", "TEXT"),
+                              ("estimated_text_bytes_per_token", "REAL")):
                 if key not in columns:
                     db.execute(f"ALTER TABLE request_context ADD COLUMN {key} {kind}")
             db.execute("""CREATE TABLE IF NOT EXISTS handoff_events (
@@ -209,6 +210,7 @@ class Budget:
                 raise ValueError("Missing rolling request measurement.")
             for key in ("mode", "batch_size", "oldest_ref", "newest_ref", "evicted_items", "prepared_input_tokens_estimate"):
                 context[key] = rolling_context[key]
+            context["estimated_text_bytes_per_token"] = rolling_context.get("estimated_text_bytes_per_token")
         # Independent of token estimates: reserve for the model's full context
         # at the per-token price ceilings applied by the gateway.
         with closing(sqlite3.connect(self.path)) as db, db:

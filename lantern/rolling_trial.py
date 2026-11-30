@@ -22,7 +22,8 @@ _THREAD = "fixture-thread"
 _TOOL = {"name": "fixture_lookup", "description": "Look up the synthetic reading.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}}
 _SUMMARY = "Synthetic checkpoint, distinct from every original event."
-_WINDOW = MAX_OUTPUT_TOKENS + 7000
+# Keep the fixture small enough to exercise multiple real scrolls.
+_WINDOW = MAX_OUTPUT_TOKENS + 2350
 
 
 def _message(role, text):

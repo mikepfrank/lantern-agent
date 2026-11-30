@@ -5,6 +5,7 @@ from threading import Event, Lock
 
 from .attachments import MAX_IMAGE_BASE64, MAX_TURN_IMAGES
 from .rolling_history import DispatchSources
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
 from .transport import MAX_REQUEST_BYTES, ProtocolError
 
 
@@ -39,7 +40,8 @@ class NativeTrialHistory:
 
 class RollingArm:
     def __init__(self, *, history_source, mode, window_tokens, batch_size=1, image_tokens=2048,
-                 trusted_scaffold=(), previous_oldest=None, previous_newest=None, text_token_count=None):
+                 trusted_scaffold=(), previous_oldest=None, previous_newest=None, text_token_count=None,
+                 bytes_per_token=DEFAULT_BYTES_PER_TOKEN):
         self.history_source = history_source
         self.mode = mode
         self.window_tokens = window_tokens
@@ -47,6 +49,7 @@ class RollingArm:
         self.image_tokens = image_tokens
         self.trusted_scaffold = tuple(trusted_scaffold)
         self.text_token_count = text_token_count
+        self.bytes_per_token = bytes_per_token
         self.cursor = (previous_oldest, previous_newest)
         self._lock = Lock()
 
@@ -66,7 +69,8 @@ class RollingArm:
             wire, selection = prepare_rolling_request(
                 prepared, native_input, sealed, current, mode=self.mode, window_tokens=self.window_tokens,
                 batch_size=self.batch_size, image_tokens=self.image_tokens, trusted_scaffold=scaffold,
-                previous_oldest=oldest, previous_newest=newest, text_token_count=self.text_token_count, **wire_options)
+                previous_oldest=oldest, previous_newest=newest, text_token_count=self.text_token_count,
+                bytes_per_token=self.bytes_per_token, **wire_options)
             body = json.dumps(wire, allow_nan=False, separators=(",", ":")).encode()
             # The usual inbound cap covers short authenticated image references.
             # Preparing the wire body can expand up to four of them into PNGs.

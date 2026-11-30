@@ -118,6 +118,8 @@ class RoomShadowTests(unittest.TestCase):
         for step in result["steps"]:
             for arm in ARMS:
                 self.assertEqual(step["arms"][arm]["cache_read_tokens"], 75)
+                self.assertEqual(step["arms"][arm]["estimated_text_bytes_per_token"], 3)
+                self.assertGreater(step["arms"][arm]["prepared_input_tokens_estimate"], 0)
                 self.assertEqual(Decimal(step["arms"][arm]["settled_usd"]), Decimal("0.02"))
 
     def test_refused_review_and_wrong_cut_are_visible_without_spending(self):

@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from functools import partial
-import math
 import os
 
 from . import concerns
@@ -11,6 +10,7 @@ from .compaction_annotations import room_compaction_notices
 from .luna import Luna
 from .review_vendors import ReviewerVendors
 from .rolling_gateway import NativeTrialHistory, RollingArm
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
 from .room_trial_shadow import RoomTrialShadow
 from .rolling_shadow import _RESERVATION
 from .supervision import database, recent_messages, visible_context
@@ -49,7 +49,7 @@ class RoomPolicyTrial:
                                      notice_source=partial(room_compaction_notices, self.store.path))
         window = int(os.environ.get("LANTERN_TRIAL_WINDOW_TOKENS", "258400"))
         batch_size = int(os.environ.get("LANTERN_TRIAL_BATCH_SIZE", "4"))
-        bytes_per_token = float(os.environ.get("LANTERN_TRIAL_BYTES_PER_TOKEN", "1"))
+        bytes_per_token = float(os.environ.get("LANTERN_TRIAL_BYTES_PER_TOKEN", DEFAULT_BYTES_PER_TOKEN))
         if not (MAX_OUTPUT_TOKENS < window <= MODEL_CONTEXT_TOKENS and 1 <= batch_size <= 256
                 and 1 <= bytes_per_token <= 8):
             raise ValueError("Invalid context trial window, batch size or text sizing estimate.")
@@ -66,8 +66,7 @@ class RoomPolicyTrial:
                                                           cursor_db=self.cursor_db(selection))
             rolling = RollingArm(history_source=history, mode=policy, window_tokens=window,
                 batch_size=size, previous_oldest=oldest, previous_newest=newest,
-                text_token_count=lambda text: max(1, math.ceil(len(text.encode("utf-8", errors="backslashreplace"))
-                                                               / bytes_per_token)))
+                bytes_per_token=bytes_per_token)
         return TrialTurn(identity, history, rolling)
 
     def cursor_db(self, selection):

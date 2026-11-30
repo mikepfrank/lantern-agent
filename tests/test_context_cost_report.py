@@ -115,6 +115,17 @@ class ContextCostReportTests(unittest.TestCase):
         self.assertIsNone(by_group["compaction", "A"]["reported_to_estimated_ratio"])
         self.assertEqual(result["requests"]["input_estimate_calibration"]["paired_requests"], 5)
 
+    def test_changed_sizing_is_a_separate_trial_cohort_with_no_invented_legacy_factor(self):
+        for minute, factor in enumerate((None, 3, 3.2)):
+            receipt = self.receipt(1, DAY + f"T00:{minute:02}:00Z", "A", "0", 100, 0, mode="batched")
+            with closing(sqlite3.connect(self.ledger.path)) as db, db:
+                db.execute("""UPDATE request_context SET trial_scope='trial', trial_mode='pinned',
+                              oldest_ref='a', estimated_text_bytes_per_token=? WHERE request_id=?""", (factor, receipt))
+        report = context_cost_report(self.state, DAY, DAY, calls=True)
+        self.assertEqual([(r["estimated_text_bytes_per_token"], r["admitted_requests"]) for r in report["room_trial_requests"]],
+                         [(None, 1), (3, 1), (3.2, 1)])
+        self.assertTrue(all(r["oldest_changed"] is None for r in report["calls"]))
+
     def test_first_normal_dispatch_requires_a_completed_usable_compaction(self):
         def attempt(time, **kwargs):
             return self.receipt(1, DAY + "T00:" + time + "Z", "A", "0", 25, 10, **kwargs)
