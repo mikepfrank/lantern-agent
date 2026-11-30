@@ -62,11 +62,11 @@ class RoomPolicyTrial:
         rolling = None
         if policy in ("max_fit", "batched"):
             size = batch_size if policy == "batched" else 1
-            oldest, newest = ledger.latest_rolling_cursor(thread, policy, size, selection.scope,
-                                                          cursor_db=self.cursor_db(selection))
+            oldest, newest, refill = ledger.shared_rolling_state(thread, policy, size, selection.scope,
+                                                                 cursor_db=self.cursor_db(selection))
             rolling = RollingArm(history_source=history, mode=policy, window_tokens=window,
                 batch_size=size, previous_oldest=oldest, previous_newest=newest,
-                bytes_per_token=bytes_per_token)
+                bytes_per_token=bytes_per_token, refill=refill)
         return TrialTurn(identity, history, rolling)
 
     def cursor_db(self, selection):

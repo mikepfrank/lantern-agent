@@ -280,11 +280,11 @@ class RoomTrialShadow:
                 receipt = reserve(wire)
             else:
                 batch = self.batch if arm == "batched" else 1
-                oldest, newest = ledger.latest_rolling_cursor(step.thread, arm, batch, step.trial,
-                                                              cursor_db=folder / 'rolling-cursors.sqlite')
+                oldest, newest, refill = ledger.shared_rolling_state(step.thread, arm, batch, step.trial,
+                                                                     cursor_db=folder / 'rolling-cursors.sqlite')
                 rolling = RollingArm(history_source=lambda: step.snapshot, mode=arm, window_tokens=self.window,
                                      batch_size=batch, previous_oldest=oldest, previous_newest=newest,
-                                     bytes_per_token=self.bytes_per_token)
+                                     bytes_per_token=self.bytes_per_token, refill=refill)
                 wire, body, receipt = rolling.admit(identity.prepare(step.prepared), step.native_input,
                                                     reserve=reserve, **step.wire_options)
             _mark(folder, step.seq, (arm,), "admitted", receipt)

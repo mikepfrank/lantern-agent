@@ -82,6 +82,28 @@ class RollingWindowTests(unittest.TestCase):
         self.assertEqual(select(groups, 9, "batched", batch_size=30, previous_oldest="0").units,
                          tuple(groups[-2:]))
 
+    def test_refill_starts_mid_turn_then_keeps_that_opening_until_a_four_turn_scroll(self):
+        groups = [message_group("a/1", 20, "a"), message_group("a/2", 2, "a")]
+        groups.extend(message_group(k, 2) for k in "bcdefgh")
+        options = {"mode": "batched", "batch_size": 4}
+        refilled = select(groups[:-2], 15, previous_oldest="e", refill=True, **options)
+        self.assertEqual(refilled.units, select(groups[:-2], 15).units)
+        self.assertEqual(refilled.oldest_key, "a/2")
+        self.assertEqual(refilled.evicted_items, 0)
+
+        extended = select(groups[:-1], 15, previous_oldest=refilled.oldest_key, **options)
+        self.assertEqual(extended.units, (*refilled.units, groups[-2]))
+        scrolled = select(groups, 15, previous_oldest=extended.oldest_key, **options)
+        self.assertEqual(scrolled.oldest_key, "e")
+        self.assertEqual(scrolled.evicted_items, 4)  # partial a, then b, c and d
+
+    def test_refill_preserves_required_turn_and_rejects_other_policies(self):
+        same_turn = [message_group("prompt", 6, "running"), message_group("reply", 6, "running")]
+        with self.assertRaisesRegex(RollingCapacityError, "required history"):
+            select(same_turn, 10, "batched", refill=True)
+        with self.assertRaisesRegex(RollingWindowError, "batched"):
+            select(same_turn, 12, "max_fit", refill=True)
+
     def test_equal_turns_keep_an_append_only_prefix_on_k_minus_one_requests(self):
         groups = [message_group(str(i), 10) for i in range(16)]
         current = select(groups[:4], 40, "batched", batch_size=3)

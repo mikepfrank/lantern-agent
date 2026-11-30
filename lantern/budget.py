@@ -168,21 +168,49 @@ class Budget:
         db.execute("""CREATE TABLE IF NOT EXISTS trial.cursors (
             scope TEXT, thread TEXT, policy TEXT, batch INTEGER, oldest TEXT, newest TEXT,
             PRIMARY KEY(scope, thread, policy, batch))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS trial.refills (
+            scope TEXT, thread TEXT, policy TEXT, batch INTEGER, expected_oldest TEXT NOT NULL,
+            expected_newest TEXT NOT NULL, receipt_id TEXT, PRIMARY KEY(scope, thread, policy, batch))""")
 
     @staticmethod
-    def _shared_cursor(db, key):
-        row = db.execute("SELECT oldest,newest FROM trial.cursors WHERE scope=? AND thread=? AND policy=? AND batch=?",
-                         key).fetchone()
-        return row if row else (None, None)
+    def _shared_rolling_state(db, key):
+        row = db.execute("""SELECT c.oldest,c.newest,r.scope IS NOT NULL AND r.receipt_id IS NULL
+                            FROM trial.cursors c LEFT JOIN trial.refills r USING (scope,thread,policy,batch)
+                            WHERE c.scope=? AND c.thread=? AND c.policy=? AND c.batch=?""", key).fetchone()
+        return (row[0], row[1], bool(row[2])) if row else (None, None, False)
+
+    def shared_rolling_state(self, thread, mode, batch_size, trial_scope, *, cursor_db):
+        if not trial_scope:
+            raise ValueError("Shared rolling cursors require a trial scope.")
+        with closing(sqlite3.connect(self.path)) as db:
+            self._attach_cursor(db, cursor_db)
+            return self._shared_rolling_state(db, (trial_scope, thread, mode, batch_size))
 
     def latest_rolling_cursor(self, thread, mode, batch_size, trial_scope=None, *, cursor_db=None):
+        if cursor_db is not None:
+            return self.shared_rolling_state(thread, mode, batch_size, trial_scope, cursor_db=cursor_db)[:2]
         with closing(sqlite3.connect(self.path)) as db:
-            if cursor_db is not None:
-                if not trial_scope:
-                    raise ValueError("Shared rolling cursors require a trial scope.")
-                self._attach_cursor(db, cursor_db)
-                return self._shared_cursor(db, (trial_scope, thread, mode, batch_size))
             return self._rolling_cursor(db, thread, mode, batch_size, trial_scope)
+
+    def request_rolling_refill(self, thread, batch_size, trial_scope, *, cursor_db, expected_oldest, expected_newest):
+        """Arm the next batched admission for this exact window, or acknowledge an earlier identical request."""
+        if (not all(isinstance(v, str) and v for v in (thread, trial_scope, expected_oldest, expected_newest))
+                or type(batch_size) is not int or not 1 <= batch_size <= 256):
+            raise ValueError("A refill needs the trial scope, thread, batch size and both recorded cursor references.")
+        key = (trial_scope, thread, "batched", batch_size)
+        expected = (expected_oldest, expected_newest)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self._attach_cursor(db, cursor_db)
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("""SELECT expected_oldest,expected_newest,receipt_id FROM trial.refills
+                                  WHERE scope=? AND thread=? AND policy=? AND batch=?""", key).fetchone()
+            if prior and prior[:2] == expected:
+                return {"status": "applied" if prior[2] else "pending", "receipt_id": prior[2]}
+            oldest, newest, pending = self._shared_rolling_state(db, key)
+            if pending or (oldest, newest) != expected:
+                raise StaleRollingCursor("The batched window changed before the refill request; inspect its current cursor.")
+            db.execute("INSERT OR REPLACE INTO trial.refills VALUES (?,?,?,?,?,?,NULL)", (*key, *expected))
+        return {"status": "armed", "receipt_id": None}
 
     def needs_carrier_check(self, thread):
         """A pinned rolling receipt measures its selected input, not the native resident history."""
@@ -222,9 +250,13 @@ class Budget:
                 key = (trial_scope, thread, context["mode"], context["batch_size"])
             db.execute("BEGIN IMMEDIATE")
             if rolling_context is not None:
-                prior = (self._shared_cursor(db, key) if shared_cursor else
-                         self._rolling_cursor(db, thread, context["mode"], context["batch_size"], trial_scope))
-                if prior != (rolling_context["previous_oldest"], rolling_context["previous_newest"]):
+                if shared_cursor:
+                    oldest, newest, refill = self._shared_rolling_state(db, key)
+                else:
+                    oldest, newest = self._rolling_cursor(db, thread, context["mode"], context["batch_size"], trial_scope)
+                    refill = False
+                if ((oldest, newest) != (rolling_context["previous_oldest"], rolling_context["previous_newest"])
+                        or rolling_context.get("refill", False) is not refill):
                     raise StaleRollingCursor("The trial cursor changed before admission; reload the last recorded window.")
                 if shared_cursor:
                     db.execute("INSERT OR REPLACE INTO trial.cursors VALUES (?,?,?,?,?,?)",
@@ -238,6 +270,9 @@ class Budget:
             if used + self.reservation > units(DAILY_USD):
                 raise BudgetUnavailable(day)
             request_id = uuid4().hex
+            if shared_cursor and refill:
+                db.execute("""UPDATE trial.refills SET receipt_id=?
+                              WHERE scope=? AND thread=? AND policy=? AND batch=?""", (request_id, *key))
             db.execute("INSERT INTO requests VALUES (?, ?, ?, NULL)", (request_id, day, self.reservation))
             db.execute("""INSERT INTO request_details(id,at,thread,batch_id,trigger,status)
                 VALUES (?,?,?,?,?,'pending')""", (request_id, now.isoformat(), thread, batch_id, trigger))

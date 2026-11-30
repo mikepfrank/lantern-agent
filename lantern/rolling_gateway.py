@@ -41,7 +41,7 @@ class NativeTrialHistory:
 class RollingArm:
     def __init__(self, *, history_source, mode, window_tokens, batch_size=1, image_tokens=2048,
                  trusted_scaffold=(), previous_oldest=None, previous_newest=None, text_token_count=None,
-                 bytes_per_token=DEFAULT_BYTES_PER_TOKEN):
+                 bytes_per_token=DEFAULT_BYTES_PER_TOKEN, refill=False):
         self.history_source = history_source
         self.mode = mode
         self.window_tokens = window_tokens
@@ -51,6 +51,7 @@ class RollingArm:
         self.text_token_count = text_token_count
         self.bytes_per_token = bytes_per_token
         self.cursor = (previous_oldest, previous_newest)
+        self.refill = refill
         self._lock = Lock()
 
     def admit(self, prepared, native_input, *, reserve, **wire_options):
@@ -70,14 +71,15 @@ class RollingArm:
                 prepared, native_input, sealed, current, mode=self.mode, window_tokens=self.window_tokens,
                 batch_size=self.batch_size, image_tokens=self.image_tokens, trusted_scaffold=scaffold,
                 previous_oldest=oldest, previous_newest=newest, text_token_count=self.text_token_count,
-                bytes_per_token=self.bytes_per_token, **wire_options)
+                bytes_per_token=self.bytes_per_token, refill=self.refill, **wire_options)
             body = json.dumps(wire, allow_nan=False, separators=(",", ":")).encode()
             # The usual inbound cap covers short authenticated image references.
             # Preparing the wire body can expand up to four of them into PNGs.
             if len(body) > MAX_REQUEST_BYTES + MAX_TURN_IMAGES * MAX_IMAGE_BASE64:
                 raise ProtocolError("The prepared rolling request exceeds the gateway byte limit.")
             next_cursor = (selection["oldest_ref"], selection["newest_ref"])
-            selection = {**selection, "previous_oldest": oldest, "previous_newest": newest}
+            selection = {**selection, "previous_oldest": oldest, "previous_newest": newest, "refill": self.refill}
             reservation = reserve(wire, rolling_context=selection)
             self.cursor = next_cursor
+            self.refill = False
             return wire, body, reservation

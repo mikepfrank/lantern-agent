@@ -1,9 +1,11 @@
 import hashlib
 import json
 import unittest
+from unittest.mock import Mock
 
 from lantern.attachments import SIGNATURE
 from lantern.image_ref import image_reference
+from lantern.rolling_gateway import RollingArm
 from lantern.rolling_history import RawTurn
 from lantern.rolling_request import SCROLL_NOTICE, prepare_rolling_request
 from lantern.transport import ProtocolError
@@ -80,6 +82,39 @@ class RollingRequestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cutoff"):
             self.prepare(active=active, native=self.scaffold + [*self.active.items, call,
                                                                 {**result, "output": "Altered result."}])
+
+    def test_refill_retries_after_reservation_failure_and_restores_an_intact_tool_exchange(self):
+        call = {"type": "function_call", "call_id": "call-test", "name": "test", "arguments": "{}"}
+        result = {"type": "function_call_output", "call_id": "call-test", "output": "Original result."}
+        old = RawTurn("a", (message("user", "x" * 60000), call, result))
+        prior = ("b/1", "b/1")
+        arm = RollingArm(history_source=lambda: ([old], self.active), mode="batched", window_tokens=16384,
+                         batch_size=4, trusted_scaffold=self.scaffold, previous_oldest=prior[0],
+                         previous_newest=prior[1], refill=True)
+        native = [*self.scaffold, *self.active.items]
+        reserve = Mock(side_effect=[ValueError("reservation unavailable"), "first", "second"])
+
+        with self.assertRaisesRegex(ValueError, "reservation unavailable"):
+            arm.admit(self.prepared, native, reserve=reserve)
+        self.assertEqual(arm.cursor, prior)
+        wire, _, _ = arm.admit(self.prepared, native, reserve=reserve)
+        self.assertEqual(wire["input"][:3], [*self.scaffold, call, result])
+        self.assertNotIn(SCROLL_NOTICE, wire["input"][-2]["content"][0]["text"])
+        self.assertEqual(arm.cursor, ("a/2", "b/1"))
+        arm.admit(self.prepared, native, reserve=reserve)
+        retries = [invocation.kwargs["rolling_context"] for invocation in reserve.call_args_list]
+        self.assertEqual([row["refill"] for row in retries], [True, True, False])
+        self.assertEqual([row["previous_oldest"] for row in retries], ["b/1", "b/1", "a/2"])
+        self.assertEqual([row["oldest_ref"] for row in retries], ["a/2"] * 3)
+        self.assertEqual([row["evicted_items"] for row in retries], [0, 0, 0])
+
+        # A small result still belongs to its call when the call itself cannot fit.
+        oversized = {**call, "arguments": json.dumps({"text": "x" * 60000})}
+        wire, metadata = self.prepare(sealed=[RawTurn("a", (old.items[0], oversized, result))],
+                                      mode="batched", refill=True, previous_oldest=prior[0],
+                                      previous_newest=prior[1])
+        self.assertEqual(metadata["oldest_ref"], prior[0])
+        self.assertNotIn(result, wire["input"])
 
     def test_notices_keep_their_positions_and_do_not_break_tool_exchanges(self):
         live = "Service (room:41): Context compaction completed."

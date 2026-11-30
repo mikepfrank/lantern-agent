@@ -88,22 +88,25 @@ def group_turn(turn_key, entries):
 
 
 def select_window(units, *, mode, window_tokens, output_reserve, pinned_tokens,
-                  previous_oldest=None, batch_size=1, required_key=None):
+                  previous_oldest=None, batch_size=1, required_key=None, refill=False):
     """Keep a contiguous suffix of complete groups produced by group_turn.
 
     Pinned tokens include instructions, schemas, framing and other fixed
     inputs. The window and output reserve are in the same tokenizer's units.
     When costs are estimated, maximum fit is relative to those estimates.
     The newest group, and any suffix from an earlier required_key, must fit.
-    Batched mode retains whole turns, including the running turn. After its
-    initial fit it advances the saved opening by multiples of batch_size
-    turns only under pressure. It stops before dropping required groups.
+    Batched mode normally opens on a turn boundary. A one-time refill can
+    retain the tail of an older turn. That opening then stays fixed until
+    pressure advances it by a batch of turns, counting the partial turn as
+    the first. The required turn always stays whole.
     The caller persists oldest_key per thread and mode. Evictions count
     groups and individual items removed since that cursor and are unknown
     on the first selection.
     """
     if mode not in ("max_fit", "batched"):
         raise RollingWindowError("Choose max_fit or batched rolling context.")
+    if refill and mode != "batched":
+        raise RollingWindowError("Only batched rolling context accepts a refill.")
     if type(window_tokens) is not int or window_tokens <= 0:
         raise RollingWindowError("A positive context-window token limit is required.")
     if type(output_reserve) is not int or output_reserve <= 0:
@@ -149,22 +152,21 @@ def select_window(units, *, mode, window_tokens, output_reserve, pinned_tokens,
         start -= 1
         retained_tokens += units[start].tokens
     if mode == "batched":
-        # Round the minimum cut up to a turn boundary. Group indices and
-        # turn indices differ when a turn includes steers or tool exchanges.
-        earliest_turn = bisect_left(turn_starts, start)
         required_turn = bisect_right(turn_starts, required) - 1
         required = turn_starts[required_turn]
-        if previous is not None:
-            prior_turn = bisect_left(turn_starts, previous)
-            if prior_turn == len(turn_starts) or turn_starts[prior_turn] != previous:
-                raise RollingWindowError("The saved batched cursor must identify the first group of a turn.")
-            if prior_turn > required_turn:
-                raise RollingWindowError("The required group precedes the saved batched cursor.")
-            if earliest_turn <= required_turn:
-                needed = max(0, earliest_turn - prior_turn)
-                steps = (needed + batch_size - 1) // batch_size
-                earliest_turn = min(prior_turn + steps * batch_size, required_turn)
-        start = turn_starts[earliest_turn] if earliest_turn < len(turn_starts) else len(units)
+        if previous is not None and previous > required:
+            raise RollingWindowError("The saved batched cursor must precede or identify the first group of the required turn.")
+        if not refill and start <= required:
+            if previous is not None and start <= previous:
+                start = previous
+            else:
+                earliest_turn = bisect_left(turn_starts, start)
+                if previous is not None:
+                    prior_turn = bisect_right(turn_starts, previous) - 1
+                    needed = earliest_turn - prior_turn
+                    steps = (needed + batch_size - 1) // batch_size
+                    earliest_turn = min(prior_turn + steps * batch_size, required_turn)
+                start = turn_starts[earliest_turn]
     if start > required:
         needed = sum(unit.tokens for unit in units[required:])
         raise RollingCapacityError(

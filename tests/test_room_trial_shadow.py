@@ -185,6 +185,44 @@ class RoomShadowTests(unittest.TestCase):
         self.room.reserve(wire, rolling_context=advanced, **options)
         self.assertEqual(latest(), ('b', 'c'))
 
+    def test_scoped_refill_consumed_only_by_one_paid_batched_request(self):
+        cursor = self.root / 'shared.sqlite'
+        hidden = Budget(self.root / 'hidden.sqlite', Decimal('10'))
+        wire = self.make()['prepared']
+        options = dict(thread='r', batch_id=1, trial_scope=self.scope, trial_mode='parallel', cursor_db=cursor)
+        ctx = {'mode': 'batched', 'batch_size': 3, 'native_context_window': 258400,
+               'prepared_input_tokens_estimate': 100, 'oldest_ref': 'b', 'newest_ref': 'd',
+               'previous_oldest': None, 'previous_newest': None, 'evicted_items': 0}
+        before = hidden.reserve(wire, rolling_context=ctx, **options)
+        target = dict(cursor_db=cursor, expected_oldest='b', expected_newest='d')
+        with self.assertRaisesRegex(ValueError, 'window changed'):
+            self.room.request_rolling_refill('r', 3, self.scope, **{**target, 'expected_oldest': 'a'})
+        self.assertEqual(self.room.request_rolling_refill('r', 3, self.scope, **target)['status'], 'armed')
+        self.assertEqual(hidden.request_rolling_refill('r', 3, self.scope, **target)['status'], 'pending')
+        self.assertEqual(hidden.shared_rolling_state('r', 'batched', 3, self.scope, cursor_db=cursor), ('b', 'd', True))
+        for thread, policy, batch, scope in (('s', 'batched', 3, self.scope), ('r', 'batched', 3, 'another'),
+                                             ('r', 'batched', 4, self.scope), ('r', 'max_fit', 1, self.scope)):
+            self.assertEqual(hidden.shared_rolling_state(thread, policy, batch, scope, cursor_db=cursor),
+                             (None, None, False))
+        next_window = {**ctx, 'previous_oldest': 'b', 'previous_newest': 'd'}
+        with self.assertRaisesRegex(ValueError, 'cursor changed'):
+            self.room.reserve(wire, rolling_context=next_window, **options)
+        refill = {**next_window, 'refill': True, 'oldest_ref': 'a'}
+        with self.assertRaisesRegex(ValueError, 'budget'):
+            hidden.reserve(wire, rolling_context=refill, **options)
+        self.assertEqual(hidden.shared_rolling_state('r', 'batched', 3, self.scope, cursor_db=cursor), ('b', 'd', True))
+        receipt = self.room.reserve(wire, rolling_context=refill, **options)
+        self.assertEqual(hidden.request_rolling_refill('r', 3, self.scope, **target),
+                         {'status': 'applied', 'receipt_id': receipt})
+        self.assertEqual(hidden.shared_rolling_state('r', 'batched', 3, self.scope, cursor_db=cursor), ('a', 'd', False))
+        followup = {**refill, 'previous_oldest': 'a'}
+        with self.assertRaisesRegex(ValueError, 'cursor changed'):
+            self.room.reserve(wire, rolling_context=followup, **options)
+        self.room.reserve(wire, rolling_context={**followup, 'refill': False}, **options)
+        with closing(sqlite3.connect(hidden.path)) as db:
+            self.assertEqual(db.execute("SELECT request_id,oldest_ref,newest_ref FROM request_context").fetchall(),
+                             [(before, 'b', 'd')])
+
     def test_lost_stream_retains_hold_and_billed_rejected_call_settles(self):
         @contextmanager
         def failing(body, _headers):

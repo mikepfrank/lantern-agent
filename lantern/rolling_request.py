@@ -58,7 +58,7 @@ def _with_compaction_notices(groups, notices_after, image_tokens, sizer):
 
 def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, window_tokens,
                             batch_size=1, image_tokens=2048, previous_oldest=None,
-                            previous_newest=None, trusted_scaffold=(), reviewed_calls=None,
+                            previous_newest=None, refill=False, trusted_scaffold=(), reviewed_calls=None,
                             image_loader=None, page_image_loader=None, image_by_digest=None,
                             offered_tools=(), text_token_count=None, bytes_per_token=DEFAULT_BYTES_PER_TOKEN):
     """Return (wire request, content-free measurement) for one verified dispatch.
@@ -131,7 +131,7 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
                              output_reserve=prepared["max_output_tokens"],
                              pinned_tokens=pinned + sizer.item_cost(host_item, image_tokens),
                              previous_oldest=previous_oldest, batch_size=batch_size,
-                             required_key=f"{current.key}/1")
+                             required_key=f"{current.key}/1", refill=refill)
 
     selection = select(host)
     moved = positions[selection.oldest_key] > positions.get(previous_oldest, 0)
