@@ -1,11 +1,17 @@
 """Read original conversation items from Lantern's native rollout for rolling trials."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 import os
 from pathlib import Path
 
 from .codex_session import BASE_INSTRUCTIONS
 from .history_calls import MAX_LINE, _record
+
+
+# The production thread was created with the base shipped in 515ce88.
+# On resume the native runtime receives today's base from run_turn.
+_ROOM_BASE_515CE88 = "8408a95c652c14deee9f7186c7c202ee505febd71ae41cdcf6ae88457b6ea403"
 
 
 @dataclass(frozen=True)
@@ -120,7 +126,9 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
             raise ValueError("Native history belongs to a different thread.")
         if persona is not None:
             base = record["payload"].get("base_instructions")
-            if not isinstance(base, dict) or base.get("text") != BASE_INSTRUCTIONS:
+            saved = base.get("text") if isinstance(base, dict) else None
+            if (not isinstance(saved, str) or (saved != BASE_INSTRUCTIONS
+                    and sha256(saved.encode("utf-8")).hexdigest() != _ROOM_BASE_515CE88)):
                 raise ValueError("Native trial base instructions do not match the harness.")
             scaffold.append({"type": "message", "role": "developer",
                              "content": [{"type": "input_text", "text": BASE_INSTRUCTIONS}]})

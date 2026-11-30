@@ -8,6 +8,25 @@ from lantern.codex_session import BASE_INSTRUCTIONS
 from lantern.rolling_history import iter_rollout_turns, read_dispatch_history, read_dispatch_sources
 
 
+# Exact thread-creation text from the release used by the long-lived room.
+ROOM_BASE_515CE88 = (
+    "You are Lantern, an agent in a conversation with your operator. "
+    "Your persona follows in the developer instructions. Use the tools registered for this turn. "
+    "GPT-6 Luna screens each proposed tool call and periodically reviews your conversation. "
+    "Give a brief public rationale for the exact action. Claude 3 Opus decides flagged cases. "
+    "Use consult_opus when available to ask for guidance. Its research field records any "
+    "lookups Opus actually made in Wikipedia or Crossref. Each decision applies only to the "
+    "action reviewed. If held or denied, explain the outcome and respect the decision. "
+    "Codex saves this conversation for resumption. Use workspace_write for persistent "
+    "notes and source files when that tool is registered. Only report an external action "
+    "as complete when a tool has confirmed it. Use the supplied chess tool "
+    "when the operator requests an engine analysis, then interpret its actual result. "
+    "When message_operator is available, use it for a useful interim update. "
+    "The operator can add a message while you work. Take it into account when it arrives. "
+    "Give the operator a final answer in ordinary text."
+)
+
+
 def line(kind, payload):
     return (json.dumps({"type": kind, "payload": payload}) + "\n").encode()
 
@@ -165,6 +184,15 @@ class RawHistoryTests(unittest.TestCase):
         self.assertNotIn("internal_chat_message_metadata_passthrough", src.trusted_scaffold[1])
         with self.assertRaisesRegex(ValueError, "persona"):
             read_dispatch_sources(self.path, "fixture", "t1", persona="Different persona")
+        old = line("session_meta", {"id": "fixture", "base_instructions": {"text": ROOM_BASE_515CE88}})
+        store(old, meta)
+        resumed = read_dispatch_sources(self.path, "fixture", "t1", persona="Trial persona.")
+        self.assertEqual(resumed.trusted_scaffold, src.trusted_scaffold)
+        altered = line("session_meta", {"id": "fixture", "base_instructions": {"text": ROOM_BASE_515CE88 + " "}})
+        store(altered, meta)
+        with self.assertRaisesRegex(ValueError, "base instructions"):
+            read_dispatch_sources(self.path, "fixture", "t1", persona="Trial persona.")
+        store(first, meta)
         question = item("message", role="user", content="Question")
         prefix = self.path.read_bytes()[:-len(question)]
         def refresh(provenance):

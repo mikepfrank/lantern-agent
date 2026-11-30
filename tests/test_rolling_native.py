@@ -10,13 +10,14 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from lantern.codex_session import needs_native_restore, run_turn
+from lantern.codex_session import BASE_INSTRUCTIONS, needs_native_restore, run_turn
 from lantern.rolling_gateway import NativeTrialHistory, RollingArm
 from lantern.rolling_history import iter_rollout_turns
 from lantern.thread_upgrade import _room_rollout
 from lantern.transport import MODEL, OpenRouterGateway, _prepare
 from lantern.trial_identity import TrialIdentity
 from test_codex_smoke import reply
+from test_rolling_history import ROOM_BASE_515CE88
 
 
 @unittest.skipUnless(os.environ.get("LANTERN_TEST_CODEX") == "1", "requires native Codex")
@@ -132,7 +133,10 @@ class RollingNativeTests(unittest.TestCase):
                 (home / "config.toml").write_text(f"model_auto_compact_token_limit = {threshold}\n", encoding="utf-8")
                 bound = NativeTrialHistory(home, persona)
                 arm = RollingArm(history_source=bound, mode="max_fit", window_tokens=100000) if turn == 2 else None
-                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=reserve, settle=lambda *_: None,
+                # Start the thread on its historical base; resume after the upgrade.
+                base = ROOM_BASE_515CE88 if turn == 0 else BASE_INSTRUCTIONS
+                with patch("lantern.codex_session.BASE_INSTRUCTIONS", base), OpenRouterGateway(
+                        "fixture", route="fastest", tools=[tool], reserve=reserve, settle=lambda *_: None,
                         observe=lambda *_: None, unregistered=lambda *_: None, resuming=tid is not None,
                         trial_rolling=arm, open_upstream=provider) as gate:
                     result = asyncio.run(run_turn(
@@ -152,6 +156,7 @@ class RollingNativeTests(unittest.TestCase):
             encoded = json.dumps(req["input"])
             self.assertIn(original, encoded)
             self.assertIn(persona, encoded)
+            self.assertEqual(req["input"][0]["content"][0]["text"], BASE_INSTRUCTIONS)
             self.assertIn("Collect test measurement 2.", encoded)
             self.assertNotIn(summary, encoded)
             self.assertNotIn("internal_chat_message_metadata_passthrough", encoded)
