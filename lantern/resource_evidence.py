@@ -18,6 +18,7 @@ _MAX_LOOKUPS = 6
 _MAX_RECORDS = 3
 _MAX_RECEIPTS = 3
 _PATH = re.compile(r"""(?<![\w./-])/work/(?:repos|imports)/[^\s'"`;,|&()<>\[\]{}]+""")
+_CHECKOUT_PARENT = re.compile(r"/work/repos/[a-zA-Z0-9-]{1,39}(?:/[\w-][\w.-]{0,99})?/?", re.ASCII)
 _TYPED = re.compile(r"(?i)\b(repository|repo|clone|file)(?:[-_ ]+(?:clone|import))?[-_ ]+grant\s*[:# ]\s*#?([1-9]\d{0,18})\b")
 _SLUG = re.compile(r"(?<![\w./-])(?:https://github\.com/)?([\w-]{1,39}/[\w.-]{1,100})(?![\w.-])", re.ASCII | re.I)
 _REV = re.compile(r"(?:\s*@\s*|\s+at\s+(?:commit\s+)?)([0-9a-f]{7,40})(?![\w])", re.I)
@@ -196,7 +197,13 @@ def resource_evidence(state: Path, *sources, tool=None):
                 truncated = True
                 break
             if kind == "unresolved_path":
-                lookups.append({"kind": kind, "selector": value, "status": "unavailable", "records": []})
+                item = {"kind": kind, "selector": value, "status": "unavailable", "records": []}
+                if _CHECKOUT_PARENT.fullmatch(value):
+                    item.update(status="checkout_required", guidance=(
+                        "This path does not identify a single checkout. Narrow the command to the "
+                        "delivered repository and revision. No grant lookup was made for this path."
+                    ))
+                lookups.append(item)
                 continue
             ledger = kind.split("_", 1)[0]
             try:
