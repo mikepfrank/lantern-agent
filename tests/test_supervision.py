@@ -130,7 +130,7 @@ class ReviewTests(unittest.TestCase):
     def test_workspace_read_character_offset_error_reaches_model_and_replays(self):
         gate = self.session(tool_names={"workspace_read"})
         gate.observe(self.payload)
-        files = self.state / "files"
+        files = self.state.resolve(strict=True) / "files"
         files.mkdir()
         (files / "journal").write_bytes("é🕯\r\nX".encode("utf-8"))
         self.execute.side_effect = lambda name, args: workspace_tool(files, name, args)
