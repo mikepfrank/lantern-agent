@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from lantern.codex_session import BASE_INSTRUCTIONS
+from lantern.compaction_annotations import CompactionNotice
 from lantern.rolling_history import iter_rollout_turns, read_dispatch_history, read_dispatch_sources
 
 
@@ -163,6 +164,36 @@ class RawHistoryTests(unittest.TestCase):
                               + line("compacted", {"compaction_response_id": "other"}) + tail)
         with self.assertRaisesRegex(ValueError, "Cannot isolate"):
             read_dispatch_history(self.path, "fixture", "t1")
+
+    def test_room_notices_follow_original_boundaries_across_empty_checkpoint_turns(self):
+        at = "2026-11-27T18:20:51.000000+00:00"
+        backfill = CompactionNotice(at, "annotation:17", "Historical annotation", "Recorded later.",
+                                    checkpoint_key="time:" + at)
+        live = CompactionNotice(at, "room:1042", "Service", "Compaction completed.", item_id="rpc-2")
+        missing = CompactionNotice(at, "room:1200", "Service", "Later compaction.", item_id="rpc-later")
+        head = line("session_meta", {"id": "fixture", "base_instructions": {"text": BASE_INSTRUCTIONS}})
+        persona = item("message", role="developer", id="instructions", content=[{"type": "input_text", "text": "P"}],
+                       internal_chat_message_metadata_passthrough={
+                           "content_item_kinds": ["generic.developer_instructions"],
+                           "content_item_metadata": [{"provenance": {"type": "developer_instructions"}}]})
+        checkpoint = json.dumps({"type": "compacted", "timestamp": "2026-11-27T18:20:51Z",
+                                 "payload": {"replacement_history": ["never emitted"]}}).encode() + b"\n"
+        completed = event("item_completed", "t2", item={"type": "ContextCompaction", "id": "rpc-2"})
+        # A standalone restoration checkpoint reports completion before it
+        # seals the summary and leaves no raw items of its own.
+        self.path.write_bytes(head + self.first + self.result + checkpoint + checkpoint
+            + item("message", role="assistant", content="First reply.") + event("task_complete", "t1")
+            + event("task_started", "t2") + item("message", role="assistant", content="Summary.")
+            + line("token_usage_record", {"thread_id": "fixture", "turn_id": "t2", "response_id": "summary"})
+            + completed + line("compacted", {"compaction_response_id": "summary"})
+            + completed + event("task_complete", "t2")
+            + event("task_started", "t3") + persona + item("message", role="user", content="Continue."))
+        evidence = read_dispatch_sources(self.path, "fixture", "t3", persona="P", notices=(backfill, live, missing))
+        prior, = evidence.sealed
+        self.assertEqual(prior.notices_after, {3: ("[Historical annotation, annotation:17] Recorded later.",)})
+        self.assertEqual(len(prior.items), 4)
+        self.assertEqual(evidence.current.notices_after, {0: ("[Service, room:1042] Compaction completed.",)})
+        self.assertEqual(len(evidence.current.items), 1)
 
     def test_native_scaffolding_comes_from_verified_header_and_recorded_persona(self):
         first = line("session_meta", {"id": "fixture", "base_instructions": {"text": BASE_INSTRUCTIONS}})

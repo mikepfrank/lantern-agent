@@ -1,5 +1,7 @@
 """Prepare summary-free Responses requests for an isolated rolling-context trial."""
 
+from dataclasses import replace
+
 from .context_measurement import _canonical_bytes, _text_shape, measure_context
 from .rolling_window import RollingWindowError, group_turn, select_window
 from .transport import _prepare_input, _with_request_context
@@ -46,6 +48,31 @@ def _item_cost(item, image_tokens, text_token_count):
     # the provider tokenizer. Budget full opaque content and the larger of the
     # operator's pixel allowance and the gateway's short archived-image label.
     return _text_cost(shaped, text_token_count) + images * max(image_tokens, 256) + 1
+
+
+def _with_compaction_notices(groups, notices_after, image_tokens, text_token_count):
+    """Keep a room notice with the original group containing its historical position."""
+    if not notices_after:
+        yield from groups
+        return
+    markers = {
+        offset: tuple({"type": "message", "role": "developer",
+                       "content": [{"type": "input_text", "text": text}]} for text in texts)
+        for offset, texts in notices_after.items()
+    }
+    start = 0
+    for group in groups:
+        end = start + len(group.items)
+        before = markers.get(0, ()) if start == 0 else ()
+        # A group can contain several parallel tool calls and their results.
+        # Place intervening notices after the last result, in their original order.
+        after = tuple(marker for offset in range(start + 1, end + 1)
+                      for marker in markers.get(offset, ()))
+        if before or after:
+            cost = sum(_item_cost(item, image_tokens, text_token_count) for item in before + after)
+            group = replace(group, items=before + group.items + after, tokens=group.tokens + cost)
+        yield group
+        start = end
 
 
 def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, window_tokens,
@@ -106,7 +133,8 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
             ref = f"{turn.key}/{index}"
             positions[ref] = len(positions)
             entries.append((ref, item, _item_cost(item, image_tokens, text_token_count)))
-        units.extend(group_turn(turn.key, entries))
+        groups = group_turn(turn.key, entries)
+        units.extend(_with_compaction_notices(groups, turn.notices_after, image_tokens, text_token_count))
     if previous_newest is not None:
         if (previous_newest not in positions or previous_oldest not in positions
                 or positions[previous_newest] < positions[previous_oldest]):

@@ -1,6 +1,7 @@
-"""Retrospective room annotations from the bound native rollout's saved checkpoints."""
+"""Live room compaction notices and retrospective annotations of saved checkpoints."""
 
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -15,6 +16,10 @@ ANNOTATIONS_SCHEMA = """CREATE TABLE IF NOT EXISTS compaction_annotations (
     id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, occurred_at TEXT NOT NULL,
     recorded_at TEXT NOT NULL, after_event_id INTEGER REFERENCES events(id),
     checkpoint_key TEXT NOT NULL, UNIQUE(thread_id, checkpoint_key))"""
+
+
+def live_compaction_text(occurred_at):
+    return f"Context compaction completed at {central_time(occurred_at)}."
 
 
 def annotation_text(occurred_at):
@@ -33,6 +38,52 @@ def _stamp(value):
 
 def _has_table(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+@dataclass(frozen=True)
+class CompactionNotice:
+    occurred_at: str
+    ref: str
+    label: str
+    text: str
+    checkpoint_key: str | None = None
+    item_id: str | None = None
+
+
+def room_compaction_notices(database_path, thread_id):
+    """Read completed notices from the bound room, without importing checkpoints or reading message prose."""
+    uri = Path(database_path).resolve().as_uri() + "?mode=ro"
+    timeline = []
+    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db:
+        db.execute("BEGIN")
+        room = db.execute("SELECT thread_id FROM room WHERE id=1").fetchone()
+        if not room or not thread_id or thread_id != room[0]:
+            return ()
+        if _has_table(db, "compaction_items"):
+            live = db.execute("""SELECT e.id,e.at,c.item_id FROM compaction_items c
+                JOIN events e ON e.id=c.event_id AND e.role='system' WHERE c.thread_id=?""", (thread_id,))
+            for event_id, at, item_id in live:
+                at = _stamp(at)
+                notice = CompactionNotice(at, f"room:{event_id}", "Service", live_compaction_text(at), item_id=item_id)
+                timeline.append((at, event_id, 0, notice))
+        if _has_table(db, "compaction_annotations"):
+            annotated = db.execute("""SELECT id,occurred_at,after_event_id,checkpoint_key
+                FROM compaction_annotations WHERE thread_id=?""", (thread_id,))
+            for annotation_id, at, anchor, key in annotated:
+                at = _stamp(at)
+                notice = CompactionNotice(at, f"annotation:{annotation_id}", "Historical annotation",
+                                          annotation_text(at), checkpoint_key=key)
+                timeline.append((at, anchor or 0, annotation_id, notice))
+    # The browser places annotations immediately after their anchor, in ID order for equal times.
+    timeline.sort(key=lambda entry: entry[:3])
+    return tuple(notice for _, _, _, notice in timeline)
+
+
+def checkpoint_key(payload, at):
+    # A checkpoint's durable window ID differs from the live RPC item ID.
+    # Older rollouts without a window ID can still identify the occurrence by time.
+    window = payload.get("window_id")
+    return "window:" + window if isinstance(window, str) and window else "time:" + _stamp(at)
 
 
 def _checkpoints(home, thread_id, before):
@@ -60,13 +111,7 @@ def _checkpoints(home, thread_id, before):
             payload = record.get("payload")
             if not isinstance(payload, dict):
                 raise ValueError("Malformed native compaction checkpoint.")
-            # A checkpoint's durable window ID is different from its live RPC item ID.
-            # Older rollouts without window IDs can still date a compaction.
-            window = payload.get("window_id")
-            if isinstance(window, str) and window:
-                key = "window:" + window
-            else:
-                key = "time:" + at
+            key = checkpoint_key(payload, at)
             if key in found and found[key] != at:
                 raise ValueError("One native compaction window has conflicting timestamps.")
             found[key] = at

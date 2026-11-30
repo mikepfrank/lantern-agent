@@ -1,11 +1,12 @@
 """Read original conversation items from Lantern's native rollout for rolling trials."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import os
 from pathlib import Path
 
 from .codex_session import BASE_INSTRUCTIONS
+from .compaction_annotations import checkpoint_key
 from .history_calls import MAX_LINE, _record
 
 
@@ -18,6 +19,9 @@ _ROOM_BASE_515CE88 = "8408a95c652c14deee9f7186c7c202ee505febd71ae41cdcf6ae88457b
 class RawTurn:
     key: str
     items: tuple[dict, ...]
+    # Room notices sit between originals. Keep them out of the native request
+    # authentication and out of event numbering used by saved rolling cursors.
+    notices_after: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -49,18 +53,19 @@ def read_dispatch_history(path: Path, thread_id: str, turn_id: str) -> tuple[tup
     return sources.sealed, sources.current
 
 
-def read_dispatch_sources(path: Path, thread_id: str, turn_id: str, *, persona: str) -> DispatchSources:
+def read_dispatch_sources(path: Path, thread_id: str, turn_id: str, *, persona: str, notices=()) -> DispatchSources:
     """Bind trial instructions and raw history to the same authenticated native snapshot."""
     if not isinstance(persona, str) or not persona:
         raise ValueError("The configured trial persona is required.")
-    return _read_dispatch(path, thread_id, turn_id, persona)
+    return _read_dispatch(path, thread_id, turn_id, persona, notices)
 
 
-def _read_dispatch(path, thread_id, turn_id, persona=None):
+def _read_dispatch(path, thread_id, turn_id, persona=None, notices=()):
     if not isinstance(turn_id, str) or not turn_id:
         raise ValueError("An expected active native turn ID is required.")
     scaffold = []
-    turns = list(_read_turns(path, thread_id, dispatch_turn=turn_id, persona=persona, scaffold=scaffold))
+    turns = list(_read_turns(path, thread_id, dispatch_turn=turn_id, persona=persona, scaffold=scaffold,
+                             notices=notices))
     current = turns.pop()
     return DispatchSources(tuple(turns), current, tuple(scaffold))
 
@@ -96,7 +101,7 @@ def _instruction_item(item, persona, *, delta=False):
     return {"type": "message", "role": "developer", "id": item["id"], "content": parts}
 
 
-def _discard_checkpoint_output(items, payload, receipt, visible_messages):
+def _discard_checkpoint_output(items, payload, receipt, visible_messages, notices_after):
     # Some native versions persist the checkpoint model's reasoning and answer
     # immediately before the marker, in addition to its synthetic replacement_history.
     if not items or (items[-1].get("role") != "assistant" and items[-1]["type"] != "reasoning"):
@@ -110,9 +115,14 @@ def _discard_checkpoint_output(items, payload, receipt, visible_messages):
                         for v in group):
         raise ValueError("Checkpoint receipt does not identify a model-only output group.")
     del items[start:]
+    # A completion notification may arrive before the runtime seals its
+    # checkpoint. Keep it at the surviving boundary when the summary is removed.
+    for offset in tuple(notices_after):
+        if offset > start:
+            notices_after[start] = (*notices_after.get(start, ()), *notices_after.pop(offset))
 
 
-def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=None):
+def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=None, notices=()):
     if not isinstance(thread_id, str) or not thread_id:
         raise ValueError("An expected native thread ID is required.")
     with path.open("rb") as stream:
@@ -136,6 +146,9 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
         key = None
         seen_turns, seen_calls, pending = set(), set(), set()
         items = []
+        historical = {n.checkpoint_key: n for n in notices if n.checkpoint_key is not None}
+        live = {n.item_id: n for n in notices if n.item_id is not None}
+        notices_after = {}
         visible_messages = set()
         host_items = []
         output_start = 0
@@ -153,7 +166,13 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
             if kind == "session_meta":
                 raise ValueError("Unexpected second thread header.")
             if kind == "compacted":
-                _discard_checkpoint_output(items, payload, receipt, visible_messages)
+                _discard_checkpoint_output(items, payload, receipt, visible_messages, notices_after)
+                if historical:
+                    if not isinstance(payload, dict):
+                        raise ValueError("Malformed native compaction checkpoint.")
+                    notice = historical.pop(checkpoint_key(payload, record.get("timestamp")), None)
+                    if notice is not None:
+                        _add_notice(notices_after, len(items), notice)
                 output_start, receipt = len(items), None
                 continue
             if kind == "token_usage_record" and isinstance(payload, dict):
@@ -168,6 +187,12 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                 if event == "thread_rolled_back":
                     raise ValueError("Native history contains a rollback; replay requires its effective history.")
                 item = payload.get("item")
+                if (live and event == "item_completed" and isinstance(item, dict)
+                        and item.get("type") == "ContextCompaction" and isinstance(item.get("id"), str)
+                        and payload.get("turn_id") == key):
+                    notice = live.pop(item.get("id"), None)
+                    if notice is not None:
+                        _add_notice(notices_after, len(items), notice)
                 if (event == "item_completed" and isinstance(item, dict) and item.get("type") == "AgentMessage"
                         and isinstance(item.get("id"), str) and payload.get("turn_id") == key):
                     visible_messages.add(item["id"])
@@ -183,7 +208,10 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                     if pending:
                         raise ValueError("Sealed native turn has an unmatched tool call.")
                     if items:
-                        yield RawTurn(key, tuple(items))
+                        yield RawTurn(key, tuple(items), notices_after)
+                        notices_after = {}
+                    # A standalone checkpoint can have no original items. Its
+                    # room marker remains immediately before the next original.
                     key, items = None, []
                     output_start, receipt = 0, None
                     visible_messages.clear()
@@ -247,4 +275,9 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                 # the complete persona. Retain its own wire item and check its origin.
                 scaffold.extend(_instruction_item(item, persona, delta=index > 0)
                                 for index, item in enumerate(host_items))
-            yield RawTurn(key, tuple(items))
+            yield RawTurn(key, tuple(items), notices_after)
+
+
+def _add_notice(notices_after, offset, notice):
+    text = f"[{notice.label}, {notice.ref}] {notice.text}"
+    notices_after[offset] = (*notices_after.get(offset, ()), text)

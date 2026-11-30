@@ -7,6 +7,7 @@ import os
 
 from . import concerns
 from .budget import Budget, MODEL_CONTEXT_TOKENS
+from .compaction_annotations import room_compaction_notices
 from .luna import Luna
 from .review_vendors import ReviewerVendors
 from .rolling_gateway import NativeTrialHistory, RollingArm
@@ -44,7 +45,8 @@ class RoomPolicyTrial:
         endpoint = os.environ.get("LANTERN_TRIAL_PROVIDER") or None
         policy = selection.speaker
         identity = TrialIdentity(selection.scope, policy, endpoint)
-        history = NativeTrialHistory(codex_home, persona)
+        history = NativeTrialHistory(codex_home, persona,
+                                     notice_source=partial(room_compaction_notices, self.store.path))
         window = int(os.environ.get("LANTERN_TRIAL_WINDOW_TOKENS", "258400"))
         batch_size = int(os.environ.get("LANTERN_TRIAL_BATCH_SIZE", "4"))
         bytes_per_token = float(os.environ.get("LANTERN_TRIAL_BYTES_PER_TOKEN", "1"))

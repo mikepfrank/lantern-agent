@@ -10,6 +10,7 @@ import sqlite3
 from .attachments import ImageAttachment, MAX_TURN_IMAGES
 from . import operator_release, room_trial_settings
 from .chat_text import trim_reply_segment
+from .compaction_annotations import live_compaction_text
 from .local_time import central_time
 from .routing import ROUTES, validate_route
 from .scheduler import SCHEMA, next_reset
@@ -309,7 +310,7 @@ class ChatStore:
                     pass
             if instant is None:
                 instant = self.clock()
-            text = f"Context compaction completed at {central_time(instant)}."
+            text = live_compaction_text(instant)
             event_id = self._append(db, "system", text, at=instant)
             db.execute("UPDATE compaction_items SET event_id=? WHERE batch_id=? AND item_id=?",
                        (event_id, batch_id, item_id))

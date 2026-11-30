@@ -11,9 +11,10 @@ from .transport import MAX_REQUEST_BYTES, ProtocolError
 class NativeTrialHistory:
     """Bind one trial turn to the thread and turn IDs reported by its own app-server."""
 
-    def __init__(self, codex_home, persona):
+    def __init__(self, codex_home, persona, notice_source=None):
         self.home = codex_home
         self.persona = persona
+        self.notice_source = notice_source
         self._bound = Event()
         self._identity = None
 
@@ -31,7 +32,9 @@ class NativeTrialHistory:
         if not self._bound.wait(timeout=5):
             raise ProtocolError("The trial has no authenticated native turn ID.")
         thread, turn = self._identity
-        return read_dispatch_sources(_room_rollout(self.home, thread), thread, turn, persona=self.persona)
+        notices = self.notice_source(thread) if self.notice_source is not None else ()
+        return read_dispatch_sources(_room_rollout(self.home, thread), thread, turn,
+                                     persona=self.persona, notices=notices)
 
 
 class RollingArm:

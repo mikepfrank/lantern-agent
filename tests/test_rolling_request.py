@@ -13,6 +13,10 @@ def message(role, text):
     return {"type": "message", "role": role, "content": text}
 
 
+def notice(text):
+    return message("developer", [{"type": "input_text", "text": text}])
+
+
 class RollingRequestTests(unittest.TestCase):
     def setUp(self):
         self.scaffold = [message("developer", "Current room instructions.")]
@@ -76,6 +80,45 @@ class RollingRequestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cutoff"):
             self.prepare(active=active, native=self.scaffold + [*self.active.items, call,
                                                                 {**result, "output": "Altered result."}])
+
+    def test_notices_keep_their_positions_and_do_not_break_tool_exchanges(self):
+        live = "Service (room:41): Context compaction completed."
+        retrospective = "Historical annotation (annotation:3): This notice was added later."
+        old = RawTurn("a", self.old.items, notices_after={0: (retrospective,), 1: (live,)})
+        call = {"type": "function_call", "call_id": "call-1", "name": "test", "arguments": "{}"}
+        result = {"type": "function_call_output", "call_id": "call-1", "output": "First result"}
+        call2, result2 = {**call, "call_id": "call-2"}, {**result, "call_id": "call-2"}
+        group = (call, call2, result2, result)
+        active = RawTurn("b", (*self.active.items, *group), notices_after={2: ("first",), 4: ("second",)})
+        for mode in ("max_fit", "batched"):
+            with self.subTest(mode=mode):
+                opening, meta = self.prepare(sealed=[old], mode=mode)
+                wire, continued = self.prepare(sealed=[old], active=active, mode=mode,
+                                               previous_oldest=meta["oldest_ref"], previous_newest=meta["newest_ref"])
+                prefix = [*self.scaffold, notice(retrospective), old.items[0], notice(live), old.items[1]]
+                self.assertEqual(opening["input"][:len(prefix)], prefix)
+                self.assertEqual(wire["input"][:len(prefix)], prefix)
+                self.assertEqual(wire["input"][-7:], [*self.active.items, *group, notice("first"), notice("second")])
+                self.assertEqual((continued["oldest_ref"], continued["newest_ref"], continued["evicted_items"]),
+                                 ("a/1", "b/5", 0))
+
+    def test_markers_count_against_the_window_and_expire_with_their_anchors(self):
+        items = (message("user", "Older " * 160), message("assistant", "Old answer."))
+        old = RawTurn("a", items, notices_after={1: ("near opening",), 2: ("after answer",)})
+        _, full = self.prepare(sealed=[old])
+        almost_full = full["prepared_input_tokens_estimate"] + self.prepared["max_output_tokens"] - 1
+        for mode in ("max_fit", "batched"):
+            with self.subTest(mode=mode):
+                _, plain = self.prepare(sealed=[RawTurn("a", items)], mode=mode, window_tokens=almost_full)
+                self.assertEqual(plain["oldest_ref"], "a/1")
+                wire, meta = self.prepare(sealed=[old], mode=mode, window_tokens=almost_full,
+                                          previous_oldest="a/1", previous_newest="a/2")
+                self.assertNotIn(notice("near opening"), wire["input"])
+                self.assertEqual(notice("after answer") in wire["input"], mode == "max_fit")
+                self.assertEqual((meta["oldest_ref"], meta["evicted_items"]),
+                                 ("a/2", 1) if mode == "max_fit" else ("b/1", 2))
+                self.assertLessEqual(meta["prepared_input_tokens_estimate"] + self.prepared["max_output_tokens"],
+                                     almost_full)
 
     def test_checks_pixels_and_charges_the_image_allowance(self):
         pixels = SIGNATURE + b"fixture"
