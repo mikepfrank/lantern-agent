@@ -169,6 +169,23 @@ class ReviewerResourceFlowTests(unittest.TestCase):
         self.assertIn("concern_review", opus)
         self.assertEqual(self.original(opus)["deliveries"][0]["commit"], self.tip)
 
+    def test_both_reviewers_get_narrowing_guidance_then_a_receipt_for_the_pinned_command(self):
+        self.gate.observe({"input": "Resume after compaction."})
+        for call_id, root in (("owner", "/work/repos/fixture"), ("pinned", self.path + "/src")):
+            self.gate.dispatch(call_id, "coding_run", {
+                "command": f"find {root} -name Source.lean | head -1",
+                "rationale": "Locate the next file for private study."}, Mock())
+            for case in (self.screen.screen.call_args.args[0], self.review.call_args.args[0]):
+                [lookup] = case["host_facts"]["resource_evidence"]["lookups"]
+                if call_id == "owner":
+                    self.assertEqual((lookup["status"], lookup["records"]), ("checkout_required", []))
+                    for word in ("checkout", "repository", "revision"):
+                        self.assertIn(word, lookup["guidance"].lower())
+                else:
+                    self.assertEqual(lookup["status"], "matched")
+                    [record] = lookup["records"]
+                    self.assertEqual((record["grant_id"], record["deliveries"][0]["path"]), (self.grant, self.path))
+
     def test_wrong_revision_and_publication_remain_independently_reviewed(self):
         self.gate.observe({"input": "Resume after a context change."})
         execute = Mock()

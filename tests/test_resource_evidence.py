@@ -40,6 +40,19 @@ class ResourceEvidenceTests(unittest.TestCase):
         self.assertFalse(row["more_deliveries"])
         self.assertEqual(self.evidence({"request_id": 1}, tool="repository_clone_status")[0]["records"][0]["grant_id"], self.grant)
 
+    def test_owner_and_repository_directories_need_a_pinned_checkout(self):
+        for path in ("/work/repos/lsernau", "/work/repos/lsernau/", "/work/repos/" + self.repo,
+                     "/work/repos/" + self.repo + "/"):
+            with self.subTest(path=path):
+                [lookup] = self.evidence({"command": f"find {path} -name Source.lean"}, tool="coding_run")
+                self.assertEqual((lookup["kind"], lookup["status"], lookup["records"]),
+                                 ("unresolved_path", "checkout_required", []))
+                self.assertIn("checkout", lookup["guidance"].lower())
+        broad, grant = self.evidence({"command": "find /work/repos/lsernau -name Source.lean"},
+                                     f"Study under clone grant #{self.grant}.", tool="coding_run")
+        self.assertEqual((broad["status"], broad["records"]), ("checkout_required", []))
+        self.assertEqual((grant["status"], grant["records"][0]["grant_id"]), ("matched", self.grant))
+
     def test_wrong_pin_or_repo_and_path_traversal_never_match(self):
         for path in (checkout_path(self.repo, "e"*40), checkout_path("someone/grh-lean", self.update)):
             [lookup] = self.evidence("cat " + path + "/Main.lean")
@@ -106,6 +119,8 @@ class ResourceEvidenceTests(unittest.TestCase):
     def test_missing_store_and_unapproved_selectors_have_no_side_effect(self):
         missing = self.state / "never-created"
         self.assertEqual(resource_evidence(missing, "clone grant #1")["lookups"][0]["status"], "unavailable")
+        self.assertEqual(resource_evidence(missing, "cat " + self.path + "/Source.lean")["lookups"][0]["status"],
+                         "unavailable")
         self.assertFalse(missing.exists())
         self.assertEqual(self.evidence("file import grant #83")[0]["status"], "no_record")
         self.assertEqual(self.evidence("/work/imports/other.csv")[0]["status"], "no_record")
