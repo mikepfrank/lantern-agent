@@ -13,6 +13,8 @@ from .workspace_diff import edit_summary
 
 MAX_TEXT = 32_768
 MAX_BYTES = 4 * MAX_TEXT
+DIRECTORY_ERROR = "This path is a directory. Use workspace_list to list its entries."
+OVERSIZE_ERROR = f"The file is too large for the text workspace tools (limit: {MAX_BYTES} bytes)."
 TMP_PREFIX = ".lantern-tmp-"
 PATH = {"type": "string", "maxLength": 512, "description": "Relative path, using / between directories."}
 OFFSET = {"type": "integer", "minimum": 0, "default": 0}
@@ -161,25 +163,32 @@ def _parent(root, components, create=False, *, preview=False):
         yield parent
 
 
+class _ToolValueError(ValueError):
+    """A vetted workspace diagnostic safe to show in tool results and edit previews."""
+
+
 def _read(parent, name):
     path, kwargs = _at(parent, name)
     before = os.stat(path, follow_symlinks=False, **kwargs)
     if not _plain_file(before):
-        raise ValueError("Only singly linked, regular workspace files can be opened.")
+        if (stat.S_ISDIR(before.st_mode)
+                and not (getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            raise _ToolValueError(DIRECTORY_ERROR)
+        raise _ToolValueError("Only singly linked, regular workspace files can be opened.")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags, **kwargs), "rb") as source:
         info = os.fstat(source.fileno())
         if not _plain_file(info) or not os.path.samestat(before, info):
-            raise ValueError("The workspace file changed while opening it.")
+            raise _ToolValueError("The workspace file changed while opening it. Read the file again.")
         if info.st_size > MAX_BYTES:
-            raise ValueError("The file is too large for the text workspace tools.")
+            raise _ToolValueError(OVERSIZE_ERROR)
         data = source.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
-        raise ValueError("The file is too large for the text workspace tools.")
+        raise _ToolValueError(OVERSIZE_ERROR)
     return data
 
 
-class _EditConflict(ValueError):
+class _EditConflict(_ToolValueError):
     """A host-generated precondition error that can be returned to Lantern."""
 
 
@@ -271,7 +280,8 @@ def _checked_parts(name, arguments):
         raise ValueError(message)
     if set(arguments) - spec["properties"].keys():
         raise ValueError("Invalid workspace tool or arguments.")
-    return _parts(arguments.get("path", "."), allow_root=name == "workspace_list")
+    path = arguments.get("path", ".")
+    return _parts(path, allow_root=name == "workspace_list" or (name == "workspace_read" and path == "."))
 
 
 def _check_edit_values(arguments):
@@ -302,7 +312,7 @@ def workspace_edit_evidence(directory: Path, arguments: dict, name: str = "works
             return {"status": "unavailable", "complete": False, "reason": str(exc)}
         with _parent(directory, parts[:-1], preview=True) as parent:
             original, base_digest, data = _prepare_edit(parent, parts[-1], name, arguments, expected)
-    except _EditConflict as exc:
+    except _ToolValueError as exc:
         return {"status": "unavailable", "complete": False, "reason": str(exc)}
     except (OSError, ValueError, RuntimeError):
         return {"status": "unavailable", "complete": False,
@@ -342,6 +352,8 @@ def workspace_tool(directory: Path, name: str, arguments: dict) -> dict:
         except ValueError:
             return {"path": path, "error": "workspace_read needs an integer offset of 0 or more and an integer "
                     "length of 1 to 8000 characters. For the next page, use the previous page's next_offset."}
+        if not parts:
+            return {"path": path, "error": DIRECTORY_ERROR}
     try:
         create_parents = name == "workspace_write" and expected is None
         with _parent(directory, parts if listing else parts[:-1], create=create_parents) as parent:
@@ -373,7 +385,7 @@ def workspace_tool(directory: Path, name: str, arguments: dict) -> dict:
                                  "or choose a character offset within the file."}
             return {"path": path, "text": content[offset:offset + limit], "size_chars": size_chars,
                     **_file_revision(raw), "next_offset": offset + limit if offset + limit < size_chars else None}
-    except _EditConflict as exc:
+    except _ToolValueError as exc:
         return {"path": path, "error": str(exc)}
     except FileNotFoundError:
         return {"path": path, "error": "Workspace file or directory does not exist."}

@@ -144,6 +144,10 @@ class ReviewTests(unittest.TestCase):
         self.execute.assert_called_once()
         valid = gate.dispatch("tail", "workspace_read", {**args, "offset": 4}, self.execute)
         self.assertEqual((valid["text"], valid["next_offset"]), ("X", None))
+        (files / "notes").mkdir()
+        directory = gate.dispatch("directory", "workspace_read", {**args, "path": "notes"}, self.execute)
+        self.assertEqual(set(directory), {"path", "error"})
+        self.assertIn("workspace_list", directory["error"])
         self.execute.side_effect = ValueError("private internal detail")
         self.assertEqual(gate.dispatch("unrelated", "workspace_read", args, self.execute),
                          {"error": "Invalid tool arguments."})
