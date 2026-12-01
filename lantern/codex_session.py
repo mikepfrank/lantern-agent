@@ -1,10 +1,12 @@
 """Run one operator turn in an isolated, resumable Codex app-server thread."""
 
 import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 from typing import Callable
 from urllib.parse import urlsplit
@@ -12,6 +14,7 @@ from uuid import UUID
 
 from .chat_text import trim_reply_segment
 from .image_ref import image_reference
+from .rolling_catalog import CARRIER_WINDOW, catalog_resolved, write_catalog
 
 
 class CodexError(RuntimeError):
@@ -365,6 +368,17 @@ class _Peer:
             await asyncio.gather(reader, return_exceptions=True)
 
 
+async def _close_process(process):
+    # EOF allows Codex to flush the final conversation event before the next resume.
+    process.stdin.close()
+    try:
+        await asyncio.wait_for(process.wait(), 4)
+    except TimeoutError:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
 async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: str,
                    provider: str, persona: str, prompt: str, tools: list[dict],
                    dispatch: Callable[[str, str, dict], dict], thread_id: str | None = None,
@@ -401,21 +415,25 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
     if thread_id is not None:
         UUID(thread_id)
     native_args = _isolation_args(model, provider, base_url)
-    if rolling_input:
-        # The gateway sizes the actual upstream window. The native client only
-        # carries a local transcript to that gateway and must not summarize it.
-        # Overrides belong to this process only; resuming compaction restores
-        # the ordinary thread settings without modifying its configuration file.
-        native_args.extend(["-c", "model_context_window=33554432", "-c", "model_auto_compact_token_limit=33554432"])
-    process = await asyncio.create_subprocess_exec(
-        codex_bin, "app-server", "--stdio", "--strict-config", *native_args,
-        cwd=workspace, env=_child_environment(home, env or {}),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, limit=MAX_FRAME,
-    )
-    peer = _Peer(process, tools, dispatch, on_message, on_compaction, on_context_window, on_turn_started)
     try:
-        async with asyncio.timeout(timeout):
+        async with AsyncExitStack() as lifetime, asyncio.timeout(timeout):
+            if rolling_input:
+                private_dir = lifetime.enter_context(TemporaryDirectory(dir=home, prefix="rolling-catalog-"))
+                catalog = write_catalog(private_dir, model, BASE_INSTRUCTIONS)
+                native_args.extend([
+                    "-c", f"model_catalog_json={json.dumps(str(catalog))}",
+                    "-c", f"model_context_window={CARRIER_WINDOW}",
+                    "-c", f"model_auto_compact_token_limit={CARRIER_WINDOW}",
+                    "-c", "model_post_turn_compact_threshold_percent=0",
+                ])
+            process = await asyncio.create_subprocess_exec(
+                codex_bin, "app-server", "--stdio", "--strict-config", *native_args,
+                cwd=workspace, env=_child_environment(home, env or {}),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=MAX_FRAME,
+            )
+            lifetime.push_async_callback(_close_process, process)
+            peer = _Peer(process, tools, dispatch, on_message, on_compaction, on_context_window, on_turn_started)
             init = await peer.request("initialize", {
                 "clientInfo": {"name": "lantern", "title": "Lantern", "version": "0.1"},
                 "capabilities": {"experimentalApi": True}})
@@ -424,6 +442,11 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
             await peer.send({"method": "initialized", "params": {}})
             effective = await peer.request("config/read", {"includeLayers": False})
             _check_config(effective["config"], model, provider, base_url)
+            if rolling_input:
+                listing = await peer.request("model/list", {"modelProvider": provider, "includeHidden": True})
+                if not catalog_resolved(effective["config"], listing, catalog, model):
+                    raise CodexError("Codex did not load Lantern's pinned rolling context window. "
+                                     "The turn stopped before inference.")
             params = {"model": model, "modelProvider": provider, "cwd": str(workspace),
                       "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": "read-only",
                       "runtimeWorkspaceRoots": [], "baseInstructions": BASE_INSTRUCTIONS,
@@ -463,12 +486,3 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
             return TurnResult(tid, peer.turn_id, "\n\n".join(peer.messages), tuple(peer.tool_calls))
     except TimeoutError as exc:
         raise CodexError("Codex timed out; do not replay a turn automatically") from exc
-    finally:
-        # EOF allows Codex to flush the final conversation event before the next resume.
-        process.stdin.close()
-        try:
-            await asyncio.wait_for(process.wait(), 4)
-        except TimeoutError:
-            if process.returncode is None:
-                process.kill()
-            await process.wait()

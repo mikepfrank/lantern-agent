@@ -24,6 +24,7 @@ from lantern.image_ref import image_reference
 from lantern.chat_store import Event as RoomEvent
 from lantern.independent_tools import PROVIDER_STATS_TOOL
 from lantern.routing import ROUTE_TOOL
+from lantern.rolling_gateway import RollingArm
 from lantern.trial_identity import TrialIdentity
 
 
@@ -271,6 +272,18 @@ class TransportTests(unittest.TestCase):
                 self.assertIn("notes/handoff.md", send(declared, {"type": "function", "name": tool["name"]}))
             due.return_value = False
             self.assertNotIn("notes/handoff.md", send(declared))
+
+    def test_unexpected_pinned_checkpoint_has_a_specific_error_before_dispatch(self):
+        history = Mock()
+        arm = RollingArm(history_source=history, mode="max_fit", window_tokens=258400)
+        with self.gateway("fastest", trial_rolling=arm) as gate:
+            status, body = self.request(gate, tools=[], input=[{"role": "user", "content": "Test."}])
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(body)["error"]["code"], "rolling_tool_free")
+            self.assertEqual(gate.evidence[-1]["error_code"], "rolling_tool_free")
+        history.assert_not_called()
+        self.reserve.assert_not_called()
+        self.assertFalse(self.wire)
 
     def test_completed_compaction_is_visible_to_the_model_at_its_room_reference(self):
         text = "The agent harness compacted the context at 2026-11-27 11:18:07 AM CST."

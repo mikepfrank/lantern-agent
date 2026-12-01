@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 from lantern.codex_session import BASE_INSTRUCTIONS
 from lantern.compaction_annotations import CompactionNotice
+from lantern.rolling_catalog import CARRIER_EFFECTIVE_WINDOW
 from lantern.rolling_history import iter_rollout_turns, read_dispatch_history, read_dispatch_sources
+from lantern.rolling_window import RollingNativeWindowError
 
 
 # Exact thread-creation text from the release used by the long-lived room.
@@ -171,6 +173,31 @@ class RawHistoryTests(unittest.TestCase):
             with self.subTest(data=data, turn=turn), self.assertRaises(ValueError):
                 self.path.write_bytes(self.header + data)
                 read_dispatch_history(self.path, "fixture", turn)
+
+    def test_pinned_dispatch_checks_only_the_active_native_window(self):
+        header = line("session_meta", {"id": "fixture", "base_instructions": {"text": BASE_INSTRUCTIONS}})
+        legacy = self.first + self.result + event("task_complete", "t1")
+        instructions = item("message", role="developer", id="persona", content=[{"type": "input_text", "text": "P"}],
+                            internal_chat_message_metadata_passthrough={
+                                "content_item_kinds": ["generic.developer_instructions"],
+                                "content_item_metadata": [{"provenance": {"type": "developer_instructions"}}]})
+        ready = instructions + item("message", role="user", content="Current input")
+        for fields in ({}, {"model_context_window": 258400}, {"model_context_window": str(CARRIER_EFFECTIVE_WINDOW)}):
+            with self.subTest(fields=fields):
+                self.path.write_bytes(header + legacy + event("task_started", "t2", **fields) + ready)
+                # The compaction control and parallel comparison keep their native window.
+                ordinary = read_dispatch_sources(self.path, "fixture", "t2", persona="P")
+                self.assertEqual(ordinary.current.key, "t2")
+                with self.assertRaises(RollingNativeWindowError) as raised:
+                    read_dispatch_sources(self.path, "fixture", "t2", persona="P",
+                                          expected_window=CARRIER_EFFECTIVE_WINDOW)
+                self.assertEqual(raised.exception.code, "rolling_native_window")
+                self.assertIn(f"{CARRIER_EFFECTIVE_WINDOW:,}", str(raised.exception))
+                self.assertNotIn("Current input", str(raised.exception))
+        self.path.write_bytes(header + legacy + event("task_started", "t2", model_context_window=CARRIER_EFFECTIVE_WINDOW)
+                              + ready)
+        pinned = read_dispatch_sources(self.path, "fixture", "t2", persona="P", expected_window=CARRIER_EFFECTIVE_WINDOW)
+        self.assertEqual(pinned, ordinary)
 
     def test_dispatch_rejects_a_file_that_grew_during_snapshot(self):
         self.path.write_bytes(self.header + self.first + self.result)

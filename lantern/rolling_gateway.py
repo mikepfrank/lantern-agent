@@ -6,16 +6,18 @@ from threading import Event, Lock
 from .attachments import MAX_IMAGE_BASE64, MAX_TURN_IMAGES
 from .rolling_history import DispatchSources
 from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
+from .rolling_window import RollingToolFreeError
 from .transport import MAX_REQUEST_BYTES, ProtocolError
 
 
 class NativeTrialHistory:
     """Bind one trial turn to the thread and turn IDs reported by its own app-server."""
 
-    def __init__(self, codex_home, persona, notice_source=None):
+    def __init__(self, codex_home, persona, notice_source=None, *, expected_window=None):
         self.home = codex_home
         self.persona = persona
         self.notice_source = notice_source
+        self.expected_window = expected_window
         self._bound = Event()
         self._identity = None
 
@@ -35,7 +37,7 @@ class NativeTrialHistory:
         thread, turn = self._identity
         notices = self.notice_source(thread) if self.notice_source is not None else ()
         return read_dispatch_sources(_room_rollout(self.home, thread), thread, turn,
-                                     persona=self.persona, notices=notices)
+                                     persona=self.persona, notices=notices, expected_window=self.expected_window)
 
 
 class RollingArm:
@@ -62,7 +64,8 @@ class RollingArm:
         from .rolling_request import prepare_rolling_request
 
         if not prepared["tools"]:
-            raise ProtocolError("The rolling trial received a tool-free request; check native compaction settings.")
+            raise RollingToolFreeError("Rolling context blocked an unexpected tool-free request from Codex. "
+                                       "Check the native compaction settings.")
         with self._lock:
             snapshot = self.history_source()
             if isinstance(snapshot, DispatchSources):

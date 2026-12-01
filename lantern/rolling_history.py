@@ -9,6 +9,7 @@ from .codex_session import BASE_INSTRUCTIONS
 from .compaction_annotations import checkpoint_key
 from .history_calls import MAX_LINE, _record
 from .native_tool_projection import project_tool_result
+from .rolling_window import RollingNativeWindowError
 
 
 # The production thread was created with the base shipped in 515ce88.
@@ -61,19 +62,20 @@ def read_dispatch_history(path: Path, thread_id: str, turn_id: str) -> tuple[tup
     return sources.sealed, sources.current
 
 
-def read_dispatch_sources(path: Path, thread_id: str, turn_id: str, *, persona: str, notices=()) -> DispatchSources:
+def read_dispatch_sources(path: Path, thread_id: str, turn_id: str, *, persona: str, notices=(),
+                          expected_window=None) -> DispatchSources:
     """Bind trial instructions and raw history to the same authenticated native snapshot."""
     if not isinstance(persona, str) or not persona:
         raise ValueError("The configured trial persona is required.")
-    return _read_dispatch(path, thread_id, turn_id, persona, notices)
+    return _read_dispatch(path, thread_id, turn_id, persona, notices, expected_window)
 
 
-def _read_dispatch(path, thread_id, turn_id, persona=None, notices=()):
+def _read_dispatch(path, thread_id, turn_id, persona=None, notices=(), expected_window=None):
     if not isinstance(turn_id, str) or not turn_id:
         raise ValueError("An expected active native turn ID is required.")
     scaffold = []
     turns = list(_read_turns(path, thread_id, dispatch_turn=turn_id, persona=persona, scaffold=scaffold,
-                             notices=notices))
+                             notices=notices, expected_window=expected_window))
     current = turns.pop()
     return DispatchSources(tuple(turns), current, tuple(scaffold))
 
@@ -131,7 +133,7 @@ def _discard_checkpoint_output(items, payload, receipt, visible_messages, notice
             notices_after[start] = (*notices_after.get(start, ()), *notices_after.pop(offset))
 
 
-def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=None, notices=()):
+def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=None, notices=(), expected_window=None):
     if not isinstance(thread_id, str) or not thread_id:
         raise ValueError("An expected native thread ID is required.")
     with path.open("rb") as stream:
@@ -210,6 +212,13 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                     turn_id = payload.get("turn_id")
                     if key is not None or not isinstance(turn_id, str) or not turn_id or turn_id in seen_turns:
                         raise ValueError("Missing, duplicate, or overlapping native turn boundary.")
+                    if turn_id == dispatch_turn and expected_window is not None:
+                        actual = payload.get("model_context_window")
+                        if type(actual) is not int or actual != expected_window:
+                            observed = f"{actual:,} tokens" if type(actual) is int else "no valid window size"
+                            raise RollingNativeWindowError(
+                                f"Codex started this pinned rolling turn with {observed}. "
+                                f"The configured native window is {expected_window:,} tokens.")
                     seen_turns.add(turn_id)
                     key = turn_id
                 elif event in ("task_complete", "turn_aborted"):

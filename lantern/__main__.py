@@ -792,7 +792,8 @@ async def main(args):
                 raise DailyBudgetHold(dispatched=any(entry["status"] != "rejected" for entry in gateway.evidence),
                                       reset_at=datetime.combine(tomorrow, time.min, timezone.utc)) from exc
             last = gateway.evidence[-1] if gateway.evidence else {}
-            if last.get("status") == "rejected" and last.get("error_code") == "rolling_input_limit":
+            if last.get("status") == "rejected" and last.get("error_code") in (
+                    "rolling_input_limit", "rolling_native_window", "rolling_tool_free"):
                 raise CodexError(last["error"] + " This request stopped before dispatch to Qwen. "
                                  "Continue in a new turn after checking which actions completed.") from exc
             if isinstance(exc, CodexError) and last.get("status") == "incomplete" and (last.get("output_limit_reached")

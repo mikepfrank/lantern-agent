@@ -9,6 +9,7 @@ from .budget import Budget, MODEL_CONTEXT_TOKENS
 from .compaction_annotations import room_compaction_notices
 from .luna import Luna
 from .review_vendors import ReviewerVendors
+from .rolling_catalog import CARRIER_EFFECTIVE_WINDOW
 from .rolling_gateway import NativeTrialHistory, RollingArm
 from .rolling_notice import latest_batch_scroll
 from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
@@ -48,8 +49,10 @@ class RoomPolicyTrial:
         endpoint = os.environ.get("LANTERN_TRIAL_PROVIDER") or None
         policy = selection.speaker
         identity = TrialIdentity(selection.scope, policy, endpoint)
+        expected_window = CARRIER_EFFECTIVE_WINDOW if selection.mode in ("max_fit", "batched") else None
         history = NativeTrialHistory(codex_home, persona,
-                                     notice_source=partial(room_compaction_notices, self.store.path))
+                                     notice_source=partial(room_compaction_notices, self.store.path),
+                                     expected_window=expected_window)
         window = int(os.environ.get("LANTERN_TRIAL_WINDOW_TOKENS", "258400"))
         batch_size = int(os.environ.get("LANTERN_TRIAL_BATCH_SIZE", "4"))
         bytes_per_token = float(os.environ.get("LANTERN_TRIAL_BYTES_PER_TOKEN", DEFAULT_BYTES_PER_TOKEN))

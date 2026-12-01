@@ -11,6 +11,20 @@ class RollingWindowError(ValueError):
 class RollingCapacityError(RollingWindowError):
     """A locally estimated request exceeds the rolling input allowance."""
 
+    code = "rolling_input_limit"
+
+
+class RollingToolFreeError(RollingWindowError):
+    """The native client attempted a tool-free request in a rolling arm."""
+
+    code = "rolling_tool_free"
+
+
+class RollingNativeWindowError(RollingWindowError):
+    """The active native turn did not report the pinned rolling window."""
+
+    code = "rolling_native_window"
+
 
 class StaleRollingCursor(RollingWindowError):
     """Another admission advanced this trial arm's persisted window."""

@@ -14,7 +14,7 @@ from lantern.codex_session import BASE_INSTRUCTIONS, needs_native_restore, run_t
 from lantern.rolling_gateway import NativeTrialHistory, RollingArm
 from lantern.rolling_history import iter_rollout_turns
 from lantern.thread_upgrade import _room_rollout
-from lantern.transport import MODEL, OpenRouterGateway, _prepare
+from lantern.transport import MAX_OUTPUT_TOKENS, MODEL, OpenRouterGateway, _prepare
 from lantern.trial_identity import TrialIdentity
 from test_codex_smoke import reply
 from test_rolling_history import ROOM_BASE_515CE88
@@ -22,6 +22,77 @@ from test_rolling_history import ROOM_BASE_515CE88
 
 @unittest.skipUnless(os.environ.get("LANTERN_TEST_CODEX") == "1", "requires native Codex")
 class RollingNativeTests(unittest.TestCase):
+    def test_pinned_rolling_continues_past_native_cap_and_restores_compaction(self):
+        tool = {"name": "harness_logs", "description": "Read synthetic log entries.",
+                "inputSchema": {"type": "object"}}
+        rolling_window = 258400
+        # Turn 485 crossed Codex's fallback 244,800-token auto-compaction threshold
+        # after a tool call even though its prepared rolling request fit.
+        pressure = 246000
+        requests, admissions, windows, compactions, calls = [], [], {}, [], []
+
+        @contextmanager
+        def provider(body, _headers):
+            request = json.loads(body)
+            ordinary = bool(request["tools"])
+            requests.append((mode, ordinary))
+            serial = len(requests)
+            if mode != "compaction" and not any(i.get("call_id") == mode for i in request["input"]):
+                item = {"type": "function_call", "name": tool["name"], "id": f"fc_{serial}",
+                        "status": "completed", "call_id": mode, "arguments": "{}"}
+            else:
+                text = "Recorded." if ordinary else "Synthetic checkpoint."
+                item = {"type": "message", "role": "assistant", "id": f"msg_{serial}", "status": "completed",
+                        "content": [{"type": "output_text", "text": text}]}
+            yield reply(serial, item, input_tokens=pressure if mode != "compaction" else 100)
+
+        def reserve(_prepared, *, rolling_context=None):
+            if rolling_context is not None:
+                admissions.append((rolling_context["mode"], rolling_context["input_budget_tokens"],
+                                   rolling_context["output_budget_tokens"]))
+            return 1
+
+        def dispatch(call_id, _name, _args):
+            calls.append(call_id)
+            return {"ok": True}
+
+        with TemporaryDirectory() as tmp:
+            home, work = Path(tmp) / "home", Path(tmp) / "work"
+            home.mkdir()
+            work.mkdir()
+            tid = None
+            for mode in ("max_fit", "batched", "compaction"):
+                bound = NativeTrialHistory(home, "Synthetic rolling trial.")
+                arm = None if mode == "compaction" else RollingArm(
+                    history_source=bound, mode=mode, batch_size=4 if mode == "batched" else 1,
+                    window_tokens=rolling_window)
+                windows[mode] = []
+                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=reserve,
+                        settle=lambda *_: None, observe=lambda *_: None, unregistered=lambda *_: None,
+                        resuming=tid is not None, trial_rolling=arm, long_native_history=True,
+                        open_upstream=provider) as gate:
+                    result = asyncio.run(run_turn(
+                        codex_bin=os.environ.get("LANTERN_CODEX_BIN") or shutil.which("codex"),
+                        codex_home=home, workspace=work, model=MODEL, provider="lantern", persona=bound.persona,
+                        prompt=f"Continue in {mode}.", tools=[tool], dispatch=dispatch, thread_id=tid,
+                        base_url=gate.base_url, env={"LANTERN_GATEWAY_TOKEN": gate.token}, timeout=28,
+                        rolling_input=arm is not None, on_turn_started=bound.on_turn_started,
+                        on_context_window=lambda _thread, n: windows[mode].append(n),
+                        on_compaction=lambda _thread, _item, phase, _at: compactions.append((mode, phase))))
+                    gate.assert_turn_complete()
+                if tid is not None:
+                    self.assertEqual(result.thread_id, tid)
+                tid = result.thread_id
+        self.assertEqual(requests, [("max_fit", True)] * 2 + [("batched", True)] * 2
+                         + [("compaction", False), ("compaction", True)])
+        self.assertEqual(calls, ["max_fit", "batched"])
+        self.assertEqual(compactions, [("compaction", "started"), ("compaction", "completed")])
+        self.assertEqual(admissions, [(mode, rolling_window - MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS)
+                                      for mode in ("max_fit", "max_fit", "batched", "batched")])
+        self.assertEqual(windows["compaction"][-1], 258400)
+        for mode in ("max_fit", "batched"):
+            self.assertEqual(windows[mode][-1], 2**30 * 95 // 100)
+
     def test_truncated_tool_results_match_native_continuations_and_survive_resume(self):
         tool = {"name": "harness_logs", "description": "Read synthetic log entries.",
                 "inputSchema": {"type": "object"}}

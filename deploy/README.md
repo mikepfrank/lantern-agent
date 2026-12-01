@@ -24,6 +24,8 @@ Use `--bytes-per-token` in an offline replay or frozen trial, or `LANTERN_TRIAL_
 
 For a tool result with a recorded native output limit, rolling requests and offline replay use the text Codex retained. On a continuation the worker checks this against Codex's incoming request, including the call ID, both ends of the text and the truncation marker. The full result remains in the native history.
 
+When max-fit or batched runs alone, the worker gives the local Codex process a Qwen model profile with enough room to carry the original history to the gateway. The gateway applies the actual Qwen window and output reserve to every request. It rejects an unexpected tool-free request before provider dispatch. Maximum-fit rebuilds the largest suffix of original history that fits on each request, including the first turn after a restart.
+
 ### Selecting a policy in the private room
 
 Once the trial worker is installed, Mike can send one command on its own line in the signed-in web room or operator terminal. The Service replies in the conversation. Each admitted turn, including its tool continuations, keeps the policy chosen at its start. A command sent during a turn takes effect when the worker starts the next turn. Lantern has no tool for changing this setting.
