@@ -185,6 +185,7 @@ class RollingRequestTests(unittest.TestCase):
             "turn": 11, "from": {"turn": 8, "record": 1}, "to": {"turn": 10, "record": 1},
             "records_removed": 2, "nonblank_messages_removed": 2}}
         self.assertEqual(window_notice(filled), expected)
+        self.assertEqual(meta["room_boundary"], expected["starts_at"])
         self.assertEqual((meta["oldest_ref"], meta["evicted_items"]), ("a/2", 0))
         steady, _ = self.prepare(previous_oldest="a/2", previous_newest="b/1",
                                  last_scroll=prior_scroll, **options)

@@ -45,6 +45,7 @@ from .luna import Luna
 from .review_policy import STANDING_POLICY
 from .review_vendors import DEFAULT_DAILY_USD, REVIEWER_NAMES, ReviewBudgetUnavailable, ReviewerVendors
 from .routing import ROUTES, ROUTE_TOOL
+from .room_context_boundary import restore_boundary
 from .room_trial import RoomPolicyTrial
 from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
 from .supervision import Supervisor, review_summary, supervised_tools
@@ -605,7 +606,7 @@ async def main(args):
                     if "rolling_context" in measurements:
                         measurements["cursor_db"] = room_trial.cursor_db(context_trial)
                 return ledger.reserve(payload, thread=supervisor.thread, batch_id=batch_id,
-                                      trigger=trigger or args.command,
+                                      trigger=trigger or args.command, room_path=store.path if in_room else None,
                                       native_context_window=native_windows.get(supervisor.thread),
                                       compaction_in_progress=compacting_item is not None, **measurements)
             except BudgetUnavailable as exc:
@@ -808,6 +809,7 @@ async def main(args):
     if args.command == "worker":
         def prepare_room():
             install_room_tools(state, store.status()["thread_id"], tool_registry(True))
+            restore_boundary(state)
             if operator_room:
                 operator_room.recover_finals()
 

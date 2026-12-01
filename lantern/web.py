@@ -24,6 +24,7 @@ from .compaction_annotations import annotation_text
 from .file_grants import FileGrants
 from .clone_grants import CloneGrants
 from .operator_review import MAX_ANSWER, ReviewRoom
+from .room_context_boundary import read_boundary
 from .web_auth import LoginThrottled, SESSION_SECONDS, WebAuth
 
 
@@ -294,7 +295,7 @@ class RoomHandler(BaseHTTPRequestHandler):
             online = worker_online(self.server.state)
             status = {"online": online, "working": state["active_batch"] is not None,
                       "compacting": online and state["compacting"],
-                      "queued": state["queued"]}
+                      "queued": state["queued"], "context_boundary": read_boundary(store.path)}
         except (OSError, sqlite3.Error):
             self._json(503, {"error": "The conversation store is temporarily unavailable."})
             return

@@ -1,5 +1,6 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import base64
 from http.client import HTTPConnection
 import json
@@ -15,6 +16,7 @@ from unittest.mock import patch
 import uuid
 
 from lantern import concerns
+from lantern.budget import Budget
 from lantern.chat_store import ChatStore
 from lantern.compaction_annotations import ANNOTATIONS_SCHEMA
 from lantern.operator_review import ReviewRoom
@@ -89,6 +91,44 @@ class WebRoomTests(unittest.TestCase):
         self.assertEqual([e.role for e in events], ["operator", "system"])
         self.assertIn("batched rolling context", events[1].text)
         self.assertEqual(self.store.status()["queued"], 0)
+
+    def test_poll_moves_boundary_only_on_visible_admission_without_adding_events(self):
+        first = self.store.submit("First turn")
+        one = self.store.claim()
+        self.store.bind_thread(one.id, "room-thread")
+        reply = self.store.complete(one.id, "First reply")
+        second = self.store.submit("Second turn")
+        two = self.store.claim()
+        ledger = Budget(self.state / "usage.sqlite", Decimal(".1"))
+        wire = {"tools": [{"name": "fixture"}], "input": [{"role": "user", "content": "question"}],
+                "max_output_tokens": 32768}
+        selection = {"mode": "max_fit", "batch_size": 1, "native_context_window": 258400,
+                     "oldest_ref": "a/1", "newest_ref": "b/1", "previous_oldest": None,
+                     "previous_newest": None, "evicted_items": None, "prepared_input_tokens_estimate": 250,
+                     "room_boundary": {"turn": one.id, "record": 1}}
+        def admit(context):
+            ledger.reserve(wire, thread="room-thread", batch_id=two.id, rolling_context=context,
+                           room_path=self.store.path)
+        def boundary():
+            code, _, page = self.request("GET", f"/api/room?after={second}")
+            self.assertEqual((200, []), (code, page["events"]))
+            return page["status"]["context_boundary"]
+
+        self.assertIsNone(boundary())
+        admit(selection)
+        initial = {"turn": one.id, "record": 1, "event_id": first}
+        self.assertEqual(initial, boundary())
+        move = {**selection, "oldest_ref": "b/3", "newest_ref": "b/5", "evicted_items": 2,
+                "room_boundary": {"turn": two.id, "record": 3}}
+        with self.assertRaisesRegex(ValueError, "cursor changed"):
+            admit(move)
+        self.assertEqual(initial, boundary())
+        admit({**move, "previous_oldest": "a/1", "previous_newest": "b/1"})
+        self.assertEqual({"turn": two.id, "record": 3, "event_id": second}, boundary())
+        self.assertEqual([first, reply, second],
+                         [event["id"] for event in self.request("GET", "/api/export")[2]["events"]])
+        admit(None)
+        self.assertIsNone(boundary())
 
     def open_review(self):
         self.store.submit("Review this private note.")

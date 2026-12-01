@@ -126,6 +126,10 @@ let polling = false;
 let sending = false;
 let timer;
 let follow = true;
+let contextBoundary = null;
+const contextLine = document.createElement("div");
+contextLine.className = "context-boundary";
+contextLine.setAttribute("role", "separator");
 let sendError = "";
 let reviewQuestions = [];
 let reviewId = null;
@@ -166,6 +170,8 @@ function controls() {
 
 function locked() {
   authenticated = false;
+  contextBoundary = null;
+  contextLine.remove();
   showCompaction(false);
   closeExport();
   importsDialog.close();
@@ -391,6 +397,8 @@ function updateWorker(status) {
   node.dataset.state = status.working ? "working" : "idle";
   if (node.textContent !== label) node.textContent = label;
   showCompaction(status.compacting);
+  contextBoundary = status.context_boundary || null;
+  positionContextBoundary();
 }
 
 function expandConcerns(expanded) {
@@ -1118,6 +1126,7 @@ function messageNode(event) {
   const item = document.createElement("article");
   item.className = "message " + role;
   if (role === "annotation") item.dataset.ref = event.ref;
+  else item.id = "room-event-" + event.id;
   const header = document.createElement("header");
   const speaker = document.createElement("span");
   speaker.className = "speaker";
@@ -1161,6 +1170,35 @@ function syncJump() {
 function latest() {
   historyView.scrollTop = historyView.scrollHeight;
   syncJump();
+}
+
+function positionContextBoundary(preserveScroll = true) {
+  const target = contextBoundary && byId("room-event-" + contextBoundary.event_id);
+  if (!target && !contextLine.isConnected) return;
+  const label = target && (contextBoundary.record === 1
+    ? "Lantern’s context begins at turn " + contextBoundary.turn
+    : "Lantern’s context begins in turn " + contextBoundary.turn + " at record " + contextBoundary.record);
+  if (target && contextLine.nextElementSibling === target && contextLine.textContent === label) return;
+
+  // Moving the marker above a reader can shift the text they're reading.
+  let anchor, offset;
+  if (preserveScroll && !follow && historyView.scrollTop > 0) {
+    const top = historyView.getBoundingClientRect().top;
+    anchor = [...feed.children].find(node =>
+      node !== contextLine && node.getBoundingClientRect().bottom > top);
+    if (anchor) offset = anchor.getBoundingClientRect().top;
+  }
+  if (target) {
+    contextLine.textContent = label;
+    contextLine.setAttribute("aria-label", label);
+    if (contextLine.nextElementSibling !== target) target.before(contextLine);
+  } else {
+    contextLine.remove();
+  }
+  if (preserveScroll) {
+    if (follow) latest();
+    else if (anchor) historyView.scrollTop += anchor.getBoundingClientRect().top - offset;
+  }
 }
 
 const displayedAnnotations = new Set();
@@ -1251,6 +1289,7 @@ older.addEventListener("click", async () => {
     const offset = anchor.getBoundingClientRect().top;
     feed.prepend(...timelineNodes(page.events, page.annotations));
     if (page.events.length) earliest = page.events[0].id;
+    positionContextBoundary(false);
     older.hidden = !page.more;
     historyView.scrollTop += anchor.getBoundingClientRect().top - offset;
     syncJump();

@@ -62,8 +62,9 @@ def _window_notice(oldest, scroll, *, mode, room_turn, current_key, turn_numbers
             event = {"turn": scroll["turn"], "from": location(scroll["from_ref"]), "to": location(scroll["to_ref"]),
                      "records_removed": count, "nonblank_messages_removed": nonblank}
         data["last_batch_scroll"] = event
-    return ("Rolling window " + json.dumps(data, separators=(",", ":"))
+    text = ("Rolling window " + json.dumps(data, separators=(",", ":"))
             + "\nEarlier records remain available through history_search and history_open.")
+    return text, data["starts_at"]
 
 
 def _scaffold_message(item):
@@ -188,12 +189,13 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
         evicted = (None if previous_oldest is None else
                    max(0, min(start, positions[previous_newest] + 1) - positions[previous_oldest]))
         scroll = None
+        room_boundary = None
         if room_turn is not None:
             if mode == "batched" and evicted and not refill:
                 scroll = {"turn": room_turn, "from_ref": previous_oldest, "to_ref": oldest, "records": evicted}
-            notice = _window_notice(oldest, scroll or last_scroll, mode=mode, room_turn=room_turn,
-                                    current_key=current.key, turn_numbers=turn_numbers or {},
-                                    positions=positions, messages=messages)
+            notice, room_boundary = _window_notice(oldest, scroll or last_scroll, mode=mode, room_turn=room_turn,
+                                                   current_key=current.key, turn_numbers=turn_numbers or {},
+                                                   positions=positions, messages=messages)
         else:
             notice = SCROLL_NOTICE if start > positions.get(previous_oldest, 0) else ""
         host["content"][0]["text"] = base_text + ("\n" + notice if notice else "")
@@ -221,6 +223,8 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
                     evicted_items=evicted, prepared_input_tokens_estimate=cost,
                     estimated_text_bytes_per_token=bytes_per_token if text_token_count is None else None,
                     estimated_opaque_bytes_per_token=OPAQUE_BYTES_PER_TOKEN)
+    if room_boundary:
+        metadata["room_boundary"] = room_boundary
     if scroll:
         metadata["batch_scroll"] = scroll
     return wire, metadata

@@ -8,6 +8,7 @@ import sqlite3
 from uuid import uuid4
 
 from .context_measurement import measure_context
+from .room_context_boundary import record_boundary
 from .rolling_window import StaleRollingCursor
 from .routing import ROUTES, safe_provider
 
@@ -223,7 +224,8 @@ class Budget:
         return bool(row and row[0] in ("max_fit", "batched") and row[2] != "measured")
 
     def reserve(self, payload: dict, *, thread=None, batch_id=None, trigger=None, native_context_window=None,
-                compaction_in_progress=False, rolling_context=None, trial_scope=None, trial_mode=None, cursor_db=None) -> str:
+                compaction_in_progress=False, rolling_context=None, trial_scope=None, trial_mode=None, cursor_db=None,
+                room_path=None) -> str:
         # The worker supplies a batch ID for every admission from the managed room.
         # Measure the prepared request before taking the shared budget writer lock.
         if rolling_context is not None:
@@ -247,6 +249,8 @@ class Budget:
         # at the per-token price ceilings applied by the gateway.
         with closing(sqlite3.connect(self.path)) as db, db:
             shared_cursor = rolling_context is not None and cursor_db is not None
+            if room_path is not None:
+                db.execute("ATTACH DATABASE ? AS room_chat", (str(room_path),))
             if shared_cursor:
                 if not trial_scope:
                     raise ValueError("Shared rolling cursors require a trial scope.")
@@ -284,6 +288,10 @@ class Budget:
                 db.execute(f"INSERT INTO request_context (request_id, {', '.join(CONTEXT_FIELDS)}) "
                            f"VALUES (?, {', '.join('?' for _ in CONTEXT_FIELDS)})",
                            (request_id, *(context.get(name) for name in CONTEXT_FIELDS)))
+            if room_path is not None:
+                boundary = (rolling_context or {}).get("room_boundary") or {}
+                record_boundary(db, thread=thread, turn=boundary.get("turn"), record=boundary.get("record"),
+                                request_id=request_id)
             # An absent sort in the prepared preferences selects default routing.
             # An explicit null, an unrecognized value or missing preferences are unknown.
             provider = payload.get("provider")

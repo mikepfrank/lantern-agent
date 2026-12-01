@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 
 from .attachments import ImageAttachment, MAX_TURN_IMAGES
-from . import operator_release, room_trial_settings
+from . import operator_release, room_context_boundary, room_trial_settings
 from .chat_text import trim_reply_segment
 from .compaction_annotations import live_compaction_text
 from .local_time import central_time
@@ -125,7 +125,7 @@ class ChatStore:
                     batch_id INTEGER NOT NULL REFERENCES batches(id), thread_id TEXT NOT NULL,
                     item_id TEXT NOT NULL, event_id INTEGER UNIQUE REFERENCES events(id),
                     PRIMARY KEY(batch_id, item_id));
-            """ + SCHEMA + operator_release.SCHEMA + room_trial_settings.SCHEMA)
+            """ + SCHEMA + operator_release.SCHEMA + room_trial_settings.SCHEMA + room_context_boundary.SCHEMA)
             # Another process can open the room during an upgrade.
             db.execute("BEGIN IMMEDIATE")
             room_trial_settings.upgrade(db)
