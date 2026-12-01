@@ -27,7 +27,7 @@ def replay_windows(path, thread_id, *, window_tokens, output_reserve, pinned_tok
     for turn in iter_rollout_turns(path, thread_id):
         groups = group_turn(turn.key, (
             (f"{turn.key}/{index}", item, sizer.item_cost(item, image_tokens))
-            for index, item in enumerate(turn.items, 1)))
+            for index, item in enumerate(turn.model_items(), 1)))
         # A turn can include multiple user messages before generation. Keep
         # the complete input that triggered this opening in both comparisons.
         leading = 0

@@ -93,6 +93,31 @@ class RollingRequestTests(unittest.TestCase):
             self.prepare(active=active, native=self.scaffold + [*self.active.items, call,
                                                                 {**result, "output": "Altered result."}])
 
+    def test_tool_cutoff_requires_exact_model_copy_and_trusted_limit(self):
+        call = {"type": "function_call", "name": "test", "call_id": "c", "arguments": "{}"}
+        head, tail = "a" * 6000, "z" * 6000
+        original = {"type": "function_call_output", "call_id": "c", "output": head + "x" * 58 + tail}
+        shortened = {**original, "output": head + "…15 tokens truncated…" + tail}
+        originals = (*self.active.items, call, original)
+        active = RawTurn("b", originals, tool_output_limits={3: 3000})
+        def native(result):
+            return [*self.scaffold, *self.active.items, call, result]
+
+        for mode in ("max_fit", "batched"):
+            with self.subTest(mode=mode):
+                wire, meta = self.prepare(active=active, native=native(shortened), mode=mode)
+                self.assertEqual(wire["input"][-1], shortened)
+                self.assertEqual(meta["newest_ref"], "b/3")
+                self.assertEqual(active.items[-1], original)
+        for wrong in (original, {**shortened, "call_id": "other"},
+                      {**shortened, "output": shortened["output"].replace("15 tokens", "14 tokens")},
+                      {**shortened, "output": "b" + shortened["output"][1:]},
+                      {**shortened, "output": shortened["output"][:-1]}):
+            with self.assertRaisesRegex(ValueError, "cutoff"):
+                self.prepare(active=active, native=native(wrong))
+        with self.assertRaisesRegex(ValueError, "cutoff"):
+            self.prepare(active=RawTurn("b", originals), native=native(shortened))
+
     def test_refill_retries_after_reservation_failure_and_restores_an_intact_tool_exchange(self):
         call = {"type": "function_call", "call_id": "call-test", "name": "test", "arguments": "{}"}
         result = {"type": "function_call_output", "call_id": "call-test", "output": "Original result."}

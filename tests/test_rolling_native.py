@@ -22,6 +22,59 @@ from test_rolling_history import ROOM_BASE_515CE88
 
 @unittest.skipUnless(os.environ.get("LANTERN_TEST_CODEX") == "1", "requires native Codex")
 class RollingNativeTests(unittest.TestCase):
+    def test_truncated_tool_results_match_native_continuations_and_survive_resume(self):
+        tool = {"name": "harness_logs", "description": "Read synthetic log entries.",
+                "inputSchema": {"type": "object"}}
+        # At the native 3,000-token fallback, Codex retains 6,000 bytes at each end.
+        result_data = {"log": "a" * 6010 + "omitted" + "b" * 6020}
+        original = json.dumps(result_data)
+        omitted_tokens = (len(original) - 12000 + 3) // 4
+        visible = original[:6000] + f"…{omitted_tokens} tokens truncated…" + original[-6000:]
+        recorded_outputs = []
+
+        @contextmanager
+        def provider(body, _headers):
+            items = json.loads(body)["input"]
+            outputs = [(i["call_id"], i["output"]) for i in items if i.get("type") == "function_call_output"]
+            recorded_outputs.append(outputs)
+            if any(call == mode for call, _ in outputs):
+                item = {"type": "message", "role": "assistant", "id": f"msg_{mode}", "status": "completed",
+                        "content": [{"type": "output_text", "text": "Recorded."}]}
+            else:
+                item = {"type": "function_call", "id": f"fc_{mode}", "call_id": mode, "name": tool["name"],
+                        "arguments": "{}", "status": "completed"}
+            yield reply(len(recorded_outputs), item)
+
+        with TemporaryDirectory() as tmp:
+            home, work = Path(tmp) / "codex", Path(tmp) / "work"
+            home.mkdir()
+            work.mkdir()
+            tid = None
+            for mode in ("batched", "max_fit"):
+                bound = NativeTrialHistory(home, "Synthetic rolling trial.")
+                arm = RollingArm(history_source=bound, mode=mode, batch_size=4 if mode == "batched" else 1,
+                                 window_tokens=258400)
+                with OpenRouterGateway("fixture", route="fastest", tools=[tool], reserve=lambda *_a, **_kw: 1,
+                        settle=lambda *_: None, observe=lambda *_: None, unregistered=lambda *_: None,
+                        resuming=tid is not None, trial_rolling=arm, long_native_history=True, open_upstream=provider) as gate:
+                    result = asyncio.run(run_turn(
+                        codex_bin=os.environ.get("LANTERN_CODEX_BIN") or shutil.which("codex"),
+                        codex_home=home, workspace=work, model=MODEL, provider="lantern", persona=bound.persona,
+                        prompt=f"Inspect the {mode} log.", tools=[tool], dispatch=lambda *_: result_data,
+                        thread_id=tid, base_url=gate.base_url, env={"LANTERN_GATEWAY_TOKEN": gate.token},
+                        timeout=28, on_turn_started=bound.on_turn_started, rolling_input=True))
+                    gate.assert_turn_complete()
+                if tid is not None:
+                    self.assertEqual(result.thread_id, tid)
+                tid = result.thread_id
+            with _room_rollout(home, tid).open(encoding="utf-8") as rollout:
+                records = (json.loads(line) for line in rollout)
+                saved = [(r["payload"]["call_id"], r["payload"]["output"]) for r in records
+                         if r["type"] == "response_item" and r["payload"]["type"] == "function_call_output"]
+        self.assertEqual(recorded_outputs, [[], [("batched", visible)], [("batched", visible)],
+                                            [("batched", visible), ("max_fit", visible)]])
+        self.assertEqual(saved, [("batched", original), ("max_fit", original)])
+
     def test_fixed_local_checkpoint_bounds_large_native_envelopes(self):
         """Feasibility only: use fixed local replies without enabling resets on a worker."""
         tool = {"name": "fixture_lookup", "description": "Fetch the fixture reading.",

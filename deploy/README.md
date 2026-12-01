@@ -22,6 +22,8 @@ Both rolling modes budget one token per three UTF-8 bytes of serialized text by 
 
 Use `--bytes-per-token` in an offline replay or frozen trial, or `LANTERN_TRIAL_BYTES_PER_TOKEN` in the live worker, to change the ordinary text estimate for both rolling modes. Frozen trials save both sizing factors, window size, output reserve, batch size, route and input digest in `run.json`.
 
+For a tool result with a recorded native output limit, rolling requests and offline replay use the text Codex retained. On a continuation the worker checks this against Codex's incoming request, including the call ID, both ends of the text and the truncation marker. The full result remains in the native history.
+
 ### Selecting a policy in the private room
 
 Once the trial worker is installed, Mike can send one command on its own line in the signed-in web room or operator terminal. The Service replies in the conversation. Each admitted turn, including its tool continuations, keeps the policy chosen at its start. A command sent during a turn takes effect when the worker starts the next turn. Lantern has no tool for changing this setting.

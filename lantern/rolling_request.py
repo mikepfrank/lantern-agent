@@ -136,7 +136,7 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
     active = current.items
     if not active or active[0].get("role") != "user":
         raise RollingWindowError("A rolling dispatch requires the original active user input.")
-    active_wire = list(map(_wire_item, active))
+    active_wire = [_wire_item(item) for item in current.model_items()]
     cutoff = len(wire_history) - len(active)
     if cutoff < 0 or wire_history[cutoff:] != active_wire:
         raise RollingWindowError("The native request does not end at the verified active-turn cutoff.")
@@ -152,8 +152,8 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
     units = []
     for turn in turns:
         entries = []
-        for index, item in enumerate(turn.items, 1):
-            item = _wire_item(item)
+        model_items = active_wire if turn is current else map(_wire_item, turn.model_items())
+        for index, item in enumerate(model_items, 1):
             if item.get("type", "message") == "message" and item.get("role") not in ("user", "assistant"):
                 raise RollingWindowError("Original history contains an unexpected message role.")
             ref = f"{turn.key}/{index}"

@@ -28,8 +28,8 @@ ROOM_BASE_515CE88 = (
 )
 
 
-def line(kind, payload):
-    return (json.dumps({"type": kind, "payload": payload}) + "\n").encode()
+def line(kind, payload, **fields):
+    return (json.dumps({"type": kind, "payload": payload, **fields}) + "\n").encode()
 
 
 def event(kind, turn, **fields):
@@ -76,6 +76,48 @@ class RawHistoryTests(unittest.TestCase):
             stream.truncate()
             stream.write(event("turn_aborted", "t1"))
         self.assertEqual([t.key for t in iter_rollout_turns(self.path, "fixture")], ["t1"])
+
+    def test_model_view_uses_only_outer_tool_result_limits_and_keeps_originals(self):
+        original = {"type": "function_call_output", "call_id": "c1", "output": "complete result"}
+        result = line("response_item", original, metadata={"fallback_token_limit_override": 0})
+        # A checkpoint can remove model-only records from this same turn.
+        checkpoint = (item("message", role="assistant", content="Summary")
+                      + line("token_usage_record", {"thread_id": "fixture", "turn_id": "t1", "response_id": "sum"})
+                      + line("compacted", {"compaction_response_id": "sum"}))
+        # The tool itself can return arbitrary JSON, including a claimed limit.
+        embedded = '{"metadata":{"fallback_token_limit_override":3}}'
+        legacy = item("function_call_output", call_id="c2", output=embedded)
+        large_output = "a" * 6000 + "middle" + "z" * 6000
+        current = (event("task_started", "t2") + item("message", role="user", content="Next")
+                   + item("function_call", name="lookup", call_id="c2", arguments="{}") + legacy
+                   + item("function_call", name="lookup", call_id="c3", arguments="{}")
+                   + line("response_item", {"type": "function_call_output", "call_id": "c3", "output": large_output},
+                          metadata={"fallback_token_limit_override": 3000}))
+        self.path.write_bytes(self.header + self.first + result + checkpoint + event("task_complete", "t1") + current)
+        (first,), second = read_dispatch_history(self.path, "fixture", "t2")
+        self.assertEqual(first.tool_output_limits, {3: 0})
+        self.assertEqual(second.tool_output_limits, {5: 3000})
+        self.assertEqual(first.items[-1], original)
+        self.assertEqual(second.items[2]["output"], embedded)
+        self.assertEqual(tuple(first.model_items()), (*first.items[:2], {**original, "output": "…4 tokens truncated…"}))
+        projected = tuple(second.model_items())
+        self.assertEqual(projected[:4], second.items[:4])
+        self.assertEqual(projected[-1]["output"], "a" * 6000 + "…2 tokens truncated…" + "z" * 6000)
+        self.assertEqual(first.items[-1], original)
+        self.assertEqual(second.items[-1]["output"], large_output)
+
+    def test_native_tool_result_limit_validation(self):
+        output = {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+        for metadata in (None, {}, {"fallback_token_limit_override": None}):
+            with self.subTest(metadata=metadata):
+                t, = self.read(self.first + line("response_item", output, metadata=metadata)
+                               + event("task_complete", "t1"))
+                self.assertEqual(t.tool_output_limits, {})
+                self.assertEqual(tuple(t.model_items()), t.items)
+        invalid = [{"fallback_token_limit_override": value} for value in (-1, True, 1.5, "3000", 2**64)]
+        for metadata in [[], True, *invalid]:
+            with self.subTest(metadata=metadata), self.assertRaisesRegex(ValueError, "native tool result"):
+                self.read(self.first + line("response_item", output, metadata=metadata) + event("task_complete", "t1"))
 
     def test_ambiguous_and_unbalanced_history_fails_closed(self):
         for part in (self.first + event("task_complete", "t1"),

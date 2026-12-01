@@ -8,6 +8,7 @@ from pathlib import Path
 from .codex_session import BASE_INSTRUCTIONS
 from .compaction_annotations import checkpoint_key
 from .history_calls import MAX_LINE, _record
+from .native_tool_projection import project_tool_result
 
 
 # The production thread was created with the base shipped in 515ce88.
@@ -22,6 +23,13 @@ class RawTurn:
     # Room notices sit between originals. Keep them out of the native request
     # authentication and out of event numbering used by saved rolling cursors.
     notices_after: dict[int, tuple[str, ...]] = field(default_factory=dict)
+    # Native rollout metadata, keyed by the one-based ordinal in items.
+    tool_output_limits: dict[int, int] = field(default_factory=dict)
+
+    def model_items(self):
+        for ordinal, item in enumerate(self.items, 1):
+            limit = self.tool_output_limits.get(ordinal)
+            yield item if limit is None else project_tool_result(item, limit)
 
 
 @dataclass(frozen=True)
@@ -114,6 +122,7 @@ def _discard_checkpoint_output(items, payload, receipt, visible_messages, notice
     if not group or any(v.get("id") in visible_messages or (v.get("role") != "assistant" and v["type"] != "reasoning")
                         for v in group):
         raise ValueError("Checkpoint receipt does not identify a model-only output group.")
+    # No tool result is removed, so its original ordinal and limit stay valid.
     del items[start:]
     # A completion notification may arrive before the runtime seals its
     # checkpoint. Keep it at the surviving boundary when the summary is removed.
@@ -149,6 +158,7 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
         historical = {n.checkpoint_key: n for n in notices if n.checkpoint_key is not None}
         live = {n.item_id: n for n in notices if n.item_id is not None}
         notices_after = {}
+        tool_output_limits = {}
         visible_messages = set()
         host_items = []
         output_start = 0
@@ -208,11 +218,11 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                     if pending:
                         raise ValueError("Sealed native turn has an unmatched tool call.")
                     if items:
-                        yield RawTurn(key, tuple(items), notices_after)
+                        yield RawTurn(key, tuple(items), notices_after, tool_output_limits)
                         notices_after = {}
                     # A standalone checkpoint can have no original items. Its
                     # room marker remains immediately before the next original.
-                    key, items = None, []
+                    key, items, tool_output_limits = None, [], {}
                     output_start, receipt = 0, None
                     visible_messages.clear()
                 continue
@@ -252,6 +262,9 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                     raise ValueError("Native tool result has no matching open call.")
                 else:
                     pending.remove(call_id)
+                    limit = _tool_output_limit(record)
+                    if limit is not None:
+                        tool_output_limits[len(items) + 1] = limit
             items.append(payload)
             if item_type == "function_call_output" or payload.get("role") == "user":
                 output_start = len(items)
@@ -275,7 +288,19 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                 # the complete persona. Retain its own wire item and check its origin.
                 scaffold.extend(_instruction_item(item, persona, delta=index > 0)
                                 for index, item in enumerate(host_items))
-            yield RawTurn(key, tuple(items), notices_after)
+            yield RawTurn(key, tuple(items), notices_after, tool_output_limits)
+
+
+def _tool_output_limit(record):
+    metadata = record.get("metadata")
+    if metadata is None:
+        return None
+    if not isinstance(metadata, dict):
+        raise ValueError("Malformed native tool result metadata.")
+    limit = metadata.get("fallback_token_limit_override")
+    if limit is not None and (type(limit) is not int or not 0 <= limit < 2**64):
+        raise ValueError("Malformed native tool result token limit.")
+    return limit
 
 
 def _add_notice(notices_after, offset, notice):
