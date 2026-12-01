@@ -17,6 +17,7 @@ import time
 from . import transport
 from .budget import Budget, BudgetUnavailable, MODEL_CONTEXT_TOKENS
 from .rolling_gateway import RollingArm
+from .rolling_notice import latest_batch_scroll
 from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
 from .rolling_shadow import _RESERVATION, _write
 from .transport import (GENERATED_DELTAS, MAX_OUTPUT_TOKENS, TERMINAL_EVENTS, _completed_outcome, _frames,
@@ -39,6 +40,7 @@ class _Step:
     review: object
     speaker: str
     compaction_wire: dict | None
+    turn_numbers: dict
 
 
 def _hidden(speaker):
@@ -183,7 +185,8 @@ class RoomTrialShadow:
     """One observer for all turns of a running worker. Each /context epoch has separate ledgers."""
 
     def __init__(self, root, api_key, *, still_active, window_tokens=258400, batch_size=4,
-                 bytes_per_token=DEFAULT_BYTES_PER_TOKEN, max_steps=32, endpoint=None, open_upstream=None, queue_size=2):
+                 bytes_per_token=DEFAULT_BYTES_PER_TOKEN, max_steps=32, endpoint=None, open_upstream=None, queue_size=2,
+                 room_usage=None):
         if not api_key or not callable(still_active):
             raise ValueError("A shadow comparison requires provider access and a live room selection.")
         if (type(max_steps) is not int or not 1 <= max_steps <= 1000
@@ -193,6 +196,7 @@ class RoomTrialShadow:
                 or type(bytes_per_token) not in (int, float) or not 1 <= bytes_per_token <= 8):
             raise ValueError("Invalid limits for the room shadow comparison.")
         self.root = Path(root)
+        self.room_usage = room_usage
         self.key, self.active = api_key, still_active
         self.window, self.batch, self.bytes_per_token = window_tokens, batch_size, bytes_per_token
         self.endpoint, self.limit = endpoint, max_steps
@@ -207,7 +211,7 @@ class RoomTrialShadow:
         self._thread.start()
 
     def submit(self, *, trial, thread, batch_id, history_source, review, reservation,
-               prepared, native_input, route, wire_options, speaker="compaction", compaction_wire=None):
+               prepared, native_input, route, wire_options, speaker="compaction", compaction_wire=None, turn_numbers=None):
         """Called after the visible control's review. Freeze the native cutoff before dispatch can advance."""
         if not prepared.get("tools"):
             return False
@@ -237,7 +241,8 @@ class RoomTrialShadow:
                     options["reviewed_calls"] = lambda: receipts
                 envelope = deepcopy({k: v for k, v in prepared.items() if k != "input"})
                 item = _Step(folder, seq, trial, thread, batch_id, snapshot, envelope,
-                             deepcopy(native_input), options, review, speaker, deepcopy(compaction_wire))
+                             deepcopy(native_input), options, review, speaker, deepcopy(compaction_wire),
+                             dict(turn_numbers or {}))
                 self._idle.clear()
                 self._queue.put_nowait(item)
             except Exception:
@@ -284,7 +289,11 @@ class RoomTrialShadow:
                                                                      cursor_db=folder / 'rolling-cursors.sqlite')
                 rolling = RollingArm(history_source=lambda: step.snapshot, mode=arm, window_tokens=self.window,
                                      batch_size=batch, previous_oldest=oldest, previous_newest=newest,
-                                     bytes_per_token=self.bytes_per_token, refill=refill)
+                                     bytes_per_token=self.bytes_per_token, refill=refill,
+                                     room_turn=step.batch_id, turn_numbers=step.turn_numbers,
+                                     last_scroll=(latest_batch_scroll(self.room_usage, folder / 'rolling-cursors.sqlite',
+                                                                     step.thread, batch, step.trial)
+                                                  if arm == "batched" and self.room_usage is not None else None))
                 wire, body, receipt = rolling.admit(identity.prepare(step.prepared), step.native_input,
                                                     reserve=reserve, **step.wire_options)
             _mark(folder, step.seq, (arm,), "admitted", receipt)

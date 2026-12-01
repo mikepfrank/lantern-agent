@@ -1,6 +1,8 @@
 """Prepare summary-free Responses requests for an isolated rolling-context trial."""
 
+from bisect import bisect_left
 from dataclasses import replace
+import json
 
 from .context_measurement import measure_context
 from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN, RollingSizer
@@ -22,6 +24,46 @@ def _wire_item(item):
 
 def _host_item(item):
     return item.get("type", "message") == "message" and item.get("role") in ("system", "developer")
+
+
+def _nonblank_message(item):
+    if item["type"] != "message" or item.get("role") not in ("user", "assistant"):
+        return False
+    content = item.get("content")
+    if isinstance(content, str):
+        return bool(content and not content.isspace())
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict):
+                text = part.get("text")
+                if part.get("type") == "input_image" or (isinstance(text, str) and text and not text.isspace()):
+                    return True
+    return False
+
+
+def _window_notice(oldest, scroll, *, mode, room_turn, current_key, turn_numbers, positions, messages):
+    def location(ref):
+        if ref not in positions:
+            return None
+        native, record = ref.rsplit("/", 1)
+        number = room_turn if native == current_key else turn_numbers.get(native)
+        where = {"turn": number} if number is not None else {"turn": None, "native_turn": native}
+        return {**where, "record": int(record)}
+
+    data = {"starts_at": location(oldest)}
+    if mode == "batched":
+        event = None
+        if scroll:
+            count = scroll["records"]
+            first = positions.get(scroll["from_ref"])
+            nonblank = None
+            if first is not None and first + count <= positions.get(scroll["to_ref"], -1):
+                nonblank = bisect_left(messages, first + count) - bisect_left(messages, first)
+            event = {"turn": scroll["turn"], "from": location(scroll["from_ref"]), "to": location(scroll["to_ref"]),
+                     "records_removed": count, "nonblank_messages_removed": nonblank}
+        data["last_batch_scroll"] = event
+    return ("Rolling window " + json.dumps(data, separators=(",", ":"))
+            + "\nEarlier records remain available through history_search and history_open.")
 
 
 def _scaffold_message(item):
@@ -58,7 +100,8 @@ def _with_compaction_notices(groups, notices_after, image_tokens, sizer):
 
 def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, window_tokens,
                             batch_size=1, image_tokens=2048, previous_oldest=None,
-                            previous_newest=None, refill=False, trusted_scaffold=(), reviewed_calls=None,
+                            previous_newest=None, refill=False, room_turn=None, turn_numbers=None, last_scroll=None,
+                            trusted_scaffold=(), reviewed_calls=None,
                             image_loader=None, page_image_loader=None, image_by_digest=None,
                             offered_tools=(), text_token_count=None, bytes_per_token=DEFAULT_BYTES_PER_TOKEN):
     """Return (wire request, content-free measurement) for one verified dispatch.
@@ -105,6 +148,7 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
     if len({turn.key for turn in turns}) != len(turns):
         raise RollingWindowError("A native turn occurs twice in this rolling snapshot.")
     positions = {}
+    messages = []
     units = []
     for turn in turns:
         entries = []
@@ -114,6 +158,8 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
                 raise RollingWindowError("Original history contains an unexpected message role.")
             ref = f"{turn.key}/{index}"
             positions[ref] = len(positions)
+            if room_turn is not None and mode == "batched" and _nonblank_message(item):
+                messages.append(positions[ref])
             entries.append((ref, item, sizer.item_cost(item, image_tokens)))
         groups = group_turn(turn.key, entries)
         units.extend(_with_compaction_notices(groups, turn.notices_after, image_tokens, sizer))
@@ -126,18 +172,37 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
     pinned = sizer.text_cost({**prepared, "input": []})
     pinned += sum(sizer.item_cost(item, image_tokens) for item in scaffold)
 
-    def select(host_item):
+    def select(host_tokens):
         return select_window(units, mode=mode, window_tokens=window_tokens,
                              output_reserve=prepared["max_output_tokens"],
-                             pinned_tokens=pinned + sizer.item_cost(host_item, image_tokens),
+                             pinned_tokens=pinned + host_tokens,
                              previous_oldest=previous_oldest, batch_size=batch_size,
                              required_key=f"{current.key}/1", refill=refill)
 
-    selection = select(host)
-    moved = positions[selection.oldest_key] > positions.get(previous_oldest, 0)
-    if moved:
-        host["content"][0]["text"] += "\n" + SCROLL_NOTICE
-        selection = select(host)
+    base_text = host["content"][0]["text"]
+    selection = select(sizer.item_cost(host, image_tokens))
+    available = window_tokens - prepared["max_output_tokens"] - pinned
+    while True:
+        oldest = selection.oldest_key
+        start = positions[oldest]
+        evicted = (None if previous_oldest is None else
+                   max(0, min(start, positions[previous_newest] + 1) - positions[previous_oldest]))
+        scroll = None
+        if room_turn is not None:
+            if mode == "batched" and evicted and not refill:
+                scroll = {"turn": room_turn, "from_ref": previous_oldest, "to_ref": oldest, "records": evicted}
+            notice = _window_notice(oldest, scroll or last_scroll, mode=mode, room_turn=room_turn,
+                                    current_key=current.key, turn_numbers=turn_numbers or {},
+                                    positions=positions, messages=messages)
+        else:
+            notice = SCROLL_NOTICE if start > positions.get(previous_oldest, 0) else ""
+        host["content"][0]["text"] = base_text + ("\n" + notice if notice else "")
+        notice_tokens = sizer.item_cost(host, image_tokens)
+        if selection.history_tokens + notice_tokens <= available:
+            break
+        # The notice describes this exact candidate and can change length at
+        # the next boundary. Try the next legal opening without skipping one.
+        selection = select(available - selection.history_tokens + 1)
     kept = [item for unit in selection.units for item in unit.items]
     newest_user = max(i for i, item in enumerate(kept) if item.get("role") == "user")
     items = scaffold + kept[:newest_user] + [host] + kept[newest_user:]
@@ -151,11 +216,10 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
             f"{window_tokens - prepared['max_output_tokens']:,} are available in the {window_tokens:,}-token "
             f"window after reserving {prepared['max_output_tokens']:,} for output.")
     metadata = measure_context(wire, native_context_window=window_tokens)
-    start = positions[selection.oldest_key]
-    evicted = (None if previous_oldest is None else
-               max(0, min(start, positions[previous_newest] + 1) - positions[previous_oldest]))
     metadata.update(mode=mode, batch_size=batch_size if mode == "batched" else 1,
                     oldest_ref=selection.oldest_key, newest_ref=f"{current.key}/{len(active)}",
                     evicted_items=evicted, prepared_input_tokens_estimate=cost,
                     estimated_text_bytes_per_token=bytes_per_token if text_token_count is None else None)
+    if scroll:
+        metadata["batch_scroll"] = scroll
     return wire, metadata

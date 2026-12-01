@@ -481,7 +481,7 @@ async def main(args):
                    notify=None, on_message=None, scheduled=False, batch_id=None, trigger=None, input_parts=None,
                    context_trial=None):
         persona = personas.select(thread, supplied)
-        trial = (await asyncio.to_thread(room_trial.start_turn, context_trial, codex_home, persona, thread, ledger)
+        trial = (await asyncio.to_thread(room_trial.start_turn, context_trial, codex_home, persona, thread, ledger, batch_id)
                  if context_trial else None)
         positions = []
         tools = tool_registry(notify)

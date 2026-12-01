@@ -41,7 +41,8 @@ class NativeTrialHistory:
 class RollingArm:
     def __init__(self, *, history_source, mode, window_tokens, batch_size=1, image_tokens=2048,
                  trusted_scaffold=(), previous_oldest=None, previous_newest=None, text_token_count=None,
-                 bytes_per_token=DEFAULT_BYTES_PER_TOKEN, refill=False):
+                 bytes_per_token=DEFAULT_BYTES_PER_TOKEN, refill=False, room_turn=None,
+                 turn_numbers=None, last_scroll=None):
         self.history_source = history_source
         self.mode = mode
         self.window_tokens = window_tokens
@@ -52,6 +53,9 @@ class RollingArm:
         self.bytes_per_token = bytes_per_token
         self.cursor = (previous_oldest, previous_newest)
         self.refill = refill
+        self.room_turn = room_turn
+        self.turn_numbers = turn_numbers
+        self.last_scroll = last_scroll
         self._lock = Lock()
 
     def admit(self, prepared, native_input, *, reserve, **wire_options):
@@ -71,7 +75,8 @@ class RollingArm:
                 prepared, native_input, sealed, current, mode=self.mode, window_tokens=self.window_tokens,
                 batch_size=self.batch_size, image_tokens=self.image_tokens, trusted_scaffold=scaffold,
                 previous_oldest=oldest, previous_newest=newest, text_token_count=self.text_token_count,
-                bytes_per_token=self.bytes_per_token, refill=self.refill, **wire_options)
+                bytes_per_token=self.bytes_per_token, refill=self.refill, room_turn=self.room_turn,
+                turn_numbers=self.turn_numbers, last_scroll=self.last_scroll, **wire_options)
             body = json.dumps(wire, allow_nan=False, separators=(",", ":")).encode()
             # The usual inbound cap covers short authenticated image references.
             # Preparing the wire body can expand up to four of them into PNGs.
@@ -81,5 +86,7 @@ class RollingArm:
             selection = {**selection, "previous_oldest": oldest, "previous_newest": newest, "refill": self.refill}
             reservation = reserve(wire, rolling_context=selection)
             self.cursor = next_cursor
+            if selection.get("batch_scroll"):
+                self.last_scroll = selection["batch_scroll"]
             self.refill = False
             return wire, body, reservation

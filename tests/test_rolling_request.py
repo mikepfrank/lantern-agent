@@ -19,6 +19,14 @@ def notice(text):
     return message("developer", [{"type": "input_text", "text": text}])
 
 
+def window_notice(wire):
+    lines = [line for item in wire["input"] if item.get("role") == "developer"
+             and isinstance(item["content"], list) for part in item["content"]
+             for line in part["text"].splitlines() if line.startswith("Rolling window ")]
+    line, = lines
+    return json.loads(line.removeprefix("Rolling window "))
+
+
 class RollingRequestTests(unittest.TestCase):
     def setUp(self):
         self.scaffold = [message("developer", "Current room instructions.")]
@@ -136,6 +144,70 @@ class RollingRequestTests(unittest.TestCase):
                 self.assertEqual(wire["input"][-7:], [*self.active.items, *group, notice("first"), notice("second")])
                 self.assertEqual((continued["oldest_ref"], continued["newest_ref"], continued["evicted_items"]),
                                  ("a/1", "b/5", 0))
+
+    def test_initial_fit_partial_refill_and_steady_window_keep_distinct_scroll_history(self):
+        old = RawTurn("a", (message("user", "x" * 60000), message("assistant", "Recovered ending.")))
+        mid = RawTurn("m", (message("user", "Middle question."),))
+        options = dict(sealed=[old, mid], mode="batched", room_turn=14, turn_numbers={"a": 8, "m": 10})
+        initial, _ = self.prepare(**options)
+        self.assertEqual(window_notice(initial), {"starts_at": {"turn": 10, "record": 1}, "last_batch_scroll": None})
+        prior_scroll = {"turn": 11, "from_ref": "a/1", "to_ref": "m/1", "records": 2}
+        filled, meta = self.prepare(refill=True, previous_oldest="m/1", previous_newest="m/1",
+                                    last_scroll=prior_scroll, **options)
+        expected = {"starts_at": {"turn": 8, "record": 2}, "last_batch_scroll": {
+            "turn": 11, "from": {"turn": 8, "record": 1}, "to": {"turn": 10, "record": 1},
+            "records_removed": 2, "nonblank_messages_removed": 2}}
+        self.assertEqual(window_notice(filled), expected)
+        self.assertEqual((meta["oldest_ref"], meta["evicted_items"]), ("a/2", 0))
+        steady, _ = self.prepare(previous_oldest="a/2", previous_newest="b/1",
+                                 last_scroll=prior_scroll, **options)
+        self.assertEqual(window_notice(steady), expected)
+        unresolved, _ = self.prepare(sealed=[old], mode="max_fit", room_turn=14)
+        self.assertEqual(window_notice(unresolved), {"starts_at": {"turn": None, "native_turn": "a", "record": 2}})
+
+    def test_continuation_scroll_counts_dropped_messages_and_persists_only_on_admission(self):
+        pixels = SIGNATURE + b"probe"
+        image = {"type": "input_image", "image_url": image_reference(4, hashlib.sha256(pixels).hexdigest())}
+        call = {"type": "function_call", "name": "test", "call_id": "old-call", "arguments": "{}"}
+        result = {"type": "function_call_output", "call_id": "old-call", "output": "Tool text."}
+        old = RawTurn("a", (message("user", "x" * 3200), message("assistant", " \n"),
+                            {"type": "reasoning", "summary": []}, call, result, message("user", [image]),
+                            message("assistant", [{"type": "output_text", "text": "A real reply."}])))
+        active = self.active
+        arm = RollingArm(history_source=lambda: ([old], active), mode="batched", window_tokens=5500,
+                         batch_size=4, trusted_scaffold=self.scaffold, room_turn=23, turn_numbers={"a": 18})
+        reserve = Mock(side_effect=["opening", ValueError("budget busy"), "retry", "next"])
+        def admit():
+            wire, _, _ = arm.admit(self.prepared, [*self.scaffold, *active.items], reserve=reserve,
+                                   image_by_digest=lambda *_: pixels)
+            return window_notice(wire)
+
+        self.assertEqual(admit(), {"starts_at": {"turn": 18, "record": 1}, "last_batch_scroll": None})
+        active = RawTurn("b", (*active.items, {**call, "call_id": "new-call"},
+                              {**result, "call_id": "new-call", "output": "y" * 9000}))
+        with self.assertRaisesRegex(ValueError, "budget busy"):
+            admit()
+        self.assertEqual(arm.cursor, ("a/1", "b/1"))
+        self.assertIsNone(arm.last_scroll)
+        expected = {"starts_at": {"turn": 23, "record": 1}, "last_batch_scroll": {
+            "turn": 23, "from": {"turn": 18, "record": 1}, "to": {"turn": 23, "record": 1},
+            "records_removed": 7, "nonblank_messages_removed": 3}}
+        self.assertEqual(admit(), expected)
+        self.assertEqual(admit(), expected)
+        self.assertEqual(reserve.call_args.kwargs["rolling_context"]["evicted_items"], 0)
+
+    def test_current_opening_notice_counts_toward_capacity_even_before_any_scroll(self):
+        old = RawTurn("a", (message("user", "Earlier question " * 100),))
+        options = dict(sealed=[old], mode="batched", room_turn=21, turn_numbers={"a": 20})
+        _, metered = self.prepare(**options)
+        limit = metered["prepared_input_tokens_estimate"] + self.prepared["max_output_tokens"]
+        for available, first in ((limit, 20), (limit - 1, 21)):
+            with self.subTest(available=available):
+                wire, meta = self.prepare(window_tokens=available, **options)
+                self.assertEqual(window_notice(wire), {"starts_at": {"turn": first, "record": 1},
+                                                       "last_batch_scroll": None})
+                self.assertLessEqual(meta["prepared_input_tokens_estimate"] + self.prepared["max_output_tokens"],
+                                     available)
 
     def test_markers_count_against_the_window_and_expire_with_their_anchors(self):
         items = (message("user", "Older " * 160), message("assistant", "Old answer."))
