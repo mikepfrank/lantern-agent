@@ -22,16 +22,21 @@ class BudgetTests(unittest.TestCase):
                        "prepared_input_tokens_estimate": 250, "oldest_ref": "a/1", "newest_ref": "b/2",
                        "previous_oldest": None, "previous_newest": None, "evicted_items": None}
             ledger.reserve(wire, thread="trial", batch_id=1, rolling_context=context)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("ALTER TABLE request_context DROP COLUMN estimated_opaque_bytes_per_token")
             restarted = Budget(path, Decimal(".1"))
             self.assertEqual(restarted.latest_rolling_cursor("trial", "batched", 4), ("a/1", "b/2"))
             self.assertEqual(restarted.latest_rolling_cursor("trial", "batched", 2), (None, None))
             with self.assertRaisesRegex(ValueError, "cursor changed"):
                 restarted.reserve(wire, thread="trial", batch_id=2, rolling_context=context)
             next_window = {**context, "previous_oldest": "a/1", "previous_newest": "b/2",
-                           "oldest_ref": "b/1", "newest_ref": "c/3", "evicted_items": 1}
+                           "oldest_ref": "b/1", "newest_ref": "c/3", "evicted_items": 1,
+                           "estimated_opaque_bytes_per_token": 4}
             restarted.reserve(wire, thread="trial", batch_id=2, rolling_context=next_window)
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM requests").fetchone(), (2,))
+                self.assertEqual(db.execute("SELECT estimated_opaque_bytes_per_token FROM request_context ORDER BY rowid")
+                                 .fetchall(), [(None,), (4,)])
                 self.assertEqual(db.execute("""SELECT oldest_ref,newest_ref,evicted_items,prepared_input_tokens_estimate
                     FROM request_context ORDER BY rowid DESC LIMIT 1""").fetchone(), ("b/1", "c/3", 1, 250))
             restarted.reserve(wire, thread="trial", batch_id=3, rolling_context=context,

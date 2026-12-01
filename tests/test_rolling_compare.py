@@ -39,12 +39,16 @@ class MatchedReceiptTests(unittest.TestCase):
         # In the opposite order in the independent ledger.
         y = self.receipt("batched", None, 25, None, None, provider="Fixture B", outcome="failed")
         x = self.receipt("batched", "0", 15, 0, 110)
+        with closing(sqlite3.connect(self.ledgers["batched"])) as db, db:
+            db.execute("UPDATE request_context SET estimated_opaque_bytes_per_token=4 WHERE request_id=?", (x,))
         wrong = self.receipt("batched", ".04", 55, 2, 120, mode="compaction")
         result = self.compare([{"step": "trial.1", "compaction": a, "batched": x},
                                {"step": "trial.2", "compaction": b, "batched": y},
                                {"step": "trial.3", "compaction": None, "batched": wrong},
                                {"step": "trial.4", "compaction": "0" * 32, "batched": None}])
         self.assertEqual(result["matched_steps"], 2)
+        self.assertEqual(result["steps"][0]["arms"]["batched"]["estimated_opaque_bytes_per_token"], 4)
+        self.assertIsNone(result["steps"][1]["arms"]["batched"]["estimated_opaque_bytes_per_token"])
         self.assertEqual(result["provider_agreement"], {"known_steps": 2, "agreeing_steps": 1})
         self.assertEqual(result["route_agreement"]["agreeing_steps"], 2)
         control = result["matched_manifest_steps"]["compaction"]

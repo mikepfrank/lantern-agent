@@ -1,7 +1,7 @@
 """Offline comparison of rolling windows at the openings of recorded native turns."""
 
 from .rolling_history import iter_rollout_turns
-from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN, RollingSizer
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN, OPAQUE_BYTES_PER_TOKEN, RollingSizer
 from .rolling_window import group_turn, select_window
 
 
@@ -64,6 +64,7 @@ def replay_windows(path, thread_id, *, window_tokens, output_reserve, pinned_tok
     report = {"window_tokens": window_tokens, "output_reserve": output_reserve,
               "pinned_tokens": pinned_tokens, "tokens_per_image_estimate": max(image_tokens, 256),
               "estimated_text_bytes_per_token": bytes_per_token,
+              "estimated_opaque_bytes_per_token": OPAQUE_BYTES_PER_TOKEN,
               "batch_size": batch_size, "sealed_turns_without_leading_user_input": skipped,
               "modes": summaries,
               "basis": "One projection per sealed turn with leading user input. Sizing uses the rolling "

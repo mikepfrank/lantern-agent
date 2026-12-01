@@ -15,7 +15,7 @@ from .budget import Budget, MODEL_CONTEXT_TOKENS
 from .digest_prefix import normalize_digest_prefix
 from .rolling_gateway import RollingArm
 from .rolling_history import RawTurn
-from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN, OPAQUE_BYTES_PER_TOKEN
 from .rolling_trial import _Provider, _message
 from .rolling_window import group_turn
 from .routing import validate_route
@@ -206,7 +206,8 @@ def run_frozen_trial(cases_path, output_dir, *, mode="offline", route="fastest",
     _write(destination / "run.json", {"mode": mode, "model": MODEL, "route": route, "cases_sha256": digest,
            "trial_scope": scope, "endpoint": endpoint,
            "window_tokens": window_tokens, "batch_size": batch_size, "output_reserve": MAX_OUTPUT_TOKENS,
-           "estimated_text_bytes_per_token": bytes_per_token, "steps": len(cases), "admission_cap": max_requests,
+           "estimated_text_bytes_per_token": bytes_per_token, "estimated_opaque_bytes_per_token": OPAQUE_BYTES_PER_TOKEN,
+           "steps": len(cases), "admission_cap": max_requests,
            "maximum_at_risk_usd": str(_RESERVATION * attempts) if mode == "openrouter" else "0"})
     source = "offline_fixture" if mode == "offline" else "openrouter"
     manifest = {"source": source, "steps": [{"step": key, **dict.fromkeys(ARMS)} for key, *_ in cases]}

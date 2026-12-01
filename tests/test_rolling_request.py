@@ -8,6 +8,8 @@ from lantern.image_ref import image_reference
 from lantern.rolling_gateway import RollingArm
 from lantern.rolling_history import RawTurn
 from lantern.rolling_request import SCROLL_NOTICE, prepare_rolling_request
+from lantern.rolling_sizing import RollingSizer
+from lantern.rolling_window import RollingCapacityError
 from lantern.transport import ProtocolError
 
 
@@ -246,11 +248,9 @@ class RollingRequestTests(unittest.TestCase):
         self.prepared["tools"][0]["description"] = "x" * 2200
         self.prepared["instructions"] += "y" * 2500
         active = RawTurn("b", (*self.active.items, {"type": "reasoning", "encrypted_content": "z" * 3000}))
-        wire, meta = self.prepare(active=active)
-        self.assertGreater(meta["prepared_input_tokens_estimate"], 3000 + (2200 + 2500) // 3)
+        wire, meta = self.prepare(active=active, window_tokens=4500)
+        self.assertGreater(meta["prepared_input_tokens_estimate"], 750 + (2200 + 2500) // 3)
         self.assertIn("z" * 3000, json.dumps(wire))
-        with self.assertRaisesRegex(ValueError, "required history"):
-            self.prepare(active=active, window_tokens=4500)
         _, calibrated = self.prepare(active=active, text_token_count=lambda text: (len(text) + 1) // 2)
         self.assertGreater(calibrated["prepared_input_tokens_estimate"], meta["prepared_input_tokens_estimate"])
         self.assertIsNone(calibrated["estimated_text_bytes_per_token"])
@@ -258,7 +258,32 @@ class RollingRequestTests(unittest.TestCase):
             base = RawTurn("b", (*self.active.items, {"type": "reasoning", "encrypted_content": ""}))
             _, before = self.prepare(active=base, bytes_per_token=factor)
             _, after = self.prepare(active=active, bytes_per_token=factor)
-            self.assertEqual(after["prepared_input_tokens_estimate"] - before["prepared_input_tokens_estimate"], 3000)
+            self.assertEqual(after["prepared_input_tokens_estimate"] - before["prepared_input_tokens_estimate"], 750)
+
+    def test_reasoning_summary_and_item_framing_are_metered_separately_from_opaque_bytes(self):
+        counter = Mock(side_effect=len)
+        sizer = RollingSizer(text_token_count=counter)
+        shape = {"type": "reasoning", "encrypted_content": "",
+                 "content": [{"type": "reasoning_text", "text": "First consider the candidate moves."}],
+                 "summary": [{"type": "summary_text", "text": "Working through a position."}]}
+        for opaque, tokens in (("", 0), ("abcd", 1), ("é界", 2)):
+            with self.subTest(opaque=opaque):
+                counter.reset_mock()
+                cost = sizer.item_cost({**shape, "encrypted_content": opaque}, image_tokens=256)
+                counter.assert_called_once()
+                encoded_shape, = counter.call_args.args
+                self.assertEqual(json.loads(encoded_shape), shape)
+                self.assertEqual(cost, len(encoded_shape) + 1 + tokens)
+
+    def test_batched_window_keeps_large_active_reasoning_and_rejects_an_oversized_turn(self):
+        record = {"type": "reasoning", "encrypted_content": "r" * 4000}
+        active = RawTurn("b", self.active.items + (record,) * 8)
+        options = dict(sealed=[], mode="batched", batch_size=4, window_tokens=16384)
+        wire, _ = self.prepare(active=active, **options)
+        self.assertEqual(wire["input"][-len(active.items):], list(active.items))
+        oversized = RawTurn("b", active.items + (record,) * 10)
+        with self.assertRaisesRegex(RollingCapacityError, "required history"):
+            self.prepare(active=oversized, **options)
 
     def test_calibrated_default_keeps_previous_turns_and_prices_multibyte_text(self):
         active = RawTurn("b", (message("user", "x" * 1800 + "中" * 400),))

@@ -116,15 +116,19 @@ class ContextCostReportTests(unittest.TestCase):
         self.assertEqual(result["requests"]["input_estimate_calibration"]["paired_requests"], 5)
 
     def test_changed_sizing_is_a_separate_trial_cohort_with_no_invented_legacy_factor(self):
-        for minute, factor in enumerate((None, 3, 3.2)):
+        for minute, (text_factor, opaque_factor) in enumerate(((None, None), (3, None), (3, 1), (3, 4), (3, 4), (3.2, 4))):
             receipt = self.receipt(1, DAY + f"T00:{minute:02}:00Z", "A", "0", 100, 0, mode="batched")
             with closing(sqlite3.connect(self.ledger.path)) as db, db:
                 db.execute("""UPDATE request_context SET trial_scope='trial', trial_mode='pinned',
-                              oldest_ref='a', estimated_text_bytes_per_token=? WHERE request_id=?""", (factor, receipt))
+                              evicted_items=4, batch_size=4, oldest_ref=?, estimated_text_bytes_per_token=?,
+                              estimated_opaque_bytes_per_token=? WHERE request_id=?""",
+                           (str(minute), text_factor, opaque_factor, receipt))
         report = context_cost_report(self.state, DAY, DAY, calls=True)
-        self.assertEqual([(r["estimated_text_bytes_per_token"], r["admitted_requests"]) for r in report["room_trial_requests"]],
-                         [(None, 1), (3, 1), (3.2, 1)])
-        self.assertTrue(all(r["oldest_changed"] is None for r in report["calls"]))
+        for name in ("room_trial_requests", "rolling_requests_by_phase"):
+            self.assertEqual([(r["estimated_text_bytes_per_token"], r["estimated_opaque_bytes_per_token"],
+                               r["admitted_requests"]) for r in report[name]],
+                             [(None, None, 1), (3, None, 1), (3, 1, 1), (3, 4, 2), (3.2, 4, 1)])
+        self.assertEqual([r["oldest_changed"] for r in report["calls"]], [None, None, None, None, True, None])
 
     def test_first_normal_dispatch_requires_a_completed_usable_compaction(self):
         def attempt(time, **kwargs):

@@ -18,7 +18,9 @@ python -m lantern rolling-trial-compare trial-readings/receipts.json \
 
 The default run uses an offline responder. An operator can explicitly select OpenRouter with `--openrouter`, the reviewed fixture's `--expected-sha256` prefix, and total limits in `--max-requests` and `--max-usd`. Use a fresh output directory. Only run this mode on fixture text selected for sending to the provider. The trial uses its own ledgers, keeps answers private for scoring and replays the specified tool outcomes. Inspect unmapped steps, unpriced attempts and provider changes before interpreting any comparison.
 
-Both rolling modes budget one token per three UTF-8 bytes of serialized text by default. Opaque reasoning keeps its one-token-per-byte allowance, and images have a separate allowance. Compare the estimates with actual provider input tokens in the `context-costs` report. Its room-trial groups record the sizing factor used for new rolling requests. Older receipts have no recorded factor. Use `--bytes-per-token` in an offline replay or frozen trial, or `LANTERN_TRIAL_BYTES_PER_TOKEN` in the live worker, to change the factor for both rolling modes. Frozen trials save the factor, window size, output reserve, batch size, route and input digest in `run.json`.
+Both rolling modes budget one token per three UTF-8 bytes of serialized text by default. They estimate the provider’s opaque reasoning field separately at one token per four serialized bytes, rounded up per field. Readable reasoning uses the ordinary text estimate. Images have their own allowance. Compare the estimates with provider-reported input tokens in the `context-costs` report. Its room-trial groups distinguish the text and opaque sizing factors. Earlier workers counted each opaque byte as one token. Their receipts lack the separate opaque sizing field.
+
+Use `--bytes-per-token` in an offline replay or frozen trial, or `LANTERN_TRIAL_BYTES_PER_TOKEN` in the live worker, to change the ordinary text estimate for both rolling modes. Frozen trials save both sizing factors, window size, output reserve, batch size, route and input digest in `run.json`.
 
 ### Selecting a policy in the private room
 

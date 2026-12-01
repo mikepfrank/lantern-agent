@@ -15,6 +15,12 @@ def _fraction(part, total):
     return round(part / total, 6) if total else None
 
 
+def _group_order(entry):
+    """Sort missing cohort fields before known values, retaining numeric order."""
+    key, _ = entry
+    return tuple((field is not None, field) for field in key)
+
+
 def _input_estimate_calibration(rows):
     pairs = []
     for row in rows:
@@ -81,7 +87,8 @@ def _compare_requests(rows):
             continue
         # A rollout may be upgraded mid-period, so skip boundary comparisons across modes.
         if all(row.get(field) == prior.get(field) for field in (
-                "mode", "batch_size", "trial_scope", "trial_mode", "estimated_text_bytes_per_token")):
+                "mode", "batch_size", "trial_scope", "trial_mode",
+                "estimated_text_bytes_per_token", "estimated_opaque_bytes_per_token")):
             field = "oldest_ref" if row.get("mode") in ("max_fit", "batched") else "oldest_fingerprint"
             if row.get(field) and prior.get(field):
                 row["oldest_changed"] = row[field] != prior[field]
@@ -150,31 +157,35 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
     groups, kinds, rolling, trials = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
     for row in rows:
         groups[row.get("mode"), row.get("provider")].append(row)
+        text_factor = row.get("estimated_text_bytes_per_token")
+        opaque_factor = row.get("estimated_opaque_bytes_per_token")
         if row.get("trial_scope"):
             trials[row["trial_scope"], row["trial_mode"], row["mode"], row.get("provider"),
-                   row.get("estimated_text_bytes_per_token")].append(row)
+                   text_factor, opaque_factor].append(row)
         if row.get("request_kind"):
             kinds[row["request_kind"]].append(row)
         if row.get("mode") in ("max_fit", "batched"):
             evicted = row.get("evicted_items")
             phase = "initial" if evicted is None else ("scroll" if evicted else "steady")
-            rolling[row["mode"], row["batch_size"], phase].append(row)
+            rolling[row["mode"], row["batch_size"], phase, text_factor, opaque_factor].append(row)
     report = {
         "start_day": start_day, "end_day": end_day, "requests": _summarize(rows),
         "requests_by_mode_and_provider": [{"mode": mode, "provider": provider, **_summarize(group)}
-            for (mode, provider), group in sorted(groups.items(), key=lambda kv: tuple(s or "" for s in kv[0]))],
+            for (mode, provider), group in sorted(groups.items(), key=_group_order)],
         "requests_by_observed_kind": {kind: _summarize(group) for kind, group in sorted(kinds.items())},
         "room_trial_requests": [
             {"scope": scope, "selection": selection, "speaker": speaker, "provider": provider,
-             "estimated_text_bytes_per_token": bytes_per_token,
+             "estimated_text_bytes_per_token": text_factor, "estimated_opaque_bytes_per_token": opaque_factor,
              "native_clock_measured": sum(r.get("trial_carrier_usage") == "measured" for r in group),
              "native_clock_unavailable": sum(r.get("trial_carrier_usage") == "unavailable" for r in group),
              **_summarize(group)}
-            for (scope, selection, speaker, provider, bytes_per_token), group in
-            sorted(trials.items(), key=lambda kv: tuple(s or "" for s in kv[0][:4]) + (kv[0][4] or 0,))],
+            for (scope, selection, speaker, provider, text_factor, opaque_factor), group in
+            sorted(trials.items(), key=_group_order)],
         "rolling_requests_by_phase": [
-            {"mode": mode, "batch_size": size, "phase": phase, **_summarize(group)}
-            for (mode, size, phase), group in sorted(rolling.items())],
+            {"mode": mode, "batch_size": size, "phase": phase, "estimated_text_bytes_per_token": text_factor,
+             "estimated_opaque_bytes_per_token": opaque_factor, **_summarize(group)}
+            for (mode, size, phase, text_factor, opaque_factor), group in
+            sorted(rolling.items(), key=_group_order)],
         "first_tool_dispatches_after_usable_compaction":
             _summarize([r for r in rows if r.get("first_tool_dispatch_after_usable_compaction")]),
         "room_turns": room_turn_metrics(state, start_day, end_day, context=True),
@@ -187,7 +198,8 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
             "in tokens, zero if every paired estimate covered usage, or null if no pairs exist. "
             "Settled spend includes confirmed zero charges and is a lower bound while any charge is outstanding. "
             "TTFT includes the first generated delta on every request with observed timing. "
-            "Opening comparisons use adjacent admissions with the same thread, mode, batch size, trial selection and text sizing. "
+            "Opening comparisons use adjacent admissions with the same thread, mode, batch size, trial selection, "
+            "text sizing and opaque reasoning sizing. Trial and rolling phase groups retain missing sizing factors as null. "
             "Room trial requests cover the visible policy. Separate hidden-arm ledgers join through the trial manifest. "
             "Rolling tracks the original event reference. Compaction uses a fingerprint of the first visible item. "
             "The post-compaction request sample starts at an observed usable, completed native compaction "

@@ -9,6 +9,7 @@ from .rolling_window import RollingWindowError
 # The initial live sample had a median near four UTF-8 bytes per reported token.
 # Use three for text to leave headroom for denser content and provider framing.
 DEFAULT_BYTES_PER_TOKEN = 3
+OPAQUE_BYTES_PER_TOKEN = 4
 
 
 class RollingSizer:
@@ -29,7 +30,10 @@ class RollingSizer:
 
     def item_cost(self, item, image_tokens):
         shaped, images, opaque = _text_shape(item)
-        # The prose calibration does not apply to opaque reasoning or pixels.
-        # Subtract the quotes already in the empty placeholder.
-        opaque_tokens = len(_canonical_bytes(item["encrypted_content"])) - 2 if opaque else 0
+        opaque_tokens = 0
+        if opaque:
+            # A provider replay field is serialized for transport. Its tokenizer
+            # cost cannot be read off its serialized byte count.
+            opaque_bytes = len(_canonical_bytes(item["encrypted_content"])) - 2
+            opaque_tokens = math.ceil(opaque_bytes / OPAQUE_BYTES_PER_TOKEN)
         return self.text_cost(shaped) + opaque_tokens + images * max(image_tokens, 256) + 1

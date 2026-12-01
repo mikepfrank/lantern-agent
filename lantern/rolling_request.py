@@ -5,7 +5,7 @@ from dataclasses import replace
 import json
 
 from .context_measurement import measure_context
-from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN, RollingSizer
+from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN, OPAQUE_BYTES_PER_TOKEN, RollingSizer
 from .rolling_window import RollingCapacityError, RollingWindowError, group_turn, select_window
 from .transport import _prepare_input, _with_request_context
 
@@ -219,7 +219,8 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
     metadata.update(mode=mode, batch_size=batch_size if mode == "batched" else 1,
                     oldest_ref=selection.oldest_key, newest_ref=f"{current.key}/{len(active)}",
                     evicted_items=evicted, prepared_input_tokens_estimate=cost,
-                    estimated_text_bytes_per_token=bytes_per_token if text_token_count is None else None)
+                    estimated_text_bytes_per_token=bytes_per_token if text_token_count is None else None,
+                    estimated_opaque_bytes_per_token=OPAQUE_BYTES_PER_TOKEN)
     if scroll:
         metadata["batch_scroll"] = scroll
     return wire, metadata
