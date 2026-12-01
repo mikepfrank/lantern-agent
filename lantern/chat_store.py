@@ -109,6 +109,8 @@ class ChatStore:
                     outcome INTEGER REFERENCES events(id), finished_at TEXT);
                 CREATE UNIQUE INDEX IF NOT EXISTS single_active_batch
                     ON batches(status) WHERE status = 'active';
+                CREATE INDEX IF NOT EXISTS deferred_batch_outcome
+                    ON batches(outcome) WHERE status = 'deferred';
                 CREATE TABLE IF NOT EXISTS inbox (
                     event_id INTEGER PRIMARY KEY REFERENCES events(id),
                     batch_id INTEGER REFERENCES batches(id), steered INTEGER NOT NULL DEFAULT 0);

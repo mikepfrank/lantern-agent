@@ -20,6 +20,7 @@ from lantern.budget import Budget
 from lantern.chat_store import ChatStore
 from lantern.compaction_annotations import ANNOTATIONS_SCHEMA
 from lantern.operator_review import ReviewRoom
+from lantern.scheduler import DailyBudgetHold
 from lantern.web import PAGE_SIZE, RoomServer
 from test_attachments import chunk, png, upload
 
@@ -129,6 +130,61 @@ class WebRoomTests(unittest.TestCase):
                          [event["id"] for event in self.request("GET", "/api/export")[2]["events"]])
         admit(None)
         self.assertIsNone(boundary())
+
+    def test_turn_labels_follow_claims_on_empty_polls_and_only_mark_opening_inputs(self):
+        first = self.store.submit("Two inputs")
+        second = self.store.submit("in one turn")
+        initial = self.request("GET", "/api/room")[2]
+        self.assertEqual(([], 0), (initial["turn_starts"], initial["turn_cursor"]))
+        batch = self.store.claim()
+        live = self.request("GET", f"/api/room?after={second}&after_turn=0")[2]
+        start = {"turn": batch.id, "event_id": first}
+        self.assertEqual(([], [start], batch.id), (live["events"], live["turn_starts"], live["turn_cursor"]))
+        self.store.submit("Steering input")
+        self.store.claim_steer(batch.id)
+        self.store.notify(batch.id, "Update", "update")
+        self.store.fail(batch.id, "Unavailable")
+        self.store.initialize_heartbeat(60)
+        wake = self.store.claim()
+        self.assertEqual("system", wake.messages[0].role)
+        wake_start = {"turn": wake.id, "event_id": wake.messages[0].id}
+        with patch("lantern.web.PAGE_SIZE", 2):
+            latest = self.request("GET", "/api/room")[2]
+            self.assertEqual([wake_start], latest["turn_starts"])
+            middle = self.request("GET", f"/api/room?before={latest['events'][0]['id']}")[2]
+            self.assertEqual([], middle["turn_starts"])
+            oldest = self.request("GET", f"/api/room?before={middle['events'][0]['id']}")[2]
+            self.assertEqual([start], oldest["turn_starts"])
+        self.assertNotIn("turn_starts", self.request("GET", "/api/export")[2])
+
+    def test_turn_label_moves_to_deferral_receipt_when_an_input_is_requeued(self):
+        first = self.store.submit("Retry me")
+        batch = self.store.claim()
+        self.assertEqual([{"turn": batch.id, "event_id": first}], self.request("GET", "/api/room")[2]["turn_starts"])
+        self.store.defer_for_budget(batch.id, DailyBudgetHold(dispatched=False, reset_at=self.store.clock()))
+        receipt = self.store.events()[-1].id
+        retry = self.store.claim()
+        self.assertEqual(first, retry.messages[0].id)
+        expected = [{"turn": batch.id, "event_id": receipt, "deferred": True}, {"turn": retry.id, "event_id": first}]
+        live = self.request("GET", f"/api/room?after={receipt}&after_turn={batch.id}")[2]
+        self.assertEqual(([], expected), (live["events"], live["turn_starts"]))
+        self.store.defer_for_budget(retry.id, DailyBudgetHold(dispatched=True, reset_at=self.store.clock()))
+        self.assertEqual(expected, self.request("GET", "/api/room")[2]["turn_starts"])
+
+    def test_turn_label_cursor_catches_up_in_bounded_pages_after_reconnect(self):
+        starts = []
+        for i in range(5):
+            event = self.store.submit(f"Input {i}")
+            batch = self.store.claim()
+            starts.append({"turn": batch.id, "event_id": event})
+            end = self.store.complete(batch.id, "Complete")
+        with patch("lantern.web.PAGE_SIZE", 2):
+            cursor = 0
+            for expected, more in ((starts[:2], True), (starts[1:4], True), (starts[3:], False)):
+                page = self.request("GET", f"/api/room?after={end}&after_turn={cursor}")[2]
+                self.assertEqual(([], expected, more), (page["events"], page["turn_starts"], page["turns_more"]))
+                cursor = page["turn_cursor"]
+                self.assertEqual(expected[-1]["turn"], cursor)
 
     def open_review(self):
         self.store.submit("Review this private note.")
@@ -471,7 +527,8 @@ class WebRoomTests(unittest.TestCase):
         initial = self.request("GET", "/api/room?after=0")[2]
         self.assertTrue(initial["more"])
         self.assertEqual(PAGE_SIZE, len(initial["events"]))
-        for query in ("after=-1", "key=4", "before=9999999999999999999", "after=1&after=2", "before="):
+        for query in ("after=-1", "key=4", "before=9999999999999999999", "after=1&after=2", "before=",
+                      "after_turn=1", "before=2&after_turn=1", "after=0&after_turn=-1"):
             self.assertEqual(400, self.request("GET", "/api/room?" + query)[0])
         good_id = str(uuid.uuid4())
         for bad in ({"text": "", "client_id": good_id}, {"text": "x" * 16001, "client_id": good_id},

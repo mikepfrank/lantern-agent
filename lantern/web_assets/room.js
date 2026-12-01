@@ -122,6 +122,8 @@ const filesToPrepare = [];
 let initialized = false;
 let earliest = 0;
 let cursor = 0;
+let turnCursor = null;
+const turnOpenings = new Map();
 let polling = false;
 let sending = false;
 let timer;
@@ -217,6 +219,7 @@ function locked() {
     if (reviewDialog.open) reviewDialog.close();
     if (imageDialog.open) imageDialog.close();
     feed.replaceChildren();
+    turnOpenings.clear();
     imageDraft.replaceChildren();
     byId("image-full").removeAttribute("src");
     location.replace("/");
@@ -389,7 +392,7 @@ function showCompaction(active) {
   else syncJump();
 }
 
-function updateWorker(status) {
+function updateWorker(status, starts) {
   const node = byId("worker");
   let label = "Worker offline";
   if (status.online) label = status.working ? "Lantern is working" : "Ready";
@@ -398,7 +401,7 @@ function updateWorker(status) {
   if (node.textContent !== label) node.textContent = label;
   showCompaction(status.compacting);
   contextBoundary = status.context_boundary || null;
-  positionContextBoundary();
+  positionTimelineLabels(starts);
 }
 
 function expandConcerns(expanded) {
@@ -1172,22 +1175,61 @@ function latest() {
   syncJump();
 }
 
-function positionContextBoundary(preserveScroll = true) {
-  const target = contextBoundary && byId("room-event-" + contextBoundary.event_id);
-  if (!target && !contextLine.isConnected) return;
-  const label = target && (contextBoundary.record === 1
+function contextAnchor() {
+  if (!contextBoundary) return null;
+  const event = byId("room-event-" + contextBoundary.event_id);
+  const turn = byId("room-turn-" + contextBoundary.turn);
+  return event && turn && turn.nextElementSibling === event ? turn : event;
+}
+
+function positionTimelineLabels(starts = [], preserveScroll = true) {
+  const moves = [];
+  for (const start of starts) {
+    // A pre-dispatch budget pause can release the original input for a later
+    // turn. Its new opening is the later Service receipt, even if an older
+    // page response still points to the original event.
+    const previous = turnOpenings.get(start.turn);
+    const opening = previous && previous.event_id > start.event_id ? previous : start;
+    turnOpenings.set(start.turn, opening);
+    const target = byId("room-event-" + opening.event_id);
+    const marker = byId("room-turn-" + opening.turn);
+    const label = opening.deferred ? "Turn #" + opening.turn + " deferred" : "Begin turn #" + opening.turn;
+    if (target ? marker?.nextElementSibling !== target || marker.textContent !== label : marker) {
+      moves.push({turn: opening.turn, target, marker, label});
+    }
+  }
+  let target = contextAnchor();
+  const label = contextBoundary && (contextBoundary.record === 1
     ? "Lantern’s context begins at turn " + contextBoundary.turn
     : "Lantern’s context begins in turn " + contextBoundary.turn + " at record " + contextBoundary.record);
-  if (target && contextLine.nextElementSibling === target && contextLine.textContent === label) return;
+  const boundaryChanged = target
+    ? contextLine.nextElementSibling !== target || contextLine.textContent !== label
+    : contextLine.isConnected;
+  if (!moves.length && !boundaryChanged) return;
 
-  // Moving the marker above a reader can shift the text they're reading.
+  // Inserting or moving separators above a reader can shift the text they're reading.
   let anchor, offset;
   if (preserveScroll && !follow && historyView.scrollTop > 0) {
     const top = historyView.getBoundingClientRect().top;
-    anchor = [...feed.children].find(node =>
-      node !== contextLine && node.getBoundingClientRect().bottom > top);
+    anchor = [...feed.querySelectorAll("article")].find(node => node.getBoundingClientRect().bottom > top);
     if (anchor) offset = anchor.getBoundingClientRect().top;
   }
+  for (const {turn, target, marker, label} of moves) {
+    if (target) {
+      const line = marker || document.createElement("div");
+      if (!marker) {
+        line.id = "room-turn-" + turn;
+        line.className = "turn-start";
+        line.setAttribute("role", "separator");
+      }
+      line.textContent = label;
+      line.setAttribute("aria-label", label);
+      target.before(line);
+    } else {
+      marker.remove();
+    }
+  }
+  target = contextAnchor();
   if (target) {
     contextLine.textContent = label;
     contextLine.setAttribute("aria-label", label);
@@ -1258,12 +1300,14 @@ async function poll() {
       initialized = true;
       delay = 50;
     } else {
-      page = await request("/api/room?after=" + cursor);
+      const suffix = turnCursor === null ? "" : "&after_turn=" + turnCursor;
+      page = await request("/api/room?after=" + cursor + suffix);
       appendEvents(page.events, page.annotations);
-      if (page.more) delay = 50;
+      if (page.more || page.turns_more) delay = 50;
     }
     connection("live", "Connected");
-    updateWorker(page.status);
+    turnCursor = page.turn_cursor ?? null;
+    updateWorker(page.status, page.turn_starts);
     void pollReviews();
   } catch {
     if (authenticated) {
@@ -1285,11 +1329,11 @@ older.addEventListener("click", async () => {
   older.disabled = true;
   try {
     const page = await request("/api/room?before=" + earliest);
-    const anchor = feed.firstElementChild;
+    const anchor = feed.querySelector("article");
     const offset = anchor.getBoundingClientRect().top;
     feed.prepend(...timelineNodes(page.events, page.annotations));
     if (page.events.length) earliest = page.events[0].id;
-    positionContextBoundary(false);
+    positionTimelineLabels(page.turn_starts, false);
     older.hidden = !page.more;
     historyView.scrollTop += anchor.getBoundingClientRect().top - offset;
     syncJump();
