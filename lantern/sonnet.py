@@ -113,7 +113,9 @@ def _payload(sample, contract, *, binding=False):
         system += "\n\n" + _BINDING_OPERATOR_INPUT
     elif ask_action or ask_concern:
         system += "\n\nFor an operator question, select ask_operator and put the question in its reason."
-    output = min(MAX_BATCH_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS + 160 * max(0, len(concerns) - 1))
+    # A combined referral requires a separately reasoned ruling on the action
+    # and on each standing concern, even if a single tool call triggered it.
+    output = min(MAX_BATCH_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS * (int(action) + len(concerns)))
     return {"model": SONNET_MODEL, "max_tokens": output, "service_tier": "standard_only", "system": system,
             "messages": [{"role": "user", "content": sample["case_text"]}],
             "output_config": {"format": {"type": "json_schema", "schema": _object(properties)}}}

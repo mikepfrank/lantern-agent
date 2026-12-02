@@ -19,6 +19,9 @@ from .attachments import MAX_IMAGE_BYTES, MAX_TURN_IMAGES, SIGNATURE
 from .image_ref import parse_reference
 from .local_time import central_time
 from .routing import ROUTES, TOOL_PROVIDER_EXCLUSIONS, safe_provider
+from .rolling_window import (
+    RollingCapacityError, RollingNativeWindowError, RollingToolFreeError, RollingWindowError, StaleRollingCursor,
+)
 from .workspace import WORKSPACE_EDITS
 
 
@@ -60,6 +63,10 @@ HANDOFF_REMINDER = (
 
 class ProtocolError(ValueError):
     """Only fixed local messages may be exposed in diagnostics."""
+
+
+class _ReservationRefused(Exception):
+    """The host could not admit this request to its usage ledger."""
 
 
 class UpstreamStreamEnded(ProtocolError):
@@ -547,7 +554,8 @@ class OpenRouterGateway:
     def __init__(self, api_key, *, route, tools, reserve, settle, observe, unregistered, resuming=False,
                  operator_context="", finish=None, handoff_due=None, image_loader=None, page_image_loader=None,
                  managed_registry=False, reviewed_calls=None, image_by_digest=None, route_source=None,
-                 on_response_messages=None, latest_compaction=None):
+                 on_response_messages=None, latest_compaction=None, trial_rolling=None, open_upstream=None,
+                 trial_identity=None, on_trial_admitted=None, long_native_history=False, trial_compaction_hooks=None):
         if route not in ROUTES or not api_key:
             raise ValueError("a valid route and OpenRouter key are required")
         self.route = route
@@ -561,6 +569,15 @@ class OpenRouterGateway:
         self.operator_context = operator_context
         self.handoff_due = handoff_due
         self.latest_compaction = latest_compaction
+        self.trial_rolling = trial_rolling
+        self.trial_identity = trial_identity
+        self.trial_compaction_hooks = trial_compaction_hooks
+        if trial_compaction_hooks is not None and (trial_rolling is None or not on_trial_admitted
+                or trial_identity is None or trial_compaction_hooks["identity"].policy != "compaction"):
+            raise ValueError("A parallel rolling speaker requires its comparison and native compaction hooks.")
+        self.on_trial_admitted = on_trial_admitted
+        self.native_byte_limit = 32 * 1024 * 1024 if long_native_history else MAX_REQUEST_BYTES
+        self.open_upstream = open_upstream
         self.image_loader = image_loader
         self.image_by_digest = image_by_digest
         self.page_image_loader = page_image_loader
@@ -574,6 +591,14 @@ class OpenRouterGateway:
         self._pending_receipts = {}
         self._receipt_lock = Lock()
         self._deferred_receipts = {}
+
+    def _reserve(self, prepared, *, callback=None, **metadata):
+        try:
+            return (callback or self.reserve)(prepared, **metadata)
+        except StaleRollingCursor:
+            raise
+        except Exception as exc:
+            raise _ReservationRefused from exc
 
     def capture_steer(self):
         """Capture the precise in-flight request before sending native turn/steer."""
@@ -633,9 +658,13 @@ class OpenRouterGateway:
                 break
         if not records or records[-1]["status"] != "completed" or records[-1].get("client_disconnected"):
             return "The gateway did not observe a completed final response"
-        for entry in records[:-1]:
+        later_checkpoint = records[-1].get("offered_tools") == []
+        for entry in reversed(records[:-1]):
             status = entry["status"]
             if status == "completed":
+                later_checkpoint |= entry.get("offered_tools") == []
+                continue
+            if entry.get("retry_native_compaction") and later_checkpoint:
                 continue
             if entry.get("steer_acknowledged") and (
                 (status in {"unconfirmed", "incomplete", "failed"} and "error" not in entry)
@@ -654,8 +683,11 @@ class OpenRouterGateway:
             def log_message(self, *args):
                 pass
 
-            def fail(self, status, message):
-                data = json.dumps({"error": {"message": message}}).encode()
+            def fail(self, status, message, code=None):
+                error = {"message": message}
+                if code:
+                    error["code"] = code
+                data = json.dumps({"error": error}).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -697,10 +729,11 @@ class OpenRouterGateway:
                     return self.reject_unread(503, evidence["error"])
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= MAX_REQUEST_BYTES:
+                    if not 0 < length <= gateway.native_byte_limit:
                         evidence["error"] = "invalid request size"
                         return self.reject_unread(413, "invalid request size")
-                    prepared = _prepare(json.loads(self.rfile.read(length)), route, gateway.tools,
+                    native = json.loads(self.rfile.read(length))
+                    prepared = _prepare(native, route, gateway.tools,
                                         resuming=gateway.resuming, image_loader=gateway.image_loader,
                                         image_by_digest=gateway.image_by_digest,
                                         page_image_loader=gateway.page_image_loader,
@@ -709,7 +742,17 @@ class OpenRouterGateway:
                         # Apply current channel facts even when Codex resumes an older thread.
                         instructions = prepared.get("instructions") or ""
                         prepared["instructions"] = (gateway.operator_context + "\n\n" + instructions).rstrip()
-                    if gateway.handoff_due is not None:
+                    # Keep an unmarked envelope for comparison. The rolling
+                    # request rebuilds input from authenticated native history,
+                    # without the control's checkpoint or its handoff reminder.
+                    trial_base = prepared.copy() if gateway.on_trial_admitted and prepared["tools"] else None
+                    control = gateway.trial_compaction_hooks
+                    hooks = control if control and not prepared["tools"] else {}
+                    identity = hooks.get("identity", gateway.trial_identity)
+                    rolling = None if hooks else gateway.trial_rolling
+                    if identity is not None:
+                        prepared = identity.prepare(prepared)
+                    if gateway.handoff_due is not None and rolling is None:
                         event = _handoff_event(prepared, gateway.handoff_due)
                         if event:
                             evidence["handoff_event"] = event
@@ -723,20 +766,52 @@ class OpenRouterGateway:
                         callable_now = [choice["name"]]
                     else:
                         callable_now = offered
-                    compacted = gateway.latest_compaction() if offered and gateway.latest_compaction else None
-                    prepared["input"] = _with_request_context(prepared["input"],
-                                                              callable_now if gateway.managed_registry else [], compacted)
                     evidence["offered_tools"] = offered
                     evidence["tool_choice"] = choice
-                    body = json.dumps(prepared, allow_nan=False, separators=(",", ":")).encode()
-                except (KeyError, ValueError, TypeError, RecursionError, OSError) as exc:
-                    evidence["error"] = str(exc) if isinstance(exc, ProtocolError) else "malformed request"
-                    return self.fail(400, evidence["error"])
-                try:
-                    reservation = gateway.reserve(prepared)
-                except Exception:
+                    current_tools = callable_now if gateway.managed_registry else []
+                    wire_options = {
+                        "offered_tools": current_tools, "reviewed_calls": gateway.reviewed_calls if gateway.resuming else None,
+                        "image_loader": gateway.image_loader, "page_image_loader": gateway.page_image_loader,
+                        "image_by_digest": gateway.image_by_digest,
+                    }
+                    control_wire = None
+                    compacted = (gateway.latest_compaction() if offered and gateway.latest_compaction
+                                 and (rolling is None or control) else None)
+                    if rolling is None:
+                        prepared["input"] = _with_request_context(prepared["input"], current_tools, compacted)
+                        body = json.dumps(prepared, allow_nan=False, separators=(",", ":")).encode()
+                        if length > MAX_REQUEST_BYTES:
+                            if offered:
+                                evidence["error"] = "restored native request still exceeds the ordinary gateway limit"
+                                return self.fail(413, evidence["error"])
+                            # Native checkpointing can shorten its oldest items and
+                            # retry a structured context-length refusal locally.
+                            evidence["retry_native_compaction"] = True
+                            return self.fail(400, "Native checkpoint input exceeds the gateway size limit.",
+                                             "context_length_exceeded")
+                        reservation = gateway._reserve(prepared, callback=hooks.get("reserve"))
+                        if trial_base is not None:
+                            control_wire = prepared
+                    else:
+                        if control is not None and length <= MAX_REQUEST_BYTES:
+                            control_wire = control["identity"].prepare(trial_base)
+                            if gateway.handoff_due is not None:
+                                _handoff_event(control_wire, gateway.handoff_due)
+                            control_wire["input"] = _with_request_context(control_wire["input"], current_tools, compacted)
+                        prepared, body, reservation = rolling.admit(
+                            prepared, native["input"], reserve=gateway._reserve, **wire_options)
+                except (RollingCapacityError, RollingNativeWindowError, RollingToolFreeError) as exc:
+                    evidence.update(error_code=exc.code, error=str(exc))
+                    return self.fail(400, evidence["error"], evidence["error_code"])
+                except StaleRollingCursor as exc:
+                    evidence["error"] = str(exc)
+                    return self.fail(409, evidence["error"])
+                except _ReservationRefused:
                     evidence["error"] = "budget reservation refused"
-                    return self.fail(402, "budget reservation refused")
+                    return self.fail(402, evidence["error"])
+                except (KeyError, ValueError, TypeError, RecursionError, OSError) as exc:
+                    evidence["error"] = str(exc) if isinstance(exc, (ProtocolError, RollingWindowError)) else "malformed request"
+                    return self.fail(400, evidence["error"])
                 admitted_at = time.monotonic()
 
                 def meter(status, outcome, cost=None, source=None):
@@ -746,14 +821,15 @@ class OpenRouterGateway:
                         evidence["request_outcome"] = outcome
                     if cost is not None:
                         evidence["cost_usd"] = str(cost)
-                    if gateway.finish is not None:
-                        gateway.finish(reservation, cost, status=status, evidence=evidence,
+                    finish = hooks.get("finish", gateway.finish)
+                    if finish is not None:
+                        finish(reservation, cost, status=status, evidence=evidence,
                                        ms=round((time.monotonic() - admitted_at) * 1000), charge_source=source)
                     elif cost is not None:
-                        gateway.settle(reservation, cost)
+                        hooks.get("settle", gateway.settle)(reservation, cost)
 
                 try:
-                    gateway.observe(prepared)
+                    hooks.get("observe", gateway.observe)(prepared)
                 except Exception:
                     meter("review_blocked", "local", Decimal(0), "context_review_blocked")
                     evidence["error"] = "required context review unavailable"
@@ -762,6 +838,17 @@ class OpenRouterGateway:
                 headers = {"Authorization": "Bearer " + gateway._api_key, "Content-Type": "application/json",
                            "Accept": "text/event-stream", "Accept-Encoding": "identity",
                            "X-OpenRouter-Metadata": "enabled"}
+                if identity is not None:
+                    headers.update(identity.headers())
+                carrier_usage = None
+                if trial_base is not None:
+                    try:
+                        carrier_usage = gateway.on_trial_admitted(reservation=reservation, prepared=trial_base,
+                            native_input=native["input"], route=route, wire_options=wire_options,
+                            compaction_wire=control_wire, visible_policy=identity.policy if identity else "compaction")
+                    except Exception:
+                        # A failed capture cannot interrupt the user's real turn.
+                        evidence["trial_capture"] = "unavailable"
                 started = False
 
                 def deliver(write, *args):
@@ -785,7 +872,7 @@ class OpenRouterGateway:
                 try:
                     evidence["dispatch_at"] = datetime.now(timezone.utc).isoformat()
                     dispatched = time.monotonic()
-                    with _open_upstream(body, headers) as upstream:
+                    with (gateway.open_upstream or _open_upstream)(body, headers) as upstream:
                         evidence["response_start_ms"] = elapsed_ms()
                         evidence["http_status"] = upstream.status
                         media_type = upstream.getheader("Content-Type", "").split(";")[0].strip().lower()
@@ -806,6 +893,12 @@ class OpenRouterGateway:
                                 evidence["error"] = message
                             outcome = "timeout" if upstream.status in (408, 504) else "failed"
                             meter(evidence["status"], outcome, cost, source)
+                            if (not prepared["tools"] and gateway.native_byte_limit > MAX_REQUEST_BYTES
+                                    and status == 400 and (evidence.get("upstream_error_type") == "context_length_exceeded"
+                                    or "context_length" in evidence.get("error_hints", []))):
+                                evidence["retry_native_compaction"] = True
+                                return deliver(self.fail, status, "The provider declined the checkpoint length.",
+                                               "context_length_exceeded")
                             return deliver(self.fail, status, message)
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
@@ -837,6 +930,23 @@ class OpenRouterGateway:
                                 outcome = _completed_outcome(observed) if status == "completed" else status
                                 if status == "failed" and evidence.get("upstream_error_code") in (408, 504):
                                     outcome = "timeout"
+                                if control and rolling and status == "completed":
+                                    # Meter the visible provider's original receipt. Only the
+                                    # downstream native compaction clock uses the control's counts.
+                                    evidence["trial_carrier_usage"] = "unavailable"
+                                    try:
+                                        usage = carrier_usage() if callable(carrier_usage) else None
+                                        counts = ("input_tokens", "output_tokens", "total_tokens")
+                                        if (isinstance(usage, dict) and all(type(usage.get(k)) is int
+                                                and 0 <= usage[k] < 2**63 for k in counts)
+                                                and usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]):
+                                            event["response"]["usage"] = {k: usage[k] for k in counts}
+                                            frame = b"event: response.completed\ndata: " + json.dumps(
+                                                event, allow_nan=False, default=float, separators=(",", ":")).encode() + b"\n\n"
+                                            evidence["trial_carrier_usage"] = "measured"
+                                    except Exception:
+                                        # The speaker can complete even if the counterpart failed.
+                                        pass
                                 meter(status, outcome, terminal_cost, "openrouter" if terminal_cost is not None else None)
                                 if message_ids and status == "completed" and evidence.get("request_outcome") == "usable":
                                     # Codex can finish as soon as the terminal frame is written.

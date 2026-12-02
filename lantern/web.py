@@ -24,6 +24,7 @@ from .compaction_annotations import annotation_text
 from .file_grants import FileGrants
 from .clone_grants import CloneGrants
 from .operator_review import MAX_ANSWER, ReviewRoom
+from .room_context_boundary import read_boundary
 from .web_auth import LoginThrottled, SESSION_SECONDS, WebAuth
 
 
@@ -46,6 +47,42 @@ ASSETS = {
 
 def _event_json(event):
     return {**asdict(event), "image": event.image}
+
+
+def _turn_starts(store, events, after_turn):
+    first, last = (events[0].id, events[-1].id) if events else (1, 0)
+    with store._connect() as db:
+        # A claim may attach an input that the browser already displayed. Track
+        # claims separately from event IDs, at the same snapshot as the anchors.
+        db.execute("BEGIN")
+        latest = db.execute("SELECT COALESCE(MAX(id),0) FROM batches").fetchone()[0]
+        cursor = latest
+        if after_turn is not None and latest - after_turn > PAGE_SIZE:
+            edge = db.execute("SELECT id FROM batches WHERE id>? ORDER BY id LIMIT 1 OFFSET ?",
+                              (after_turn, PAGE_SIZE - 1)).fetchone()
+            if edge:
+                cursor = edge[0]
+        # Recheck the cursor turn as well. If it was deferred before dispatch,
+        # its opening inputs can be reassigned; its Service receipt belongs to it.
+        low, high = (min(after_turn, cursor), cursor) if after_turn is not None else (1, 0)
+        rows = db.execute("""WITH candidates(turn) AS (
+                SELECT batch_id FROM inbox WHERE event_id BETWEEN ? AND ? AND steered=0 AND batch_id IS NOT NULL
+                UNION SELECT id FROM batches WHERE status='deferred' AND outcome BETWEEN ? AND ?
+                UNION SELECT id FROM batches WHERE id BETWEEN ? AND ?)
+            SELECT b.id,
+                (SELECT MIN(i.event_id) FROM inbox i WHERE i.batch_id=b.id AND i.steered=0),
+                CASE WHEN b.status='deferred' THEN b.outcome END
+            FROM candidates c JOIN batches b ON b.id=c.turn ORDER BY b.id""",
+            (first, last, first, last, low, high))
+        starts = []
+        for turn, opening, deferred_receipt in rows:
+            event_id = opening if opening is not None else deferred_receipt
+            if event_id is not None and (first <= event_id <= last or low <= turn <= high):
+                start = {"turn": turn, "event_id": event_id}
+                if opening is None:
+                    start["deferred"] = True
+                starts.append(start)
+    return {"turn_starts": starts, "turn_cursor": cursor, "turns_more": cursor < latest}
 
 
 def _annotations(store, first_anchor, last_anchor, *, since=None):
@@ -266,40 +303,41 @@ class RoomHandler(BaseHTTPRequestHandler):
             return
         try:
             query = parse_qs(urlsplit(self.path).query, strict_parsing=True,
-                             keep_blank_values=True, max_num_fields=1)
-            direction, cursor = None, None
-            if query:
-                direction, values = next(iter(query.items()))
-                if direction not in {"before", "after"} or not re.fullmatch(r"[0-9]{1,19}", values[0]):
+                             keep_blank_values=True, max_num_fields=2)
+            if set(query) not in (set(), {"before"}, {"after"}, {"after", "after_turn"}):
+                raise ValueError
+            cursors = {}
+            for key, values in query.items():
+                if len(values) != 1 or not re.fullmatch(r"[0-9]{1,19}", values[0]) or int(values[0]) >= 2**63:
                     raise ValueError
-                cursor = int(values[0])
-                if cursor > 2**63 - 1:
-                    raise ValueError
+                cursors[key] = int(values[0])
         except ValueError:
             self._json(400, {"error": "Invalid history cursor."})
             return
 
         store = self.server.store
         try:
-            if direction == "after":
+            if "after" in cursors:
+                cursor = cursors["after"]
                 rows = store.events(after=cursor, limit=PAGE_SIZE + 1)
                 events = rows[:PAGE_SIZE]
                 first_anchor = cursor + 1 if cursor else 0
             else:
-                rows = store.recent(limit=PAGE_SIZE + 1, before=cursor)
+                rows = store.recent(limit=PAGE_SIZE + 1, before=cursors.get("before"))
                 events = rows[-PAGE_SIZE:]
                 first_anchor = events[0].id if len(rows) > PAGE_SIZE else 0
             annotations = _annotations(store, first_anchor, events[-1].id if events else 0)
+            turns = _turn_starts(store, events, cursors.get("after_turn"))
             state = store.status()
             online = worker_online(self.server.state)
             status = {"online": online, "working": state["active_batch"] is not None,
                       "compacting": online and state["compacting"],
-                      "queued": state["queued"]}
+                      "queued": state["queued"], "context_boundary": read_boundary(store.path)}
         except (OSError, sqlite3.Error):
             self._json(503, {"error": "The conversation store is temporarily unavailable."})
             return
         self._json(200, {"events": [_event_json(event) for event in events],
-                         "annotations": annotations,
+                         "annotations": annotations, **turns,
                          "more": len(rows) > PAGE_SIZE, "status": status})
 
     def _export_page(self):

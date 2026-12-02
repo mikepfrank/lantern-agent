@@ -152,6 +152,13 @@ def _queries(db, tables, columns):
                     THEN 'codex_provider_or_turn_error'
                WHEN b.status='failed' AND e.text LIKE '%. The provider reached the %,___-token response limit.'
                     THEN 'provider_output_limit'
+               WHEN b.status='failed' AND e.text LIKE '%. Rolling context limit reached. %'
+                    THEN 'rolling_input_limit'
+               WHEN b.status='failed' AND e.text LIKE '%. Rolling context blocked an unexpected tool-free request from Codex. %'
+                    THEN 'rolling_tool_free'
+               WHEN b.status='failed' AND (e.text LIKE '%. Codex started this pinned rolling turn with %'
+                                    OR e.text LIKE '%. Codex did not load Lantern''s pinned rolling context window. %')
+                    THEN 'rolling_native_window'
                WHEN b.status='failed' AND e.text LIKE '%. Codex timed out; do not replay a turn automatically'
                     THEN 'codex_timeout'
                WHEN b.status='failed' AND e.text LIKE '%. Codex turn ended without completing'

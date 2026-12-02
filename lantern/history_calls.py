@@ -24,7 +24,7 @@ _ORDINARY = frozenset("""
 _WORKSPACE_CALL = {"path", "offset", "length", "expected_sha256"}
 _WORKSPACE_RESULT = {"path", "size_bytes", "next_offset", "sha256", "sha256_prefix"}
 _SELECTED = {
-    "workspace_read": (_WORKSPACE_CALL, _WORKSPACE_RESULT),
+    "workspace_read": (_WORKSPACE_CALL, _WORKSPACE_RESULT | {"size_chars"}),
     "workspace_write": (_WORKSPACE_CALL, _WORKSPACE_RESULT),
     "workspace_append": (_WORKSPACE_CALL, _WORKSPACE_RESULT),
     "workspace_replace": (_WORKSPACE_CALL, _WORKSPACE_RESULT),

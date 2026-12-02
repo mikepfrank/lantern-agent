@@ -111,6 +111,14 @@ class NativeHistoryTests(unittest.TestCase):
         self.assertIn("Content omitted", text)
         self.assertNotIn("not indexed", text)
 
+    def test_workspace_read_history_keeps_both_paging_units(self):
+        output = {"text": "🕯", "size_bytes": 4, "size_chars": 1, "next_offset": None}
+        self.path.write_bytes(self.header + call("read", "workspace_read", '{"path":"note"}')
+                              + result("read", json.dumps(output)))
+        _, _, events = self.read()
+        metadata = events[-1]["text"].splitlines()[0]
+        self.assertEqual(json.loads(metadata), {"size_bytes": 4, "size_chars": 1, "next_offset": None})
+
     def test_identity_check_and_derived_identity_changes_on_header_rewrite(self):
         with call_event_stream(self.home, self.tid) as stream:
             old_identity = stream.identity

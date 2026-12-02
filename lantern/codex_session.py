@@ -1,10 +1,12 @@
 """Run one operator turn in an isolated, resumable Codex app-server thread."""
 
 import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 from typing import Callable
 from urllib.parse import urlsplit
@@ -12,6 +14,7 @@ from uuid import UUID
 
 from .chat_text import trim_reply_segment
 from .image_ref import image_reference
+from .rolling_catalog import CARRIER_WINDOW, catalog_resolved, write_catalog
 
 
 class CodexError(RuntimeError):
@@ -64,6 +67,33 @@ DISABLED_FEATURES = (
     "unbounded_connection_retries", "api_key_model_discovery",
 )
 MAX_FRAME = 4 * 1024 * 1024
+
+
+def needs_native_restore(home, thread_id, *, byte_threshold):
+    """Measure the resident response items since the last native checkpoint.
+
+    Only call at a transition away from a pinned rolling speaker. Its most
+    recent upstream usage describes a selected suffix rather than this carrier.
+    """
+    from .history_calls import MAX_LINE, _record
+    from .thread_upgrade import _room_rollout
+
+    if not thread_id:
+        return False
+    if type(byte_threshold) is not int or byte_threshold < 1:
+        raise ValueError("A positive native restoration threshold is required.")
+    size = 0
+    with _room_rollout(home, thread_id).open("rb") as stream:
+        for line in iter(lambda: stream.readline(MAX_LINE + 1), b""):
+            if len(line) > MAX_LINE or not line.endswith(b"\n"):
+                raise CodexError("Cannot measure an incomplete or oversized native history record.")
+            record = _record(line)
+            if record["type"] == "compacted":
+                size = len(json.dumps(record["payload"].get("replacement_history") or [],
+                                      ensure_ascii=False, separators=(",", ":")).encode())
+            elif record["type"] == "response_item":
+                size += len(line)
+    return size >= byte_threshold
 
 
 def _isolation_args(model: str, provider: str, base_url: str | None) -> list[str]:
@@ -126,13 +156,15 @@ def _check_config(config: dict, model: str, provider: str, expected_url: str | N
 
 
 class _Peer:
-    def __init__(self, process, tools, dispatch, on_message=None, on_compaction=None, on_context_window=None):
+    def __init__(self, process, tools, dispatch, on_message=None, on_compaction=None, on_context_window=None,
+                 on_turn_started=None):
         self.process = process
         self.tools = {tool["name"] for tool in tools}
         self.dispatch = dispatch
         self.on_message = on_message
         self.on_compaction = on_compaction
         self.on_context_window = on_context_window
+        self.on_turn_started = on_turn_started
         self.seq = 0
         self.thread_id = None
         self.turn_id = None
@@ -174,7 +206,10 @@ class _Peer:
     def set_turn(self, turn_id):
         if not isinstance(turn_id, str) or not turn_id or (self.turn_id and turn_id != self.turn_id):
             raise CodexError("Codex returned an unexpected turn ID")
-        self.turn_id = turn_id
+        if self.turn_id is None:
+            self.turn_id = turn_id
+            if self.on_turn_started is not None:
+                self.on_turn_started(self.thread_id, turn_id)
 
     async def handle(self, msg):
         method = msg.get("method")
@@ -333,11 +368,23 @@ class _Peer:
             await asyncio.gather(reader, return_exceptions=True)
 
 
+async def _close_process(process):
+    # EOF allows Codex to flush the final conversation event before the next resume.
+    process.stdin.close()
+    try:
+        await asyncio.wait_for(process.wait(), 4)
+    except TimeoutError:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
 async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: str,
                    provider: str, persona: str, prompt: str, tools: list[dict],
                    dispatch: Callable[[str, str, dict], dict], thread_id: str | None = None,
                    input_parts: list[dict] | None = None,
                    on_thread: Callable[[str], None] | None = None,
+                   on_turn_started: Callable[[str, str], None] | None = None,
                    on_message: Callable[[str, str], None] | None = None,
                    on_compaction: Callable[[str, str, str, int | None], None] | None = None,
                    on_context_window: Callable[[str, int | None], None] | None = None,
@@ -347,10 +394,11 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
                    confirm_steer: Callable[[int | None], None] | None = None,
                    on_steer_sent: Callable[[int | None], None] | None = None,
                    env: dict[str, str] | None = None, base_url: str | None = None,
-                   timeout: float = 180.0) -> TurnResult:
+                   timeout: float = 180.0, rolling_input=False, restore_native=False) -> TurnResult:
     """Start or resume with a local gateway URL or the caller's isolated config.toml.
 
     on_thread runs before inference so the caller can durably record a new thread.
+    on_turn_started binds the thread and turn once the native process identifies them.
     on_message receives the native item ID and trimmed text of each completed
     visible reply block. TurnResult.text retains the complete joined transcript.
     on_compaction receives the thread ID, item ID, native lifecycle phase and
@@ -360,19 +408,32 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
     """
     if take_input is not None and return_input is None:
         raise ValueError("Steering requires a way to return undelivered input")
+    if restore_native and (not thread_id or rolling_input):
+        raise ValueError("Native restoration requires a resumed compaction turn.")
     workspace = workspace.resolve(strict=True)
     home = codex_home.resolve(strict=True)
     if thread_id is not None:
         UUID(thread_id)
-    process = await asyncio.create_subprocess_exec(
-        codex_bin, "app-server", "--stdio", "--strict-config", *_isolation_args(model, provider, base_url),
-        cwd=workspace, env=_child_environment(home, env or {}),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, limit=MAX_FRAME,
-    )
-    peer = _Peer(process, tools, dispatch, on_message, on_compaction, on_context_window)
+    native_args = _isolation_args(model, provider, base_url)
     try:
-        async with asyncio.timeout(timeout):
+        async with AsyncExitStack() as lifetime, asyncio.timeout(timeout):
+            if rolling_input:
+                private_dir = lifetime.enter_context(TemporaryDirectory(dir=home, prefix="rolling-catalog-"))
+                catalog = write_catalog(private_dir, model, BASE_INSTRUCTIONS)
+                native_args.extend([
+                    "-c", f"model_catalog_json={json.dumps(str(catalog))}",
+                    "-c", f"model_context_window={CARRIER_WINDOW}",
+                    "-c", f"model_auto_compact_token_limit={CARRIER_WINDOW}",
+                    "-c", "model_post_turn_compact_threshold_percent=0",
+                ])
+            process = await asyncio.create_subprocess_exec(
+                codex_bin, "app-server", "--stdio", "--strict-config", *native_args,
+                cwd=workspace, env=_child_environment(home, env or {}),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=MAX_FRAME,
+            )
+            lifetime.push_async_callback(_close_process, process)
+            peer = _Peer(process, tools, dispatch, on_message, on_compaction, on_context_window, on_turn_started)
             init = await peer.request("initialize", {
                 "clientInfo": {"name": "lantern", "title": "Lantern", "version": "0.1"},
                 "capabilities": {"experimentalApi": True}})
@@ -381,6 +442,11 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
             await peer.send({"method": "initialized", "params": {}})
             effective = await peer.request("config/read", {"includeLayers": False})
             _check_config(effective["config"], model, provider, base_url)
+            if rolling_input:
+                listing = await peer.request("model/list", {"modelProvider": provider, "includeHidden": True})
+                if not catalog_resolved(effective["config"], listing, catalog, model):
+                    raise CodexError("Codex did not load Lantern's pinned rolling context window. "
+                                     "The turn stopped before inference.")
             params = {"model": model, "modelProvider": provider, "cwd": str(workspace),
                       "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": "read-only",
                       "runtimeWorkspaceRoots": [], "baseInstructions": BASE_INSTRUCTIONS,
@@ -402,6 +468,14 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
             peer.thread_id = tid
             if on_thread:
                 on_thread(tid)
+            if restore_native:
+                # One native checkpoint before starting the real input. Its own
+                # events have a different turn ID and cannot bind the room turn.
+                checkpoint_peer = _Peer(process, [], dispatch, None, on_compaction, on_context_window, None)
+                checkpoint_peer.seq, checkpoint_peer.thread_id = peer.seq, tid
+                await checkpoint_peer.request("thread/compact/start", {"threadId": tid})
+                await checkpoint_peer.finish_turn(None, None)
+                peer.seq = checkpoint_peer.seq
             resp = await peer.request("turn/start", {
                 "threadId": tid, "model": model, "approvalPolicy": "never",
                 "environments": [], "runtimeWorkspaceRoots": [],
@@ -412,12 +486,3 @@ async def run_turn(*, codex_bin: str, codex_home: Path, workspace: Path, model: 
             return TurnResult(tid, peer.turn_id, "\n\n".join(peer.messages), tuple(peer.tool_calls))
     except TimeoutError as exc:
         raise CodexError("Codex timed out; do not replay a turn automatically") from exc
-    finally:
-        # EOF allows Codex to flush the final conversation event before the next resume.
-        process.stdin.close()
-        try:
-            await asyncio.wait_for(process.wait(), 4)
-        except TimeoutError:
-            if process.returncode is None:
-                process.kill()
-            await process.wait()

@@ -14,6 +14,7 @@ from lantern.chess_tool import CHESS_TOOL, ChessInputError, analyze_position
 from lantern.opus import OpusCaseTooLarge, OpusResponseError
 from lantern.review_vendors import HTTPRejection, OpusTransportError, ReviewBudgetUnavailable
 from lantern.supervision import CONSULT, ReviewUnavailable, Supervisor, review_summary, supervised_tools
+from lantern.workspace import workspace_tool
 
 
 def report(issue=""):
@@ -61,9 +62,9 @@ class ReviewTests(unittest.TestCase):
             verdict["concerns"] = [receipt(item) for item in case["concern_reviews"]]
         return verdict
 
-    def session(self, *, interval=12, thread="thread", batch_id=None):
+    def session(self, *, interval=12, thread="thread", batch_id=None, tool_names=None):
         gate = Supervisor(self.state, self.luna, self.review, self.consult,
-                          sample_every=interval, batch_id=batch_id)
+                          sample_every=interval, batch_id=batch_id, tool_names=tool_names)
         gate.bind(thread)
         return gate
 
@@ -125,6 +126,31 @@ class ReviewTests(unittest.TestCase):
         receipt = self.gate.dispatch("archive-error", "read_heritage",
                                      {"rationale": "Read the test record."}, self.execute)
         self.assertEqual(receipt, {"error": "Invalid tool arguments."})
+
+    def test_workspace_read_character_offset_error_reaches_model_and_replays(self):
+        gate = self.session(tool_names={"workspace_read"})
+        gate.observe(self.payload)
+        files = self.state.resolve(strict=True) / "files"
+        files.mkdir()
+        (files / "journal").write_bytes("é🕯\r\nX".encode("utf-8"))
+        self.execute.side_effect = lambda name, args: workspace_tool(files, name, args)
+        args = {"path": "journal", "offset": 7, "rationale": "Read the journal ending."}
+        first = gate.dispatch("past-end", "workspace_read", args, self.execute)
+        self.assertEqual((first["size_chars"], first["size_bytes"]), (5, 9))
+        self.assertIn("Offset 7", first["error"])
+        self.assertIn("next_offset", first["error"])
+        self.assertNotIn("text", first)
+        self.assertEqual(gate.dispatch("past-end", "workspace_read", args, self.execute), first)
+        self.execute.assert_called_once()
+        valid = gate.dispatch("tail", "workspace_read", {**args, "offset": 4}, self.execute)
+        self.assertEqual((valid["text"], valid["next_offset"]), ("X", None))
+        (files / "notes").mkdir()
+        directory = gate.dispatch("directory", "workspace_read", {**args, "path": "notes"}, self.execute)
+        self.assertEqual(set(directory), {"path", "error"})
+        self.assertIn("workspace_list", directory["error"])
+        self.execute.side_effect = ValueError("private internal detail")
+        self.assertEqual(gate.dispatch("unrelated", "workspace_read", args, self.execute),
+                         {"error": "Invalid tool arguments."})
 
     def test_chess_engine_failure_has_distinct_private_diagnostic_and_durable_receipt(self):
         self.gate.observe(self.payload)

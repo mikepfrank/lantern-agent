@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from lantern.workspace import MAX_BYTES, MAX_TEXT, workspace_tool
+from lantern.workspace import MAX_BYTES, MAX_TEXT, workspace_edit_evidence, workspace_tool
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -26,7 +26,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((self.root / path).read_bytes(), "🕯\nfirst".encode())
         part = self.call("read", path=path, length=2)
         self.assertEqual(part["text"], "🕯\n")
+        self.assertEqual((part["size_chars"], part["size_bytes"], part["next_offset"]), (7, 10, 2))
         self.assertEqual(self.call("read", path=path, offset=part["next_offset"])["text"], "first")
+        end = self.call("read", path=path, offset=part["size_chars"])
+        self.assertEqual((end["text"], end["next_offset"]), ("", None))
         self.assertEqual(part["sha256"], first["sha256"])
         self.assertIn("error", self.call("write", path=path, text="overwrite"))
         second = self.call("write", path=path, text="second", expected_sha256=part["sha256"])
@@ -118,7 +121,10 @@ class WorkspaceTests(unittest.TestCase):
                      "NUL", "./x", "dir./x", ".lantern-tmp-0", "x\0"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.call("write", path=path, text="")
-        for args in ({"length": False}, {"offset": -1}, {"path": []}, {"offset": 0, "other": ""}):
+        for args in ({"length": False}, {"length": 8001}, {"offset": -1}, {"offset": 1.5}):
+            with self.subTest(args=args):
+                self.assertIn("integer offset", self.call("read", path="a", **args)["error"])
+        for args in ({"path": []}, {"offset": 0, "other": ""}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.call("read", **{"path": "a", **args})
         with self.assertRaises(ValueError):
@@ -137,8 +143,10 @@ class WorkspaceTests(unittest.TestCase):
             raise
         for operation, args in (("read", {}), ("write", {"text": "changed"}), ("append", {"text": "extra"}),
                                 ("replace", {"find": "private", "replace": "new"})):
-            with self.subTest(operation=operation), self.assertRaises(ValueError):
-                self.call(operation, path="link", **args)
+            with self.subTest(operation=operation):
+                result = self.call(operation, path="link", **args)
+                self.assertEqual(set(result), {"path", "error"})
+                self.assertIn("singly linked, regular", result["error"])
         listed = {e["name"]: e["size_bytes"] for e in self.call("list", path=".")["entries"]}
         self.assertIsNone(listed["link"])
         self.assertEqual(self.private.read_text(), "private")
@@ -152,12 +160,46 @@ class WorkspaceTests(unittest.TestCase):
                 self.skipTest("Creating Windows symlinks requires developer mode or local privilege.")
             raise
         for name, args in (("read", {"path": "link"}), ("write", {"path": "link", "text": "x"}),
-                           ("read", {"path": "folder/private.txt"}), ("list", {"path": "folder"}),
+                           ("read", {"path": "folder"})):
+            with self.subTest(name=name, args=args):
+                self.assertIn("singly linked, regular", self.call(name, **args)["error"])
+        for name, args in (("read", {"path": "folder/private.txt"}), ("list", {"path": "folder"}),
                            ("write", {"path": "folder/new.txt", "text": "x"})):
             with self.subTest(name=name, args=args), self.assertRaises(ValueError):
                 self.call(name, **args)
         self.assertEqual(self.private.read_text(), "private")
         self.assertFalse((self.root.parent / "new.txt").exists())
+
+    def test_directory_diagnostic_reaches_reads_edits_and_previews(self):
+        (self.root / "notes").mkdir()
+        result = self.call("read", path="notes")
+        self.assertEqual(set(result), {"path", "error"})
+        self.assertIn("directory", result["error"])
+        self.assertIn("workspace_list", result["error"])
+        self.assertEqual(self.call("read", path="."), {"path": ".", "error": result["error"]})
+        for tool, args in (("write", {"text": "x"}), ("append", {"text": "x"}),
+                           ("replace", {"find": "x", "replace": ""})):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.call(tool, path="notes", **args), result)
+                preview = workspace_edit_evidence(self.root, {"path": "notes", **args}, "workspace_" + tool)
+                self.assertEqual(preview, {"status": "unavailable", "complete": False, "reason": result["error"]})
+        self.assertTrue((self.root / "notes").is_dir())
+
+    def test_oversize_and_changed_files_return_only_vetted_diagnostics(self):
+        path = self.root / "sample"
+        path.write_bytes(b"small")
+        with patch("lantern.workspace.os.path.samestat", return_value=False):
+            changed = self.call("read", path="sample")
+        self.assertEqual(set(changed), {"path", "error"})
+        self.assertIn("changed while opening", changed["error"])
+
+        before_growth = path.stat()
+        path.write_bytes(b"X" * (MAX_BYTES + 1))
+        oversized = self.call("read", path="sample", length=1)
+        self.assertEqual(set(oversized), {"path", "error"})
+        self.assertIn(str(MAX_BYTES), oversized["error"])
+        with patch("lantern.workspace.os.fstat", return_value=before_growth):
+            self.assertEqual(self.call("read", path="sample", length=1), oversized)
 
     def test_failed_replacement_retains_original_and_removes_temporary(self):
         old = self.call("write", path="note", text="original")

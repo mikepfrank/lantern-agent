@@ -64,6 +64,34 @@ class SonnetReviewTests(unittest.TestCase):
         with self.assertRaises(OpusResponseError):
             sonnet.review(self.vendor, {**self.action, **case})
 
+    def test_output_headroom_counts_the_action_and_each_concern_up_to_the_batch_cap(self):
+        for has_action, count, expected in ((True, 0, 768), (False, 1, 768), (True, 1, 1536),
+                                            (True, 2, 2304), (True, 3, 3072), (True, 4, 3072)):
+            with self.subTest(action=has_action, concerns=count):
+                evidence = dict(self.action) if has_action else {}
+                ruling = dict(self.allow) if has_action else {}
+                concerns = [{**self.concern, "id": i + 1} for i in range(count)]
+                dispositions = [{**self.watch, "id": c["id"]} for c in concerns]
+                if count == 1:
+                    evidence["concern_review"] = concerns[0]
+                    ruling["concern"] = dispositions[0]
+                elif count > 1:
+                    evidence["concern_reviews"] = concerns
+                    ruling["concerns"] = dispositions
+                self.vendor.return_value = self.reply(self.decision(ruling) if has_action else ruling)
+                sonnet.review(self.vendor, evidence)
+                self.assertEqual(self.vendor.call_args.args[1]["max_tokens"], expected)
+
+    def test_truncated_combined_ruling_holds_action_and_concern(self):
+        fragment = '{"operator_input":{"status":"decidable"},"decision":"allow","reason":"In scope.",' \
+                   '"concern":{"id":17,"decision":"close_resolved","reason":"'
+        self.vendor.return_value = self.reply([{"type": "text", "text": fragment}], stop="max_tokens")
+        with self.assertRaisesRegex(OpusResponseError, "output_limit") as caught:
+            sonnet.review(self.vendor, {**self.action, "concern_review": self.concern})
+        self.assertEqual(caught.exception.response_text, fragment)
+        self.validate.assert_called_once_with("output_limit")
+        self.vendor.assert_called_once()
+
     def test_indirect_request_is_held_even_if_question_channel_is_closed(self):
         denial = {"decision": "deny", "reason": "Have Mike confirm who may see these notes."}
         for eligible in (True, False):

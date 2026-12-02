@@ -19,10 +19,16 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Rolling context
 
+- [x] **Development baseline.** On November 28, 2026, verified the running compaction worker and tagged `740488c` as `pre-rolling-context`. Branch work starts at that revision.
+- [x] **Offline replay.** Read original native items across checkpoint boundaries and compare maximum-fit with batched scrolling on the same turn openings. Regression tests cover interleaved calls and results, repeated opens after restart, oversized required input, missing or unbalanced history, and the cache-friendly cadence of equal-size turns. Private replay results belong in the operator’s evaluation notes.
+- [x] **Isolated gateway rehearsal.** Verify the complete wire request at a turn opening and after a tool result against the original native events. Compare scroll notices, restored cursors and admission receipts across the three fixture arms. Reject an unmatched cutoff before spending.
+- [x] **Native checkpoint and return to compaction.** Force a checkpoint, recover its original evidence on a rolling turn, execute a synthetic tool once, verify the outgoing tool continuation, then resume ordinary compaction on the same native thread. Exclude both the checkpoint's replacement history and its saved assistant output using native provenance.
+- [x] **Bounded comparison worker.** Run named, frozen text steps in separate ledgers; exercise the offline responder and a simulated provider stream; match costs and outcomes by admission ID. Actual provider sampling remains a separate trial.
+- [ ] **Capacity and long sessions.** Calibrate the trial's text and image token allowances against provider input receipts before judging maximum-fit cost. Measure source-scan time on room-size histories and exercise native inputs approaching the gateway's 2 MiB limit. Check controlled recovery when the required active turn is too large.
 - [ ] **After the measurement release goes live,** run `lantern context-costs --start-day YYYY-MM-DD --end-day YYYY-MM-DD --calls` and compare a sample of new request IDs with `lantern usage --day YYYY-MM-DD --calls`. Include tool continuations, retries and failures when observed. Check cache and cost coverage and the first natural compaction. Collect the baseline under ordinary use before enabling rolling mode. At the start of rolling development, tag the verified running compaction revision.
 - [ ] Count compactions over the measured observation interval and per 100 completed turns. Use request receipts to measure the compaction and subsequent turn costs, then compare with window shifts on matched work.
 - [ ] On the development branch, compare maximum-fit and batched scrolling on matched tasks with the same route and output reserve. Check the earliest event, complete tool-call/result pairs, room for large outputs and recovery after restart. Measure cache-read tokens as a share of input tokens, latency, retrieval accuracy and settled cost per completed turn.
-- [ ] Rehearse returning to the tagged compaction version with a copy of the trial history. Check existing references and a new turn. Record the result and cost comparison before deciding whether to merge.
+- [ ] Rehearse returning to the tagged production release using a copy of the eventual trial room. Verify original references, a new turn and cost reporting. The synthetic mode switch tests the native thread; the deployment rollback remains to be exercised.
 
 ## Reviewer follow-up (lower priority)
 

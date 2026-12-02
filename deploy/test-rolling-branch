@@ -1,0 +1,33 @@
+#!/bin/bash
+# Run from ec2-user's shell to test a reviewed rolling branch revision on Lightsail.
+set -euo pipefail
+umask 077
+
+if [[ $# != 1 || ! $1 =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Usage: test-rolling-branch FULL_REVIEWED_SHA" >&2
+    exit 2
+fi
+staging="$HOME/.local/state/lantern-deploy"
+install -d -m 0700 "$staging"
+stage=$(mktemp -d "$staging/rolling-test.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+git init --bare -q --template= "$stage/repo"
+git -C "$stage/repo" fetch -q --depth=1 --no-tags https://github.com/mikepfrank/lantern-agent.git refs/heads/codex/rolling-context
+if [[ $(git -C "$stage/repo" rev-parse FETCH_HEAD) != "$1" ]]; then
+    echo "Rolling branch moved. Check the revision before testing." >&2
+    exit 1
+fi
+git -C "$stage/repo" archive -o "$stage/source.tar" "$1"
+mkdir -m 0755 "$stage/src"
+(umask 022; tar --no-same-owner -xf "$stage/source.tar" -C "$stage/src")
+
+# Match the production updater's native runtime, with a temporary home,
+# loopback networking, and a read-only mount of only the candidate source.
+sudo -n systemd-run --quiet --wait --pipe --collect \
+    -p DynamicUser=yes -p PrivateTmp=yes -p PrivateNetwork=yes -p ProtectHome=yes \
+    -p ProtectSystem=strict -p NoNewPrivileges=yes -p Nice=10 \
+    -p "BindReadOnlyPaths=$stage/src:/run/lantern-rolling-source" \
+    -p WorkingDirectory=/run/lantern-rolling-source \
+    --setenv=HOME=/tmp --setenv=PYTHONDONTWRITEBYTECODE=1 \
+    --setenv=LANTERN_TEST_CODEX=1 --setenv=LANTERN_CODEX_BIN=/opt/lantern/runtime/codex-0.169.0/bin/codex \
+    /usr/bin/python3.12 -m unittest discover -s tests

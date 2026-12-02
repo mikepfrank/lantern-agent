@@ -7,13 +7,21 @@ from tempfile import TemporaryDirectory
 
 from lantern.budget import Budget
 from lantern.chat_store import ChatStore
-from lantern.context_cost_report import context_cost_report
+from lantern.context_cost_report import _compare_requests, context_cost_report
 
 
 DAY = "2026-11-28"
 
 
 class ContextCostReportTests(unittest.TestCase):
+    def test_rolling_opening_uses_event_identity_within_the_same_batch_policy(self):
+        row = {"thread_id": "room", "mode": "batched", "batch_size": 4, "oldest_ref": "a/1", "oldest_fingerprint": "same"}
+        rows = [row, {**row, "oldest_ref": "b/1"},
+                {**row, "oldest_ref": "b/1", "oldest_fingerprint": "updated-image"}, {**row, "batch_size": 2},
+                {**row, "batch_size": 2, "trial_scope": "second-trial"}]
+        _compare_requests(rows)
+        self.assertEqual([r.get("oldest_changed") for r in rows], [None, True, False, None, None])
+
     def setUp(self):
         self.state = Path(self.enterContext(TemporaryDirectory()))
         self.chat = self.state / "chat.sqlite"
@@ -79,6 +87,48 @@ class ContextCostReportTests(unittest.TestCase):
         self.assertEqual(turns["compaction_notices"]["recorded_per_100_successful_turns"], 100)
         self.assertEqual(turns["by_live_compaction"]["contains_live_compaction"]["settled_qwen_usd"], "0.09")
         self.assertEqual(turns["by_live_compaction"]["first_finished_turn_after_live_compaction"]["failed_turns"], 1)
+
+    def test_calibration_pairs_the_same_admission_within_each_mode_and_provider(self):
+        samples = [
+            ("max_fit", "A", 90, 100), ("max_fit", "A", 60, 100), ("max_fit", "A", 150, 100),
+            ("max_fit", "A", None, 3500), ("max_fit", "A", 2500, None),
+            ("max_fit", "B", 40, 0), ("batched", "A", 300, 600), ("compaction", "A", None, 900),
+        ]
+        for index, (mode, provider, estimate, reported) in enumerate(samples):
+            receipt = self.receipt(1, DAY + f"T00:{index:02}:00Z", provider, "0", reported, None, mode=mode)
+            with closing(sqlite3.connect(self.ledger.path)) as db, db:
+                db.execute("UPDATE request_context SET prepared_input_tokens_estimate=? WHERE request_id=?",
+                           (estimate, receipt))
+        result = context_cost_report(self.state, DAY, DAY)
+        by_group = {(r["mode"], r["provider"]): r["input_estimate_calibration"]
+                    for r in result["requests_by_mode_and_provider"]}
+        self.assertEqual(by_group["max_fit", "A"], {
+            "paired_requests": 3, "unpaired_requests": 2, "coverage": 0.6, "paired_estimated_tokens": 300,
+            "paired_reported_tokens": 300, "reported_to_estimated_ratio": 1.0,
+            "underestimated_requests": 2, "worst_underestimate_tokens": 40,
+        })
+        self.assertEqual(by_group["batched", "A"]["worst_underestimate_tokens"], 300)
+        self.assertEqual(by_group["max_fit", "B"]["worst_underestimate_tokens"], 0)
+        self.assertEqual(by_group["max_fit", "B"]["reported_to_estimated_ratio"], 0)
+        self.assertEqual(by_group["compaction", "A"]["coverage"], 0)
+        self.assertIsNone(by_group["compaction", "A"]["worst_underestimate_tokens"])
+        self.assertIsNone(by_group["compaction", "A"]["reported_to_estimated_ratio"])
+        self.assertEqual(result["requests"]["input_estimate_calibration"]["paired_requests"], 5)
+
+    def test_changed_sizing_is_a_separate_trial_cohort_with_no_invented_legacy_factor(self):
+        for minute, (text_factor, opaque_factor) in enumerate(((None, None), (3, None), (3, 1), (3, 4), (3, 4), (3.2, 4))):
+            receipt = self.receipt(1, DAY + f"T00:{minute:02}:00Z", "A", "0", 100, 0, mode="batched")
+            with closing(sqlite3.connect(self.ledger.path)) as db, db:
+                db.execute("""UPDATE request_context SET trial_scope='trial', trial_mode='pinned',
+                              evicted_items=4, batch_size=4, oldest_ref=?, estimated_text_bytes_per_token=?,
+                              estimated_opaque_bytes_per_token=? WHERE request_id=?""",
+                           (str(minute), text_factor, opaque_factor, receipt))
+        report = context_cost_report(self.state, DAY, DAY, calls=True)
+        for name in ("room_trial_requests", "rolling_requests_by_phase"):
+            self.assertEqual([(r["estimated_text_bytes_per_token"], r["estimated_opaque_bytes_per_token"],
+                               r["admitted_requests"]) for r in report[name]],
+                             [(None, None, 1), (3, None, 1), (3, 1, 1), (3, 4, 2), (3.2, 4, 1)])
+        self.assertEqual([r["oldest_changed"] for r in report["calls"]], [None, None, None, None, True, None])
 
     def test_first_normal_dispatch_requires_a_completed_usable_compaction(self):
         def attempt(time, **kwargs):

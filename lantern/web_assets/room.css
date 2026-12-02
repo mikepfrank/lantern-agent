@@ -177,6 +177,18 @@ h1 { margin: 0; font: normal clamp(1.6rem, 4vw, 2rem)/1.2 "Hedvig Letters Serif"
 #jump { position: absolute; bottom: .65rem; left: 50%; transform: translateX(-50%); white-space: nowrap; box-shadow: 0 3px 14px #141414; }
 .older:hover, #jump:hover { background: #37342e; }
 .message { max-width: min(94%, 44rem); margin: 0 0 1rem; }
+.turn-start {
+  display: flex; align-items: center; gap: .6rem; margin: .5rem 0 .65rem;
+  color: var(--muted); font-size: .78rem; line-height: 1.3; font-variant-numeric: tabular-nums;
+}
+.turn-start::after { content: ""; flex: 1; border-top: 1px solid var(--edge); }
+.context-boundary {
+  display: flex; align-items: center; gap: .7rem; margin: 1.25rem 0;
+  color: var(--teal); font-size: .82rem; line-height: 1.4; text-align: center;
+}
+.context-boundary::before, .context-boundary::after {
+  content: ""; flex: 1 0 1rem; border-top: 1px solid currentColor; opacity: .55;
+}
 .message header { display: flex; align-items: baseline; gap: .65rem; padding-bottom: .3rem; }
 .speaker { font-size: .84rem; font-weight: 650; color: var(--amber); }
 time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: .74rem; }

@@ -152,6 +152,8 @@ async def process_batch(store, batch, turn, route):
 
     prompt = "\n\n".join(event.text for event in batch.messages)
     source = {}
+    if batch.context_trial.epoch:
+        source["context_trial"] = batch.context_trial
     if parts := _message_parts(batch.messages):
         source["input_parts"] = parts
     trigger = "operator"

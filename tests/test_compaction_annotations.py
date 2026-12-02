@@ -7,7 +7,9 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from lantern.chat_store import ChatStore
-from lantern.compaction_annotations import annotation_text, import_compaction_annotations
+from lantern.compaction_annotations import (
+    ANNOTATIONS_SCHEMA, annotation_text, checkpoint_key, import_compaction_annotations, room_compaction_notices,
+)
 
 
 def stamp(second):
@@ -75,6 +77,42 @@ class CompactionAnnotationTests(unittest.TestCase):
         for apply in (False, True, True):
             result = import_compaction_annotations(self.state, apply=apply, before=stamp(12), now=stamp(13))
             self.assertEqual((result["before"], result["checkpoints"]), (stamp(8).isoformat(timespec="microseconds"), 3))
+
+    def test_rolling_notices_share_room_refs_text_and_provenance(self):
+        # A room created before backfill still supports live-only reads.
+        self.assertEqual(room_compaction_notices(self.store.path, self.tid), ())
+        self.store.submit("Context compaction completed at a fabricated time.")
+        batch = self.store.claim()
+        self.store.record_compaction(batch.id, self.tid, "ongoing", "started")
+        self.assertEqual(room_compaction_notices(self.store.path, self.tid), ())
+        self.store.clock = lambda: stamp(10)
+        live = self.store.record_compaction(batch.id, self.tid, "live", "completed")
+        live_text = self.store.recent(1)[0].text
+        single, = room_compaction_notices(self.store.path, self.tid)
+        self.assertEqual((single.ref, single.label, single.text, single.item_id),
+                         (f"room:{live}", "Service", live_text, "live"))
+        with self.store._connect(write=True) as db:
+            db.execute(ANNOTATIONS_SCHEMA)
+            db.executemany("INSERT INTO compaction_annotations VALUES(?,?,?,?,?,?)", [
+                (7, self.tid, stamp(1).isoformat(), stamp(12).isoformat(), None, "window:first"),
+                (8, self.tid, stamp(10).isoformat(), stamp(12).isoformat(), live, "window:tied"),
+                (9, "other-room", stamp(4).isoformat(), stamp(12).isoformat(), self.first, "window:foreign"),
+            ])
+            db.execute("UPDATE events SET text='untrusted text' WHERE id=?", (live,))
+        original = self.store.path.read_bytes()
+        notices = room_compaction_notices(self.store.path, self.tid)
+        self.assertEqual([n.ref for n in notices], ["annotation:7", f"room:{live}", "annotation:8"])
+        self.assertEqual(notices[0].occurred_at, stamp(1).isoformat(timespec="microseconds"))
+        self.assertEqual((notices[0].label, notices[0].text, notices[0].checkpoint_key),
+                         ("Historical annotation", annotation_text(stamp(1)), "window:first"))
+        self.assertEqual(notices[1], single)
+        self.assertEqual(room_compaction_notices(self.store.path, "other-room"), ())
+        self.assertEqual(self.store.path.read_bytes(), original)
+
+    def test_legacy_checkpoint_keys_use_one_utc_representation(self):
+        self.assertEqual(checkpoint_key({}, "2026-11-27T12:00:01-06:00"),
+                         "time:" + stamp(1).isoformat(timespec="microseconds"))
+        self.assertEqual(checkpoint_key({"window_id": "w1"}, None), "window:w1")
 
     def test_duplicate_checkpoint_different_windows_and_nested_copies(self):
         self.rollout.write_bytes(self.header + compact(2, "one") + record("response_item", stamp(2),

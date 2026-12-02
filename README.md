@@ -18,7 +18,11 @@ The original SSH room is also available. To open it, run the following command o
 ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 lightsail "sudo -u lantern -H /usr/local/bin/lantern web-link --wait"
 ```
 
-The browser and terminal show the same conversation. Either interface can send a follow-up while Lantern is working. The host handles `/release-concern` in both interfaces. `/help` runs locally in the terminal and goes to Lantern as an ordinary message in the browser.
+The browser and terminal show the same conversation. In the web room, a line such as **Begin turn #487** marks each turn’s opening message or Service wake. If several messages open one turn, they share a single label. Either interface can send a follow-up while Lantern is working. The host handles `/release-concern` in both interfaces. `/help` runs locally in the terminal and goes to Lantern as an ordinary message in the browser.
+
+On the rolling-context trial branch, send `/context compaction`, `/context max-fit`, or `/context batched` in either room interface to choose which policy replies to you. That speaker stays selected until you switch it. Send `/context parallel` to run the other two policies in the background as well. Starting a comparison from an ordinary room makes compaction the speaker. During a comparison, a speaker change keeps all three policies running. Send `/context single` to continue with the same speaker alone, or `/context off` to end the trial and return to ordinary compaction. Each command goes on its own line. Service confirms the selection, which takes effect on the next turn and survives a worker restart. `/context status` shows the next selection and any turn already running.
+
+When Lantern replies in max-fit or batched mode, the web room marks the first turn in its most recent model request with a horizontal line. If the window starts partway through that turn, the label gives the first retained record number. The line moves as the window changes. Use **Load earlier messages** to see it if that turn is above the loaded history.
 
 Choose **Export…** beside **Conversation** to download a Word-compatible `.rtf` file. Select the entire saved conversation or the last *N* days, measured back from when you start the export. The file includes messages and service events in order, with speaker names, local timestamps, formatted replies and embedded image attachments. The browser reads older events automatically and builds the document locally.
 

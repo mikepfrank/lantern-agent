@@ -8,8 +8,9 @@ from pathlib import Path
 import sqlite3
 
 from .attachments import ImageAttachment, MAX_TURN_IMAGES
-from . import operator_release
+from . import operator_release, room_context_boundary, room_trial_settings
 from .chat_text import trim_reply_segment
+from .compaction_annotations import live_compaction_text
 from .local_time import central_time
 from .routing import ROUTES, validate_route
 from .scheduler import SCHEMA, next_reset
@@ -59,6 +60,7 @@ class Batch:
     thread_id: str | None
     messages: tuple[Event, ...]
     import_approval: bool = False
+    context_trial: room_trial_settings.RoomTrialSelection = room_trial_settings.RoomTrialSelection()
 
 
 class ChatStore:
@@ -107,6 +109,8 @@ class ChatStore:
                     outcome INTEGER REFERENCES events(id), finished_at TEXT);
                 CREATE UNIQUE INDEX IF NOT EXISTS single_active_batch
                     ON batches(status) WHERE status = 'active';
+                CREATE INDEX IF NOT EXISTS deferred_batch_outcome
+                    ON batches(outcome) WHERE status = 'deferred';
                 CREATE TABLE IF NOT EXISTS inbox (
                     event_id INTEGER PRIMARY KEY REFERENCES events(id),
                     batch_id INTEGER REFERENCES batches(id), steered INTEGER NOT NULL DEFAULT 0);
@@ -123,9 +127,10 @@ class ChatStore:
                     batch_id INTEGER NOT NULL REFERENCES batches(id), thread_id TEXT NOT NULL,
                     item_id TEXT NOT NULL, event_id INTEGER UNIQUE REFERENCES events(id),
                     PRIMARY KEY(batch_id, item_id));
-            """ + SCHEMA + operator_release.SCHEMA)
+            """ + SCHEMA + operator_release.SCHEMA + room_trial_settings.SCHEMA + room_context_boundary.SCHEMA)
             # Another process can open the room during an upgrade.
             db.execute("BEGIN IMMEDIATE")
+            room_trial_settings.upgrade(db)
             if "finished_at" not in {row["name"] for row in db.execute("PRAGMA table_info(batches)")}:
                 db.execute("ALTER TABLE batches ADD COLUMN finished_at TEXT")
 
@@ -281,6 +286,10 @@ class ChatStore:
                 FROM room WHERE id=1""").fetchone()
             return {**dict(row), "compacting": bool(row["compacting"])}
 
+    def context_trial(self) -> room_trial_settings.RoomTrialSelection:
+        with self._connect() as db:
+            return room_trial_settings.selected(db)
+
     def record_compaction(self, batch_id, thread_id, item_id, phase, at_ms=None) -> int | None:
         """Track native work in progress; publish each confirmed completion once."""
         if phase not in ("started", "completed") or not isinstance(item_id, str) or not item_id.strip():
@@ -303,7 +312,7 @@ class ChatStore:
                     pass
             if instant is None:
                 instant = self.clock()
-            text = f"Context compaction completed at {central_time(instant)}."
+            text = live_compaction_text(instant)
             event_id = self._append(db, "system", text, at=instant)
             db.execute("UPDATE compaction_items SET event_id=? WHERE batch_id=? AND item_id=?",
                        (event_id, batch_id, item_id))
@@ -460,6 +469,7 @@ class ChatStore:
         """Admit human input first, then queued Service wakes, due alarms or an idle heartbeat."""
         with self._connect(write=True) as db:
             operator_release.process_commands(self, db)
+            room_trial_settings.process_commands(self, db)
             if db.execute("SELECT 1 FROM batches WHERE status='active'").fetchone():
                 return None
             now = self.clock()
@@ -501,7 +511,8 @@ class ChatStore:
             thread_id = db.execute("SELECT thread_id FROM room WHERE id=1").fetchone()[0]
             approval = messages[0].role == "system" and db.execute(
                 "SELECT 1 FROM import_approval_events WHERE event_id=?", (messages[0].id,)).fetchone() is not None
-            return Batch(batch_id, thread_id, messages, import_approval=approval)
+            return Batch(batch_id, thread_id, messages, import_approval=approval,
+                         context_trial=room_trial_settings.snapshot_batch(db, batch_id))
 
     def defer_for_budget(self, batch_id, hold):
         """A local cap can block the first call or interrupt a turn after effects are possible."""
@@ -537,6 +548,9 @@ class ChatStore:
         with self._connect(write=True) as db:
             self._active(db, batch_id)
             operator_release.process_commands(self, db)
+            room_trial_settings.process_commands(self, db)
+            if room_trial_settings.selected(db) != room_trial_settings.batch_selection(db, batch_id):
+                return ()
             used = db.execute("""SELECT COUNT(DISTINCT im.event_id) + COUNT(x.position)
                 FROM inbox i JOIN message_images im ON im.event_id=i.event_id
                 LEFT JOIN extra_message_images x ON x.event_id=im.event_id WHERE i.batch_id=?""",

@@ -15,6 +15,33 @@ def _fraction(part, total):
     return round(part / total, 6) if total else None
 
 
+def _group_order(entry):
+    """Sort missing cohort fields before known values, retaining numeric order."""
+    key, _ = entry
+    return tuple((field is not None, field) for field in key)
+
+
+def _input_estimate_calibration(rows):
+    pairs = []
+    for row in rows:
+        estimate = row.get("prepared_input_tokens_estimate")
+        reported = row.get("input_tokens")
+        if type(estimate) is int and estimate > 0 and type(reported) is int and reported >= 0:
+            pairs.append((estimate, reported))
+    estimated_tokens = sum(estimate for estimate, _ in pairs)
+    reported_tokens = sum(reported for _, reported in pairs)
+    shortfalls = [max(0, reported - estimate) for estimate, reported in pairs]
+    return {
+        "paired_requests": len(pairs), "unpaired_requests": len(rows) - len(pairs),
+        "coverage": _fraction(len(pairs), len(rows)),
+        "paired_estimated_tokens": estimated_tokens if pairs else None,
+        "paired_reported_tokens": reported_tokens if pairs else None,
+        "reported_to_estimated_ratio": _fraction(reported_tokens, estimated_tokens),
+        "underestimated_requests": sum(gap > 0 for gap in shortfalls),
+        "worst_underestimate_tokens": max(shortfalls, default=None),
+    }
+
+
 def _summarize(rows):
     measured_cache = [r for r in rows if r.get("cache_reads") is not None and r.get("input_tokens") is not None
                       and 0 <= r["cache_reads"] <= r["input_tokens"]]
@@ -29,6 +56,7 @@ def _summarize(rows):
     switches = [r["provider_switched"] for r in rows if r.get("provider_switched") is not None]
     return {
         "admitted_requests": len(rows), "context_samples": sum(r.get("mode") is not None for r in rows),
+        "input_estimate_calibration": _input_estimate_calibration(rows),
         **_request_reliability(rows),
         "cache_samples": len(measured_cache), "cache_coverage": _fraction(len(measured_cache), len(rows)),
         "paired_input_tokens": paired_input if measured_cache else None,
@@ -58,9 +86,12 @@ def _compare_requests(rows):
         if prior is None:
             continue
         # A rollout may be upgraded mid-period, so skip boundary comparisons across modes.
-        if (row.get("mode") == prior.get("mode") and row.get("oldest_fingerprint")
-                and prior.get("oldest_fingerprint")):
-            row["oldest_changed"] = row["oldest_fingerprint"] != prior["oldest_fingerprint"]
+        if all(row.get(field) == prior.get(field) for field in (
+                "mode", "batch_size", "trial_scope", "trial_mode",
+                "estimated_text_bytes_per_token", "estimated_opaque_bytes_per_token")):
+            field = "oldest_ref" if row.get("mode") in ("max_fit", "batched") else "oldest_fingerprint"
+            if row.get(field) and prior.get(field):
+                row["oldest_changed"] = row[field] != prior[field]
         if row.get("provider") and prior.get("provider"):
             row["provider_switched"] = row["provider"] != prior["provider"]
         current_at, previous_at = dispatch_utc(row.get("dispatch_at")), dispatch_utc(prior.get("dispatch_at"))
@@ -123,26 +154,54 @@ def context_cost_report(state: Path, start_day: str, end_day: str, *, calls=Fals
     rows.sort(key=lambda r: (r.get("at") is None, r.get("at") or "", r["id"]))
     _compare_requests(rows)
     _mark_first_tool_dispatches(rows)
-    groups, kinds = defaultdict(list), defaultdict(list)
+    groups, kinds, rolling, trials = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
     for row in rows:
         groups[row.get("mode"), row.get("provider")].append(row)
+        text_factor = row.get("estimated_text_bytes_per_token")
+        opaque_factor = row.get("estimated_opaque_bytes_per_token")
+        if row.get("trial_scope"):
+            trials[row["trial_scope"], row["trial_mode"], row["mode"], row.get("provider"),
+                   text_factor, opaque_factor].append(row)
         if row.get("request_kind"):
             kinds[row["request_kind"]].append(row)
+        if row.get("mode") in ("max_fit", "batched"):
+            evicted = row.get("evicted_items")
+            phase = "initial" if evicted is None else ("scroll" if evicted else "steady")
+            rolling[row["mode"], row["batch_size"], phase, text_factor, opaque_factor].append(row)
     report = {
         "start_day": start_day, "end_day": end_day, "requests": _summarize(rows),
         "requests_by_mode_and_provider": [{"mode": mode, "provider": provider, **_summarize(group)}
-            for (mode, provider), group in sorted(groups.items(), key=lambda kv: tuple(s or "" for s in kv[0]))],
+            for (mode, provider), group in sorted(groups.items(), key=_group_order)],
         "requests_by_observed_kind": {kind: _summarize(group) for kind, group in sorted(kinds.items())},
+        "room_trial_requests": [
+            {"scope": scope, "selection": selection, "speaker": speaker, "provider": provider,
+             "estimated_text_bytes_per_token": text_factor, "estimated_opaque_bytes_per_token": opaque_factor,
+             "native_clock_measured": sum(r.get("trial_carrier_usage") == "measured" for r in group),
+             "native_clock_unavailable": sum(r.get("trial_carrier_usage") == "unavailable" for r in group),
+             **_summarize(group)}
+            for (scope, selection, speaker, provider, text_factor, opaque_factor), group in
+            sorted(trials.items(), key=_group_order)],
+        "rolling_requests_by_phase": [
+            {"mode": mode, "batch_size": size, "phase": phase, "estimated_text_bytes_per_token": text_factor,
+             "estimated_opaque_bytes_per_token": opaque_factor, **_summarize(group)}
+            for (mode, size, phase, text_factor, opaque_factor), group in
+            sorted(rolling.items(), key=_group_order)],
         "first_tool_dispatches_after_usable_compaction":
             _summarize([r for r in rows if r.get("first_tool_dispatch_after_usable_compaction")]),
         "room_turns": room_turn_metrics(state, start_day, end_day, context=True),
         "basis": (
             "Requests use UTC admission days across the Qwen ledger. Null mode indicates missing context telemetry. "
             "Cache fractions pool tokens only on requests with valid reported input and cache reads. "
+            "Input estimate calibration pairs a positive full-request estimate with the provider's total "
+            "input tokens on the same admission, including cached input. The ratio divides paired reported "
+            "tokens by paired estimated tokens. The worst underestimate is the largest positive shortfall "
+            "in tokens, zero if every paired estimate covered usage, or null if no pairs exist. "
             "Settled spend includes confirmed zero charges and is a lower bound while any charge is outstanding. "
             "TTFT includes the first generated delta on every request with observed timing. "
-            "Comparisons use adjacent admissions in the same thread within the interval. A changed opening "
-            "fingerprint identifies a changed first item; it does not give the count of evicted events. "
+            "Opening comparisons use adjacent admissions with the same thread, mode, batch size, trial selection, "
+            "text sizing and opaque reasoning sizing. Trial and rolling phase groups retain missing sizing factors as null. "
+            "Room trial requests cover the visible policy. Separate hidden-arm ledgers join through the trial manifest. "
+            "Rolling tracks the original event reference. Compaction uses a fingerprint of the first visible item. "
             "The post-compaction request sample starts at an observed usable, completed native compaction "
             "response and counts the first subsequent tool-enabled upstream dispatch in that thread and interval. "
             "Local review holds are skipped. A live room notice separately records when Codex installed a checkpoint. "

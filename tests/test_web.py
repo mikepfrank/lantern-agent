@@ -1,5 +1,6 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import base64
 from http.client import HTTPConnection
 import json
@@ -15,9 +16,11 @@ from unittest.mock import patch
 import uuid
 
 from lantern import concerns
+from lantern.budget import Budget
 from lantern.chat_store import ChatStore
 from lantern.compaction_annotations import ANNOTATIONS_SCHEMA
 from lantern.operator_review import ReviewRoom
+from lantern.scheduler import DailyBudgetHold
 from lantern.web import PAGE_SIZE, RoomServer
 from test_attachments import chunk, png, upload
 
@@ -78,6 +81,110 @@ class WebRoomTests(unittest.TestCase):
         self.assertEqual([], self.store.events())
         self.assertEqual(200, self.request("POST", "/api/messages", headers={
             "Origin": f"http://127.0.0.1:{self.room.server_port}"}, body=message)[0])
+
+    def test_room_context_command_reuses_signed_in_message_flow(self):
+        body = {"text": "/context batched", "client_id": str(uuid.uuid4())}
+        self.assertEqual(self.request("POST", "/api/messages", auth=False, body=body)[0], 401)
+        receipt = self.request("POST", "/api/messages", body=body)[2]
+        self.assertIsNone(self.store.claim(include_scheduled=False))
+        self.assertEqual(self.request("POST", "/api/messages", body=body)[2], receipt)
+        events = self.store.events()
+        self.assertEqual([e.role for e in events], ["operator", "system"])
+        self.assertIn("batched rolling context", events[1].text)
+        self.assertEqual(self.store.status()["queued"], 0)
+
+    def test_poll_moves_boundary_only_on_visible_admission_without_adding_events(self):
+        first = self.store.submit("First turn")
+        one = self.store.claim()
+        self.store.bind_thread(one.id, "room-thread")
+        reply = self.store.complete(one.id, "First reply")
+        second = self.store.submit("Second turn")
+        two = self.store.claim()
+        ledger = Budget(self.state / "usage.sqlite", Decimal(".1"))
+        wire = {"tools": [{"name": "fixture"}], "input": [{"role": "user", "content": "question"}],
+                "max_output_tokens": 32768}
+        selection = {"mode": "max_fit", "batch_size": 1, "native_context_window": 258400,
+                     "oldest_ref": "a/1", "newest_ref": "b/1", "previous_oldest": None,
+                     "previous_newest": None, "evicted_items": None, "prepared_input_tokens_estimate": 250,
+                     "room_boundary": {"turn": one.id, "record": 1}}
+        def admit(context):
+            ledger.reserve(wire, thread="room-thread", batch_id=two.id, rolling_context=context,
+                           room_path=self.store.path)
+        def boundary():
+            code, _, page = self.request("GET", f"/api/room?after={second}")
+            self.assertEqual((200, []), (code, page["events"]))
+            return page["status"]["context_boundary"]
+
+        self.assertIsNone(boundary())
+        admit(selection)
+        initial = {"turn": one.id, "record": 1, "event_id": first}
+        self.assertEqual(initial, boundary())
+        move = {**selection, "oldest_ref": "b/3", "newest_ref": "b/5", "evicted_items": 2,
+                "room_boundary": {"turn": two.id, "record": 3}}
+        with self.assertRaisesRegex(ValueError, "cursor changed"):
+            admit(move)
+        self.assertEqual(initial, boundary())
+        admit({**move, "previous_oldest": "a/1", "previous_newest": "b/1"})
+        self.assertEqual({"turn": two.id, "record": 3, "event_id": second}, boundary())
+        self.assertEqual([first, reply, second],
+                         [event["id"] for event in self.request("GET", "/api/export")[2]["events"]])
+        admit(None)
+        self.assertIsNone(boundary())
+
+    def test_turn_labels_follow_claims_on_empty_polls_and_only_mark_opening_inputs(self):
+        first = self.store.submit("Two inputs")
+        second = self.store.submit("in one turn")
+        initial = self.request("GET", "/api/room")[2]
+        self.assertEqual(([], 0), (initial["turn_starts"], initial["turn_cursor"]))
+        batch = self.store.claim()
+        live = self.request("GET", f"/api/room?after={second}&after_turn=0")[2]
+        start = {"turn": batch.id, "event_id": first}
+        self.assertEqual(([], [start], batch.id), (live["events"], live["turn_starts"], live["turn_cursor"]))
+        self.store.submit("Steering input")
+        self.store.claim_steer(batch.id)
+        self.store.notify(batch.id, "Update", "update")
+        self.store.fail(batch.id, "Unavailable")
+        self.store.initialize_heartbeat(60)
+        wake = self.store.claim()
+        self.assertEqual("system", wake.messages[0].role)
+        wake_start = {"turn": wake.id, "event_id": wake.messages[0].id}
+        with patch("lantern.web.PAGE_SIZE", 2):
+            latest = self.request("GET", "/api/room")[2]
+            self.assertEqual([wake_start], latest["turn_starts"])
+            middle = self.request("GET", f"/api/room?before={latest['events'][0]['id']}")[2]
+            self.assertEqual([], middle["turn_starts"])
+            oldest = self.request("GET", f"/api/room?before={middle['events'][0]['id']}")[2]
+            self.assertEqual([start], oldest["turn_starts"])
+        self.assertNotIn("turn_starts", self.request("GET", "/api/export")[2])
+
+    def test_turn_label_moves_to_deferral_receipt_when_an_input_is_requeued(self):
+        first = self.store.submit("Retry me")
+        batch = self.store.claim()
+        self.assertEqual([{"turn": batch.id, "event_id": first}], self.request("GET", "/api/room")[2]["turn_starts"])
+        self.store.defer_for_budget(batch.id, DailyBudgetHold(dispatched=False, reset_at=self.store.clock()))
+        receipt = self.store.events()[-1].id
+        retry = self.store.claim()
+        self.assertEqual(first, retry.messages[0].id)
+        expected = [{"turn": batch.id, "event_id": receipt, "deferred": True}, {"turn": retry.id, "event_id": first}]
+        live = self.request("GET", f"/api/room?after={receipt}&after_turn={batch.id}")[2]
+        self.assertEqual(([], expected), (live["events"], live["turn_starts"]))
+        self.store.defer_for_budget(retry.id, DailyBudgetHold(dispatched=True, reset_at=self.store.clock()))
+        self.assertEqual(expected, self.request("GET", "/api/room")[2]["turn_starts"])
+
+    def test_turn_label_cursor_catches_up_in_bounded_pages_after_reconnect(self):
+        starts = []
+        for i in range(5):
+            event = self.store.submit(f"Input {i}")
+            batch = self.store.claim()
+            starts.append({"turn": batch.id, "event_id": event})
+            end = self.store.complete(batch.id, "Complete")
+        with patch("lantern.web.PAGE_SIZE", 2):
+            cursor = 0
+            for expected, more in ((starts[:2], True), (starts[1:4], True), (starts[3:], False)):
+                page = self.request("GET", f"/api/room?after={end}&after_turn={cursor}")[2]
+                self.assertEqual(([], expected, more), (page["events"], page["turn_starts"], page["turns_more"]))
+                cursor = page["turn_cursor"]
+                self.assertEqual(expected[-1]["turn"], cursor)
 
     def open_review(self):
         self.store.submit("Review this private note.")
@@ -420,7 +527,8 @@ class WebRoomTests(unittest.TestCase):
         initial = self.request("GET", "/api/room?after=0")[2]
         self.assertTrue(initial["more"])
         self.assertEqual(PAGE_SIZE, len(initial["events"]))
-        for query in ("after=-1", "key=4", "before=9999999999999999999", "after=1&after=2", "before="):
+        for query in ("after=-1", "key=4", "before=9999999999999999999", "after=1&after=2", "before=",
+                      "after_turn=1", "before=2&after_turn=1", "after=0&after_turn=-1"):
             self.assertEqual(400, self.request("GET", "/api/room?" + query)[0])
         good_id = str(uuid.uuid4())
         for bad in ({"text": "", "client_id": good_id}, {"text": "x" * 16001, "client_id": good_id},
