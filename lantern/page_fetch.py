@@ -53,6 +53,12 @@ def _public_ip(address):
     return ip not in _RETIRED_6TO4_RELAY
 
 
+def _has_url_credentials(url, *parameters):
+    return (any(_CREDENTIAL_FIELD.fullmatch(key.replace("-", "_")) for component in parameters
+                for key, _ in parse_qsl(component, keep_blank_values=True))
+            or _CREDENTIAL_VALUE.search(unquote(url)) is not None)
+
+
 def _checked_url(url):
     if (not isinstance(url, str) or not 1 <= len(url) <= MAX_URL or "\\" in url
             or not url.isprintable() or any(char.isspace() for char in url)):
@@ -66,8 +72,7 @@ def _checked_url(url):
     if (parts.scheme != "https" or not host or len(host) > 253 or "%" in host
             or parts.username is not None or port not in (None, 443)):
         raise PageFetchError("Use public HTTPS on port 443 without embedded credentials.")
-    if (any(_CREDENTIAL_FIELD.fullmatch(key.replace("-", "_")) for key, _ in
-            parse_qsl(parts.query, keep_blank_values=True)) or _CREDENTIAL_VALUE.search(unquote(url))):
+    if _has_url_credentials(url, parts.query):
         raise PageFetchError("Use a public page URL without credentials or signatures.")
     try:
         address = ipaddress.ip_address(host)
