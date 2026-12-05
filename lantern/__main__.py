@@ -38,7 +38,7 @@ from .independent_tools import (
 from .scheduler import SCHEDULE_TOOLS, DailyBudgetHold, dispatch_schedule
 from .thread_upgrade import install_room_tools
 from .workspace import WORKSPACE_TOOLS, workspace_tool
-from .web_reader import WEB_READ_TOOL, read_web_page, remember_search
+from .web_reader import WEB_READ_TOOL, PageReadArgumentsError, read_web_page, remember_search
 from .persona import ThreadPersonas
 from . import opus, sonnet
 from .luna import Luna
@@ -684,7 +684,10 @@ async def main(args):
                 if name == RESEARCH_TOOL["name"]:
                     return remember_search(store, supervisor.thread, web_search(arguments))
                 if name == WEB_READ_TOOL["name"]:
-                    return read_web_page(arguments, store, supervisor.thread, batch_id)
+                    try:
+                        return read_web_page(arguments, store, supervisor.thread, batch_id)
+                    except PageReadArgumentsError as exc:
+                        return {"error": str(exc)}
                 if name == DIAGNOSTICS_TOOL["name"]:
                     return read_diagnostics(state, arguments)
             if name != CHESS_TOOL["name"]:

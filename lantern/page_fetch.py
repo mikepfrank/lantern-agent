@@ -18,6 +18,7 @@ from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit, urlunspli
 
 MAX_URL = 4096
 MAX_BODY = 512 * 1024
+MAX_LARGE_BODY = 4 * 1024 * 1024
 MAX_REDIRECTS = 3
 DEADLINE_SECONDS = 18
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -118,7 +119,20 @@ class _PublicConnection(http.client.HTTPSConnection):
         raise PageFetchError("Could not connect to the public page.")
 
 
-def _response_text(response):
+def _check_source_size(size, limit):
+    if size > MAX_LARGE_BODY:
+        raise PageFetchError(
+            f"The page exceeds the {MAX_LARGE_BODY // (1024 * 1024)} MiB source limit "
+            f"({MAX_LARGE_BODY:,} bytes). Choose a smaller page."
+        )
+    if size > limit:
+        raise PageFetchError(
+            f"The page exceeds the default {MAX_BODY // 1024} KiB source limit. "
+            f"Retry with large_page=true to read up to {MAX_LARGE_BODY // (1024 * 1024)} MiB."
+        )
+
+
+def _response_text(response, *, large_page=False):
     content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
     if content_type not in ("text/html", "text/plain"):
         raise PageFetchError("The page reader accepts HTML and plain text.")
@@ -127,12 +141,13 @@ def _response_text(response):
     length = response.headers.get("Content-Length")
     if length is not None and (not length.isascii() or not length.isdigit() or len(length) > 16):
         raise PageFetchError("The server returned an invalid content length.")
-    if length is not None and int(length) > MAX_BODY:
-        raise PageFetchError("The page exceeds the source byte limit.")
-    body = response.read(MAX_BODY + 1)
-    if len(body) > MAX_BODY:
-        raise PageFetchError("The page exceeds the source byte limit.")
-    if length is not None and len(body) != int(length):
+    limit = MAX_LARGE_BODY if large_page else MAX_BODY
+    if length is not None:
+        length = int(length)
+        _check_source_size(length, limit)
+    body = response.read(limit + 1)
+    _check_source_size(len(body), limit)
+    if length is not None and len(body) != length:
         raise PageFetchError("The page transfer was incomplete.")
     # Accept ordinary text encodings only. Python's general codec registry also
     # includes transformations unrelated to decoding a page's text.
@@ -150,7 +165,7 @@ def _response_text(response):
     return content_type, body.decode(encoding, errors="replace")
 
 
-def _fetch(url):
+def _fetch(url, *, large_page=False):
     url = _checked_url(url)
     for hop in range(MAX_REDIRECTS + 1):
         parts = urlsplit(url)
@@ -170,13 +185,14 @@ def _fetch(url):
                     continue
                 if response.status != 200:
                     raise PageFetchError(f"The server returned HTTP {response.status:d}.")
-                content_type, text = _response_text(response)
+                content_type, text = _response_text(response, large_page=large_page)
                 return FetchedPage(url, content_type, text)
 
 
 def _fetch_child():
     try:
-        result = asdict(_fetch(json.load(sys.stdin)))
+        request = json.load(sys.stdin)
+        result = asdict(_fetch(request["url"], large_page=request["large_page"]))
     except PageFetchError as exc:
         result = {"error": str(exc)}
     except ssl.SSLCertVerificationError:
@@ -188,9 +204,11 @@ def _fetch_child():
     print(json.dumps(result, ensure_ascii=True))
 
 
-def fetch_page(url: str) -> FetchedPage:
+def fetch_page(url: str, *, large_page: bool = False) -> FetchedPage:
     """Fetch one page under a wall-clock deadline, including DNS and TLS."""
     url = _checked_url(url)
+    if not isinstance(large_page, bool):
+        raise PageFetchError("large_page must be true or false.")
     # DNS resolution and trickling HTTP headers have no wall-clock limit in
     # the standard library. A disposable child bounds both without leaking a
     # background request. The package root can be a directory or a zipapp.
@@ -200,7 +218,8 @@ def fetch_page(url: str) -> FetchedPage:
     try:
         completed = subprocess.run(
             [sys.executable, "-I", "-c", runner, str(Path(__file__).resolve().parent.parent)],
-            input=json.dumps(url).encode("ascii"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            input=json.dumps({"url": url, "large_page": large_page}).encode("ascii"),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=DEADLINE_SECONDS, env=env, check=True,
         )
         result = json.loads(completed.stdout)

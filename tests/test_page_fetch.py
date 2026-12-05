@@ -83,14 +83,67 @@ class PageFetchTests(unittest.TestCase):
         cases = [
             response(**{"Content-Type": "application/octet-stream"}),
             response(**html, **{"Content-Encoding": "gzip"}),
-            response(**html, **{"Content-Length": str(pages.MAX_BODY + 1)}),
-            response(body=b"x" * (pages.MAX_BODY + 1), **html),
+            response(**html, **{"Content-Length": "-1"}),
             response(body=b"x", **html, **{"Content-Length": "2"}),
         ]
-        for index, reply in enumerate(cases):
-            with self.subTest(index=index), self.assertRaises(pages.PageFetchError):
-                pages._response_text(reply)
+        for large_page in (False, True):
+            for index, reply in enumerate(cases):
+                with self.subTest(index=index, large_page=large_page), self.assertRaises(pages.PageFetchError):
+                    pages._response_text(reply, large_page=large_page)
         self.assertEqual(pages._response_text(response(body=b"readable", **html)), ("text/html", "readable"))
+
+    def test_source_limit_stops_at_one_extra_byte_without_a_declared_size(self):
+        for large_page, limit, error in ((False, pages.MAX_BODY, "512 KiB.*large_page=true.*4 MiB"),
+                                         (True, pages.MAX_LARGE_BODY, "4 MiB.*smaller page")):
+            with self.subTest(large_page=large_page):
+                for size in (limit, limit + 2):
+                    reply = response(body=b"x" * size, **{"Content-Type": "text/plain"})
+                    if size == limit:
+                        mime, text = pages._response_text(reply, large_page=large_page)
+                        self.assertEqual((mime, len(text)), ("text/plain", limit))
+                    else:
+                        with self.assertRaisesRegex(pages.PageFetchError, error):
+                            pages._response_text(reply, large_page=large_page)
+                    reply.read.assert_called_once_with(limit + 1)
+
+    def test_oversize_content_length_rejected_before_download(self):
+        cases = ((False, pages.MAX_BODY + 1, "512 KiB.*large_page=true.*4 MiB"),
+                 (False, pages.MAX_LARGE_BODY + 1, "4 MiB.*smaller page"),
+                 (True, pages.MAX_LARGE_BODY + 1, "4 MiB.*smaller page"))
+        for large_page, size, error in cases:
+            with self.subTest(large_page=large_page, size=size):
+                reply = response(**{"Content-Type": "text/html", "Content-Length": str(size)})
+                with self.assertRaisesRegex(pages.PageFetchError, error) as caught:
+                    pages._response_text(reply, large_page=large_page)
+                if size > pages.MAX_LARGE_BODY:
+                    self.assertNotIn("large_page=true", str(caught.exception))
+                reply.read.assert_not_called()
+
+    def test_large_option_round_trips_through_child_and_redirect(self):
+        def run_child(args, **kwargs):
+            output = io.StringIO()
+            with patch.object(pages.sys, "stdin", io.StringIO(kwargs["input"].decode("ascii"))), \
+                 patch.object(pages.sys, "stdout", output):
+                pages._fetch_child()
+            return subprocess.CompletedProcess(args, 0, output.getvalue().encode("ascii"))
+
+        size = pages.MAX_BODY + 1
+        with patch.object(pages.subprocess, "run", side_effect=run_child), patch.object(pages, "_PublicConnection") as connect:
+            def replies():
+                return [response(302, Location="/next"), response(body=b"x" * size, **{
+                    "Content-Type": "text/plain", "Content-Length": str(size)})]
+
+            connect.return_value.getresponse.side_effect = replies()
+            with self.assertRaisesRegex(pages.PageFetchError, "large_page=true"):
+                pages.fetch_page("https://example.org/")
+            connect.return_value.getresponse.side_effect = replies()
+            page = pages.fetch_page("https://example.org/", large_page=True)
+        self.assertEqual((page.url, page.content_type, len(page.text)), ("https://example.org/next", "text/plain", size))
+
+    def test_large_page_requires_an_explicit_boolean(self):
+        with patch.object(pages.subprocess, "run") as child, self.assertRaisesRegex(pages.PageFetchError, "true or false"):
+            pages.fetch_page("https://example.org/", large_page="false")
+        child.assert_not_called()
 
     def test_outer_deadline_and_child_errors_are_sanitized(self):
         with patch.object(pages.subprocess, "run", side_effect=subprocess.TimeoutExpired("private", 1)) as child:

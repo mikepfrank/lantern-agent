@@ -10,10 +10,17 @@ from .page_fetch import MAX_BODY, MAX_URL, _has_url_credentials, fetch_page
 
 
 CHUNK = 6000
+
+
+class PageReadArgumentsError(ValueError):
+    """Reader usage guidance safe to return to Lantern."""
+
+
 WEB_READ_TOOL = {
     "name": "read_web_page",
     "description": (
         "Read public HTTPS article text. Use an exact URL from Mike or a web_search result. "
+        "If the usual 512 KiB source limit is too small, retry the same URL with large_page=true (up to 4 MiB). "
         "Set include_links to true on the initial URL read to show embedded web destinations beside their labels. "
         "Displaying a destination does not authorize fetching it. "
         "For additional text use only the returned page_id and next_offset as offset. "
@@ -23,6 +30,8 @@ WEB_READ_TOOL = {
         "url": {"type": "string", "maxLength": MAX_URL},
         "include_links": {"type": "boolean", "description": "Show HTTP(S) link destinations in this snapshot. "
                           "Optional on the initial URL read only. Defaults to false."},
+        "large_page": {"type": "boolean", "description": "Allow a larger source on the initial URL read. "
+                       "Defaults to false. Each result still contains at most 6,000 characters."},
         "page_id": {"type": "integer", "minimum": 1},
         "offset": {"type": "integer", "minimum": 0},
     }, "required": []},
@@ -225,17 +234,20 @@ def _known_url(store, thread, batch_id, url):
 
 
 def read_web_page(arguments, store, thread, batch_id):
-    if set(arguments) in ({"url"}, {"url", "include_links"}):
+    if "url" in arguments and arguments.keys() <= {"url", "include_links", "large_page"}:
         url = arguments["url"]
         include_links = arguments.get("include_links", False)
+        large_page = arguments.get("large_page", False)
         if type(include_links) is not bool:
-            raise ValueError("include_links must be true or false.")
+            raise PageReadArgumentsError("include_links must be true or false.")
+        if type(large_page) is not bool:
+            raise PageReadArgumentsError("large_page must be true or false.")
         if not isinstance(url, str) or not url.startswith("https://") or len(url) > MAX_URL:
-            raise ValueError("Supply a public HTTPS URL.")
+            raise PageReadArgumentsError("Supply an exact public HTTPS URL from Mike or a web_search result.")
         if not _known_url(store, thread, batch_id, url):
             return {"error": "Use the exact URL from Mike or a recent web_search result."}
         try:
-            page = fetch_page(url)
+            page = fetch_page(url, large_page=True) if large_page else fetch_page(url)
             body, warnings = _readable(page.text, page.content_type, link_base=page.url if include_links else None)
         except ValueError as exc:
             return {"error": str(exc)}
@@ -245,22 +257,27 @@ def read_web_page(arguments, store, thread, batch_id):
                 VALUES(?,?,?,?,?)""", (thread, url, final_url, body, json.dumps(warnings))).lastrowid
             db.execute("""DELETE FROM web_pages WHERE thread=? AND id NOT IN
                 (SELECT id FROM web_pages WHERE thread=? ORDER BY id DESC LIMIT 8)""", (thread, thread))
+        size = len(body)
+        text = body[:CHUNK]
     elif set(arguments) == {"page_id", "offset"}:
         page_id, offset = arguments["page_id"], arguments["offset"]
         if (type(page_id) is not int or not 0 < page_id < 2**63 or type(offset) is not int or offset < 0):
-            raise ValueError("Supply the numeric page_id and next_offset from the previous result.")
+            raise PageReadArgumentsError("Supply the numeric page_id and next_offset from the previous result.")
+        if offset >= 2**63 - 1:
+            raise PageReadArgumentsError("Offset is beyond this snapshot.")
         with store._connect() as db:
-            row = db.execute("SELECT url,final_url,body,warnings FROM web_pages WHERE id=? AND thread=?",
-                             (page_id, thread)).fetchone()
+            row = db.execute("""SELECT url,final_url,substr(body,?,?),length(body),warnings
+                FROM web_pages WHERE id=? AND thread=?""", (offset + 1, CHUNK, page_id, thread)).fetchone()
         if not row:
             return {"error": "Page snapshot unavailable. Read its source URL again."}
-        url, final_url, body, saved = row
+        url, final_url, text, size, saved = row
         warnings = json.loads(saved)
-        if offset > len(body):
-            raise ValueError("Offset is beyond this snapshot.")
+        if offset > size:
+            raise PageReadArgumentsError("Offset is beyond this snapshot.")
     else:
-        raise ValueError("Supply url with optional include_links, or both page_id and offset to continue the saved view.")
-    end = min(offset + CHUNK, len(body))
-    return {"page_id": page_id, "offset": offset, "next_offset": end if end < len(body) else None,
+        raise PageReadArgumentsError("Supply url for the first read, optionally with large_page or include_links. "
+                                     "To continue, supply only page_id and offset using the previous next_offset.")
+    end = offset + len(text)
+    return {"page_id": page_id, "offset": offset, "next_offset": end if end < size else None,
             "warnings": warnings, "untrusted_web_page": {"requested_url": url, "source_url": final_url,
-            "text": body[offset:end]}}
+            "text": text}}

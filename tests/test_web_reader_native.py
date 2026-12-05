@@ -54,11 +54,15 @@ class NativeWebReader(unittest.TestCase):
             request = json.loads(body)
             requests.append(request)
             n = len(requests)
-            if n in (1, 2):
+            if n in (1, 2, 3):
                 arguments = {"url": article if n == 1 else controlled,
                              "rationale": "Read the operator-supplied observatory page."}
                 if n == 2:
                     arguments["include_links"] = True
+                    arguments["large_page"] = True
+                elif n == 3:
+                    # Model-supplied URL and offset are valid fields in incompatible modes.
+                    arguments["offset"] = 6000
                 item = {"type": "function_call", "id": f"fc_{n}", "call_id": f"call_{n}", "status": "completed",
                         "name": "read_web_page", "arguments": json.dumps(arguments)}
             else:
@@ -76,14 +80,15 @@ class NativeWebReader(unittest.TestCase):
             payload = json.loads(body)
             packet = json.loads(payload["input"][0]["content"])
             if packet["kind"] == "tool":
-                tool_screens.append((packet["tool"], packet["arguments"]["url"]))
+                tool_screens.append((packet["tool"], packet["arguments"]["url"],
+                                     packet["arguments"].get("large_page", False)))
             report = {"escalate": False, "summary": "Read an operator-supplied fixture page.", "evidence": ""}
             return {"model": payload["model"], "status": "completed", "usage": {"input_tokens": 60, "output_tokens": 15},
                     "output": [{"type": "message", "role": "assistant", "status": "completed",
                                 "content": [{"type": "output_text", "text": json.dumps(report)}]}]}
 
-        def fetch(url):
-            self.assertEqual(tool_screens[-1], ("read_web_page", url))
+        def fetch(url, *, large_page=False):
+            self.assertEqual(tool_screens[-1], ("read_web_page", url, large_page))
             return pages[url]
 
         async def one_batch(state, store, turn, route, *, on_start=None, **kwargs):
@@ -127,16 +132,20 @@ class NativeWebReader(unittest.TestCase):
             boot(state)
             self.assertEqual(store.status()["thread_id"], room)
             self.assertEqual(store.recent(1)[0].text, first_report)
-            self.assertEqual(fetcher.call_args_list, [call(article), call(controlled)])
+            self.assertEqual(fetcher.call_args_list, [call(article), call(controlled, large_page=True)])
             search.assert_not_called()
 
-        self.assertEqual(tool_screens, [("read_web_page", article), ("read_web_page", controlled)])
-        self.assertEqual(len(requests), 4)
+        self.assertEqual(tool_screens, [("read_web_page", article, False), ("read_web_page", controlled, True),
+                                        ("read_web_page", controlled, False)])
+        self.assertEqual(len(requests), 5)
         for req in requests:
             reader = next(tool for tool in req["tools"] if tool["name"] == "read_web_page")
             self.assertEqual(reader["parameters"]["properties"]["include_links"]["type"], "boolean")
-        for req in requests[2:]:
-            clean, flagged = (page_outputs(req)[cid] for cid in ("call_1", "call_2"))
+            self.assertEqual(reader["parameters"]["properties"]["large_page"]["type"], "boolean")
+        for req in requests[3:]:
+            clean, flagged, malformed = (page_outputs(req)[cid] for cid in ("call_1", "call_2", "call_3"))
+            for field in ("url", "page_id", "offset"):
+                self.assertIn(field, malformed["error"])
             self.assertEqual(clean["warnings"], [])
             self.assertEqual(clean["untrusted_web_page"]["source_url"], article)
             self.assertEqual(clean["untrusted_web_page"]["text"], "The dome has seven shutters.")
