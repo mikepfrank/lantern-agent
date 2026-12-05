@@ -775,7 +775,7 @@ async def main(args):
                     capture_steer=gateway.capture_steer, on_steer_sent=gateway.begin_steer,
                     confirm_steer=gateway.confirm_steer,
                     env={"LANTERN_GATEWAY_TOKEN": gateway.token},
-                    timeout=600 if args.command == "worker" else 180,
+                    timeout=15 * 60 if args.command == "worker" else 180,
                 )
                 gateway.assert_turn_complete()
                 if delivery and delivery.finish(all_sources_complete=all(

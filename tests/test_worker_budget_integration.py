@@ -62,6 +62,7 @@ class WorkerBudgetIntegration(unittest.TestCase):
             yield reply(len(paid), item)
 
         async def native(**kw):
+            self.assertEqual(kw["timeout"], 900)
             kw["on_thread"]("fixture-thread")
             url = urlsplit(kw["base_url"])
             body = json.dumps({"model": MODEL, "stream": True, "input": "Operator input",
