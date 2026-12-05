@@ -91,6 +91,8 @@ For routine worker updates on the existing Lightsail host, sign in as `ec2-user`
 
 The operator command is installed from `deploy/lantern-update-worker` with `sudo install -o root -g root -m 0755 deploy/lantern-update-worker /usr/local/bin/lantern-update-worker`. Use the component-specific instructions below for browser, proxy, or broker changes.
 
+The installer locks the room queue before stopping the worker. A worker with parked helper threads can confirm it is ready to restart once its turn, billing settlements, hosted history searches and parallel context comparisons have finished. The confirmation belongs to the running process and expires as soon as the room admits another turn. An older worker that cannot supply this confirmation still uses the single-task check.
+
 ### First release with compaction notices
 
 Deploy the worker and both web services together using the full installer below. Keep the UTC switchover timestamp. In an existing room, preview the historical checkpoints with `sudo -u lantern /usr/local/bin/lantern compaction-annotations --check --before "$cutover"`, where `cutover` is that timestamp in ISO format. Check the reported count and placement, then repeat with `--apply`. Another `--check` should report zero additions. The first application saves the boundary for future runs. The import adds a separate set of retrospective records to the room database and preserves original event IDs and native checkpoints.

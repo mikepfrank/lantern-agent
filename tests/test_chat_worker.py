@@ -2,10 +2,13 @@ import asyncio
 import json
 import multiprocessing
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
+import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from lantern.chat_store import ChatStore
 from lantern.chat_worker import RoomReplyDelivery, WorkerBusy, process_batch, serve, worker_lock, worker_online
@@ -73,6 +76,47 @@ class ChatWorkerTests(unittest.TestCase):
     def setUp(self):
         self.state = Path(self.enterContext(TemporaryDirectory()))
         self.store = ChatStore(self.state)
+
+    def test_restart_readiness_waits_for_background_work_and_allows_a_parked_helper(self):
+        def recorded_batch():
+            db = sqlite3.connect(self.store.path)
+            try:
+                row = db.execute("SELECT batch_id FROM worker_restart_ready").fetchone()
+                return row[0] if row else None
+            finally:
+                db.close()
+
+        async def until(condition):
+            async with asyncio.timeout(5):
+                while not condition():
+                    await asyncio.sleep(.02)
+
+        async def scenario():
+            drained = asyncio.Event()
+            drained.set()
+            helpers = []
+
+            async def turn(*args, **kwargs):
+                helpers.append(await asyncio.to_thread(threading.current_thread))
+                drained.clear()
+                return SimpleNamespace(text="Done"), []
+
+            worker = asyncio.create_task(serve(self.state, self.store, turn, "fastest", background_idle=drained.is_set))
+            try:
+                await until(lambda: recorded_batch() == 0)
+                self.store.submit("One room turn")
+                await until(lambda: helpers and self.store.status()["active_batch"] is None)
+                self.assertNotEqual(recorded_batch(), 1)
+                drained.set()
+                await until(lambda: recorded_batch() == 1)
+                self.assertTrue(helpers[0].is_alive())
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
+
+        with patch("lantern.chat_worker.worker_process_identity", return_value=(123, "test-boot", "45")):
+            asyncio.run(scenario())
 
     def test_sidebar_approval_wakes_separate_turn_without_heartbeat(self):
         self.store.submit("Working on something else")

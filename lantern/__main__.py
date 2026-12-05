@@ -16,6 +16,7 @@ import secrets
 import shutil
 import sys
 from threading import Thread
+from weakref import WeakSet
 
 from .budget import Budget, BudgetUnavailable, MODEL_CONTEXT_TOKENS
 from .chess_tool import CHESS_TOOL, analyze_position
@@ -27,6 +28,7 @@ from .chat_worker import MESSAGE_TOOL, RoomReplyDelivery, serve, worker_online
 from .diagnostics import DIAGNOSTICS_TOOL, read_diagnostics
 from .heritage import HERITAGE_TOOL, read_heritage
 from .history import CURATED_HISTORY_TOOLS, HISTORY_TOOLS, history_tool
+from . import history_shadow
 from .github_tools import GITHUB_TOOLS, draft_evidence, github_tool
 from .file_grants import FileGrants
 from .clone_grants import CloneGrants
@@ -408,6 +410,7 @@ async def main(args):
         directory.mkdir(exist_ok=True, mode=0o700)
     store = ChatStore(state) if args.command == "worker" else None
     room_trial = RoomPolicyTrial(state, store, key) if store is not None else None
+    settlement_threads = WeakSet()
     # Codex reports its effective window in usage notifications. Keep only the
     # latest observation for this worker's bound room and fixed model.
     native_windows = {}
@@ -791,7 +794,9 @@ async def main(args):
                     # replacement. Keep its reservation while chat continues.
                     settlement = resources.pop_all()
                     try:
-                        Thread(target=settlement.close, name="lantern-settlement", daemon=False).start()
+                        settlement_thread = Thread(target=settlement.close, name="lantern-settlement", daemon=False)
+                        settlement_thread.start()
+                        settlement_threads.add(settlement_thread)
                     except RuntimeError:
                         settlement.close()
         except RuntimeError as exc:
@@ -814,6 +819,11 @@ async def main(args):
         return result, positions
 
     if args.command == "worker":
+        def background_idle():
+            return (not any(thread.is_alive() for thread in settlement_threads)
+                    and (room_trial.pool is None or room_trial.pool.wait(0))
+                    and history_shadow.is_idle())
+
         def prepare_room():
             install_room_tools(state, store.status()["thread_id"], tool_registry(True))
             restore_boundary(state)
@@ -823,7 +833,7 @@ async def main(args):
         try:
             await serve(state, store, turn, args.route, heartbeat_minutes=heartbeat_minutes,
                         budget_check=partial(can_start_request, ledger, vendors) if independent else None,
-                        on_start=prepare_room)
+                        on_start=prepare_room, background_idle=background_idle)
         finally:
             room_trial.close()
         return

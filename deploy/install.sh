@@ -98,27 +98,13 @@ fi
 # belongs to lantern and closes when the installer's pipe closes, even on error.
 if systemctl is-active --quiet "$unit"; then
     coproc IDLE {
-        sudo -n -u lantern /usr/bin/python3.12 -I -c '
-from datetime import datetime, timezone
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1], timeout=5) as db:
-    db.execute("BEGIN IMMEDIATE")
-    busy, queued = db.execute("""SELECT EXISTS(SELECT 1 FROM batches WHERE status=?),
-                                 EXISTS(SELECT 1 FROM inbox WHERE batch_id IS NULL)""", ("active",)).fetchone()
-    # A budget-paused turn cannot start. Its pending inbox row survives a worker restart.
-    paused = False
-    if queued and sys.argv[2] == "true" and db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type=? AND name=?", ("table", "scheduler")).fetchone():
-        row = db.execute("SELECT budget_until FROM scheduler WHERE id=1").fetchone()
-        paused = bool(row and row[0] and datetime.fromisoformat(row[0]) > datetime.now(timezone.utc))
-    print("busy" if busy or (queued and not paused) else "idle", flush=True)
-    sys.stdin.readline()
-' "$state/chat.sqlite" "$worker_only"
+        sudo -n -u lantern /usr/bin/python3.12 -I -c "$(cat "$src/deploy/worker_restart_guard.py")" \
+            "$state/chat.sqlite" "$worker_only" "$unit"
     }
     guard_pid=$IDLE_PID
-    read -r -t 10 idle <&"${IDLE[0]}"
-    if [[ $idle != idle || $(systemctl show "$unit" -p TasksCurrent --value) != 1 ]]; then
-        echo "Lantern is processing work or settling usage. Retry the installation when idle." >&2
+    if ! read -r -t 20 ready_pid <&"${IDLE[0]}" || [[ ! $ready_pid =~ ^[1-9][0-9]*$ ||
+            $(systemctl show "$unit" -p MainPID --value) != "$ready_pid" ]] || ! kill -0 "$guard_pid"; then
+        echo "Could not confirm that the Lantern worker is idle. Retry the installation when idle." >&2
         exit 1
     fi
     systemctl stop "$unit"

@@ -246,8 +246,7 @@ def _compare(ticket, thread, query, passages, limit, queued):
 def _consume():
     global _worker
     while True:
-        # An idle worker must have no extra task in systemd. Use the submission lock
-        # so work enqueued just as this thread exits always gets a consumer.
+        # Use the submission lock so work enqueued as this thread exits gets a consumer.
         with _lock:
             try:
                 job = _jobs.get_nowait()
@@ -261,3 +260,8 @@ def _consume():
         finally:
             del job
             _jobs.task_done()
+
+
+def is_idle():
+    with _lock:
+        return _worker is None and _jobs.empty()

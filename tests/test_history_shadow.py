@@ -105,6 +105,7 @@ class HistoryShadowTests(unittest.TestCase):
             first = self.start()
             try:
                 self.assertTrue(entered.wait(2))
+                self.assertFalse(shadow.is_idle())
                 active_thread = shadow._worker
                 shadow.finish_comparison(first, self.local, .03)
                 running, receipt = self.receipt(first)
@@ -125,6 +126,7 @@ class HistoryShadowTests(unittest.TestCase):
             self.assertTrue(all(self.receipt(job)[1].get("usage", {}).get("calls", 0) == 0 for job in queued))
             active_thread.join(2)
             self.assertFalse(active_thread.is_alive())
+            self.assertTrue(shadow.is_idle())
 
     def test_unpaired_failure_and_partial_usage_have_no_raw_errors(self):
         start_campaign(self.state)

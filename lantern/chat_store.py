@@ -110,6 +110,9 @@ class ChatStore:
                 CREATE TABLE IF NOT EXISTS batches (
                     id INTEGER PRIMARY KEY, status TEXT NOT NULL,
                     outcome INTEGER REFERENCES events(id), finished_at TEXT);
+                CREATE TABLE IF NOT EXISTS worker_restart_ready (
+                    id INTEGER PRIMARY KEY CHECK (id=1), pid INTEGER NOT NULL,
+                    boot_id TEXT NOT NULL, start_ticks TEXT NOT NULL, batch_id INTEGER NOT NULL);
                 CREATE UNIQUE INDEX IF NOT EXISTS single_active_batch
                     ON batches(status) WHERE status = 'active';
                 CREATE INDEX IF NOT EXISTS deferred_batch_outcome
@@ -272,6 +275,13 @@ class ChatStore:
     def read_cursor(self) -> int | None:
         with self._connect() as db:
             return db.execute("SELECT read_cursor FROM room WHERE id=1").fetchone()[0]
+
+    def record_restart_ready(self, identity) -> bool:
+        """A newly claimed batch invalidates this receipt in its admission transaction."""
+        with self._connect(write=True) as db:
+            return db.execute("""INSERT OR REPLACE INTO worker_restart_ready(id,pid,boot_id,start_ticks,batch_id)
+                SELECT 1,?,?,?,(SELECT COALESCE(MAX(id),0) FROM batches)
+                WHERE NOT EXISTS(SELECT 1 FROM batches WHERE status='active')""", identity).rowcount == 1
 
     def mark_read(self, event_id: int) -> None:
         with self._connect(write=True) as db:

@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from threading import Lock
+from uuid import UUID
 
 from .codex_session import CodexError, SteeringInput
 from .image_ref import image_reference
@@ -186,16 +187,35 @@ async def process_batch(store, batch, turn, route):
         print(f"Chat batch {batch.id} ended with {type(exc).__name__}", file=sys.stderr, flush=True)
 
 
-async def serve(state, store, turn, route, *, heartbeat_minutes=None, budget_check=None, on_start=None):
+def worker_process_identity():
+    """Bind a restart receipt to this Linux process, including across PID reuse and boots."""
+    if sys.platform != "linux":
+        return None
+    try:
+        boot = UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        # comm (field 2) may itself contain spaces or parentheses.
+        tail = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
+        return os.getpid(), str(boot), str(int(tail[19]))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+async def serve(state, store, turn, route, *, heartbeat_minutes=None, budget_check=None, on_start=None,
+                background_idle=None):
     with worker_lock(state):
         store.recover()
         if on_start is not None:
             on_start()
         if heartbeat_minutes is not None:
             store.initialize_heartbeat(heartbeat_minutes)
+        identity = worker_process_identity() if background_idle is not None else None
+        reported_idle = False
         while True:
             batch = store.claim(budget_check=budget_check, include_scheduled=heartbeat_minutes is not None)
             if batch is None:
+                if identity is not None and not reported_idle and background_idle():
+                    reported_idle = store.record_restart_ready(identity)
                 await asyncio.sleep(.35)
             else:
+                reported_idle = False
                 await process_batch(store, batch, turn, route)

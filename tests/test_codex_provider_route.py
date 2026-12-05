@@ -13,7 +13,7 @@ import sqlite3
 from statistics import median
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import patch
@@ -33,6 +33,7 @@ class NativeProviderRouting(unittest.TestCase):
         state = Path(self.enterContext(TemporaryDirectory()))
         store = ChatStore(state)
         requests, tool_reviews, settlements = [], [], []
+        finish_settlement = Event()
         denial = "Keep the current route for this fixture."
         actions = {
             1: ("set_provider_route", {"route": "cheapest"}, "Save money on this idle wake."),
@@ -75,15 +76,27 @@ class NativeProviderRouting(unittest.TestCase):
                     "output": [{"type": "message", "role": "assistant", "status": "completed",
                                 "content": [{"type": "output_text", "text": json.dumps(report)}]}]}
 
-        async def one_batch(state, store, turn, route, *, on_start, heartbeat_minutes, budget_check):
+        async def one_batch(state, store, turn, route, *, on_start, heartbeat_minutes, budget_check, background_idle):
             on_start()
             store.initialize_heartbeat(heartbeat_minutes)
             batch = store.claim(budget_check=budget_check)
             self.assertIsNotNone(batch)
-            await process_batch(store, batch, turn, route)
+            finish_settlement.clear()
+            try:
+                await process_batch(store, batch, turn, route)
+                self.assertFalse(background_idle())
+            finally:
+                finish_settlement.set()
+            for thread in settlements:
+                thread.join(8)
+            self.assertTrue(background_idle())
 
-        def settlement(*args, **kwargs):
-            t = Thread(*args, **kwargs)
+        def settlement(*, target, **kwargs):
+            def close_after_check():
+                finish_settlement.wait(8)
+                target()
+
+            t = Thread(target=close_after_check, **kwargs)
             settlements.append(t)
             return t
 
