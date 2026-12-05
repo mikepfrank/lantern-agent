@@ -81,6 +81,9 @@ class ChatStore:
                 CREATE TABLE IF NOT EXISTS web_pages (
                     id INTEGER PRIMARY KEY, thread TEXT NOT NULL, url TEXT NOT NULL, final_url TEXT NOT NULL,
                     body TEXT NOT NULL, warnings TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS web_page_links (
+                    page_id INTEGER NOT NULL REFERENCES web_pages(id) ON DELETE CASCADE,
+                    url TEXT NOT NULL, PRIMARY KEY(page_id,url)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY, role TEXT NOT NULL, text TEXT NOT NULL,
                     at TEXT NOT NULL, client_id TEXT UNIQUE);
