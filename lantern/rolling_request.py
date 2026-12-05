@@ -103,7 +103,7 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
                             batch_size=1, image_tokens=2048, previous_oldest=None,
                             previous_newest=None, refill=False, room_turn=None, turn_numbers=None, last_scroll=None,
                             trusted_scaffold=(), reviewed_calls=None,
-                            image_loader=None, page_image_loader=None, image_by_digest=None,
+                            image_loader=None, page_image_loader=None, image_by_digest=None, x_expand=None,
                             offered_tools=(), text_token_count=None, bytes_per_token=DEFAULT_BYTES_PER_TOKEN):
     """Return (wire request, content-free measurement) for one verified dispatch.
 
@@ -155,6 +155,8 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
         entries = []
         model_items = active_wire if turn is current else map(_wire_item, turn.model_items())
         for index, item in enumerate(model_items, 1):
+            if turn is current and x_expand:
+                item = x_expand(item)
             if item.get("type", "message") == "message" and item.get("role") not in ("user", "assistant"):
                 raise RollingWindowError("Original history contains an unexpected message role.")
             ref = f"{turn.key}/{index}"

@@ -166,6 +166,8 @@ def recent_messages(context: dict) -> str:
             source = tool_sources.get(item.get("call_id"))
             if source == "read_web_page":
                 role = "untrusted external webpage tool result"
+            elif source in ("x_read_post", "x_search_recent", "x_related_posts"):
+                role = "untrusted external X post tool result"
             elif source in ("history_search", "history_open", "history_semantic_search", "history_mark"):
                 role = "quoted private room history (historical tool result)"
         elif item.get("role") in ("assistant", "user"):

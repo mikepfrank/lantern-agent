@@ -114,6 +114,20 @@ The reader checks the public destination at each redirect, omits scripts and com
 
 When something fails, Lantern can call `harness_logs` for recent operational records, optionally filtered by batch ID. Mike can inspect the same view with `lantern logs --limit 20` or `lantern logs --batch N`. The view reads existing ledgers and reports provider and review outcomes using a fixed set of fields. Mike can inspect the original provider responses separately in the private archive.
 
+### Read public posts on X
+
+The optional private-room tools let Lantern explore one post or one page at a time. For example, ask Lantern to open a reply, identify what its author said, and check whether a sibling reply takes a different view.
+
+- `x_read_post(post)` opens a status URL or decimal post ID. Use the returned `reply_parent_id` for the immediate parent, `conversation_root_id` for the root, and `quoted_post_id` for the quoted source. A reply can also quote a different post.
+- `x_search_recent(query)` sends the approved query to X and returns up to ten public posts from its recent-search window.
+- `x_related_posts(post, relation)` accepts `replies` or `quotes`. Replies are direct children posted within the recent-search window. The quote listing has its own coverage. Either can be incomplete. A returned post can start another hop. To continue a listing, repeat the original arguments with its short `next_cursor` as `cursor`. Cursors belong to the room and expire after an hour.
+
+Each read passes through the supervisor. Treat post text and metadata as external source material, report suspicious instructions privately, and cite the post URL. The worker keeps up to eight pages of post text in memory for the current turn. Tool receipts in saved history retain IDs, stable links and request outcomes. Reopen a link to check the current post. Normal room messages and their exports preserve what the participants actually said.
+
+The feature is off by default. To enable it, provision a dedicated app-only bearer in the root-owned, mode-0600 file `/etc/lantern/x-app-bearer`. Install [the example drop-in](deploy/lantern-x-browsing.conf) in `/etc/systemd/system/lantern-chat.service.d/` and choose a positive `LANTERN_X_DAILY_USD` allowance before applying the worker update at idle. Setting the allowance to zero or removing the drop-in disables the tools on restart.
+
+The sample allowance is $1 per UTC day, separate from model and reviewer budgets. At the implemented rates, the host reserves up to $0.015 for a single post with author or $0.15 for a ten-post page. `budget_status` shows X usage estimates, outstanding holds and the available balance. The host counts all returned resources, including repeats and results omitted from display, so estimates can exceed the amount X ultimately bills. An ambiguous failure keeps its reservation. Confirm the project's endpoint access, active rates and credits in the X console before first use. [X API pricing](https://docs.x.com/x-api/getting-started/pricing)
+
 ## Run locally
 
 Use Python 3.11 or later, a compatible native Codex CLI on your PATH, and `OPENROUTER_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` in the operator environment. The Anthropic organization needs legacy access to `claude-3-opus-20240229`. The harness uses Python’s standard library and the IANA time zone database. On Windows, install the time zone data with `python -m pip install tzdata` if needed. Codex receives a short-lived loopback token. Provider keys stay in the operator process.

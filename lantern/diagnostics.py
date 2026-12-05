@@ -25,7 +25,7 @@ FILES = {"chat": "chat.sqlite", "usage": "usage.sqlite", "review": "review-costs
          "supervision": "supervision.sqlite"}
 TOOLS = set("""chess_analyze message_operator read_heritage consult_opus workspace_list workspace_read
 workspace_write workspace_append workspace_replace heartbeat set_alarm cancel_alarm schedule_status
-set_provider_route provider_stats web_search read_web_page budget_status coding_run
+set_provider_route provider_stats web_search read_web_page x_read_post x_search_recent x_related_posts budget_status coding_run
 github_sync github_preview github_open_draft request_file_import file_import_status import_file
 request_repository_clone repository_clone_status clone_repository history_search history_open history_mark history_semantic_search
 harness_logs view_pdf_page unregistered""".split())

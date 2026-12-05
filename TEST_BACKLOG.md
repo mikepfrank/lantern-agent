@@ -2,6 +2,11 @@
 
 Keep this list with the release. When a test runs, record the date, revision, outcome and a reproducible check. Keep evidence from the private room in the private evaluation notes.
 
+## Public X browsing
+
+- [ ] **First live lookup.** After provisioning the worker's app-only X credential and spend limit, open a known public reply. Check author, date, text, parent ID and canonical source. Compare the receipt with the project's usage. Verify the endpoint accepts the requested fields.
+- [ ] **Branch navigation.** Search for a recent public discussion, list a parent's direct replies, open a sibling, then list quotes and follow a reply to one quote. Check attribution and coverage at each hop. Confirm the action log contains only the selected requests. On a later turn, use a saved post link to reopen the source.
+
 ## Compaction notices
 
 - [x] **Retrospective search and open.** On November 27, 2026, Lantern reported that it paged through the retrospective notices on release `5293c35` using `history_search` with source `service`, query `compaction`, and no end date. It opened a result with `history_open` and checked both neighboring messages, the original checkpoint time, the later recording time and the retrospective label.

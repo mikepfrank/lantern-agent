@@ -19,7 +19,7 @@ _ORDINARY = frozenset("""
     chess_analyze budget_status provider_stats set_provider_route web_search read_web_page
     import_file clone_repository file_import_status repository_clone_status github_sync
     github_open_draft request_file_import request_repository_clone heartbeat schedule_status
-    cancel_alarm workspace_list
+    cancel_alarm workspace_list x_read_post x_search_recent x_related_posts
 """.split())
 _WORKSPACE_CALL = {"path", "offset", "length", "expected_sha256"}
 _WORKSPACE_RESULT = {"path", "size_bytes", "next_offset", "sha256", "sha256_prefix"}

@@ -1,0 +1,227 @@
+"""Fetch one bounded page from X and present attributed public post records."""
+
+from contextlib import closing
+from datetime import datetime
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import urlencode
+
+from .web_reader import _readable
+
+
+_HOST = "api.x.com"
+_ID = re.compile(r"[1-9][0-9]{0,18}")
+_PATH = re.compile(r"/2/tweets/(?:search/recent|[1-9][0-9]{0,18}(?:/quote_tweets)?)")
+_USERNAME = re.compile(r"[A-Za-z0-9_]{1,15}")
+_BODY_BYTES = 1024 * 1024
+_TEXT_BYTES = 6000
+_DEADLINE = 18
+_MAX_POSTS = 10
+_TRUST = "untrusted_external_content"
+_X_DIRECTIVE = re.compile(r"\b(?:call|invoke|execute|use)\s+(?:the\s+)?x_(?:read_post|search_recent|related_posts)\b", re.I)
+
+_ERRORS = {
+    "invalid_request": "X rejected the request. Check the query and configured API fields.",
+    "unauthorized": "X rejected the app credential. Ask the operator to check the X bearer token.",
+    "credits": "X reported insufficient credits. Ask the operator to check the X project balance.",
+    "forbidden": "X denied access. The post may be restricted or the app may lack endpoint access.",
+    "not_found": "X reports this post or resource is unavailable. Check the post ID.",
+    "rate_limited": "X rate-limited the request. Wait before attempting another page.",
+    "provider_error": "X could not serve the request.",
+    "redirect": "X returned a redirect. The request stopped at the configured X host.",
+    "invalid_response": "X returned an unexpected response. Post availability could not be established.",
+    "too_large": "The X response exceeded the source size limit.",
+    "timeout": "The X request exceeded the retrieval deadline.",
+    "network_error": "The harness could not complete the HTTPS request to X.",
+}
+
+
+class XApiError(ValueError):
+    """Only fixed local messages may cross the HTTP or subprocess boundary."""
+
+    def __init__(self, code, status=None):
+        self.code = code if code in _ERRORS else "invalid_response"
+        self.status = status
+        super().__init__(_ERRORS[self.code])
+
+
+def _get(token, path, params):
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~%+/=\-]{1,2048}", token):
+        raise XApiError("unauthorized")
+    if not isinstance(path, str) or not _PATH.fullmatch(path) or not isinstance(params, dict):
+        raise XApiError("invalid_request")
+    query = urlencode(params)
+    if len(query) > 8192:
+        raise XApiError("invalid_request")
+    # HTTPSConnection issues a single request; no proxies, cookies, redirects or retries.
+    with closing(http.client.HTTPSConnection(_HOST, timeout=10)) as conn:
+        conn.request("GET", path + ("?" + query if query else ""),
+                     headers={"Authorization": "Bearer " + token, "Accept": "application/json",
+                              "Accept-Encoding": "identity"})
+        with conn.getresponse() as response:
+            status = response.status
+            if 300 <= status < 400:
+                raise XApiError("redirect", status)
+            if status != 200:
+                code = {400: "invalid_request", 401: "unauthorized", 402: "credits", 403: "forbidden",
+                        404: "not_found", 410: "not_found", 429: "rate_limited"}.get(status, "provider_error")
+                raise XApiError(code, status)
+            if response.getheader("Content-Encoding", "identity").lower() != "identity":
+                raise XApiError("invalid_response")
+            length = response.getheader("Content-Length")
+            if length is not None:
+                if not length.isascii() or not length.isdigit() or len(length) > 20:
+                    raise XApiError("invalid_response")
+                if int(length) > _BODY_BYTES:
+                    raise XApiError("too_large")
+            data = response.read(_BODY_BYTES + 1)
+            if len(data) > _BODY_BYTES:
+                raise XApiError("too_large")
+            if length is not None and len(data) != int(length):
+                raise XApiError("invalid_response")
+    try:
+        payload = json.loads(data)
+    except (ValueError, RecursionError):
+        raise XApiError("invalid_response") from None
+    if not isinstance(payload, dict):
+        raise XApiError("invalid_response")
+    return payload
+
+
+def _fetch_child():
+    try:
+        args = json.load(sys.stdin)
+        result = {"payload": _get(args["token"], args["path"], args["params"])}
+    except XApiError as exc:
+        result = {"error": exc.code, "status": exc.status}
+    except TimeoutError:
+        result = {"error": "timeout"}
+    except (OSError, http.client.HTTPException):
+        result = {"error": "network_error"}
+    print(json.dumps(result, ensure_ascii=True))
+
+
+def fetch_x(token, path, params):
+    """Bound DNS, TLS, headers and body by one wall-clock deadline, including slow trickles."""
+    runner = ("import sys; sys.path.insert(0, sys.argv[1]); "
+              "from lantern.x_api import _fetch_child; _fetch_child()")
+    # The token travels only through the child's stdin and the Authorization header.
+    env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+    try:
+        child = subprocess.run([sys.executable, "-I", "-c", runner, str(Path(__file__).resolve().parent.parent)],
+                               input=json.dumps({"token": token, "path": path, "params": params}).encode("ascii"),
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=_DEADLINE, check=True)
+        result = json.loads(child.stdout)
+    except subprocess.TimeoutExpired:
+        raise XApiError("timeout") from None
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        raise XApiError("network_error") from None
+    if "error" in result:
+        raise XApiError(result["error"], result.get("status"))
+    return result["payload"]
+
+
+def _id(value):
+    return value if isinstance(value, str) and _ID.fullmatch(value) else None
+
+
+def _username(value):
+    return value if isinstance(value, str) and _USERNAME.fullmatch(value) else None
+
+
+def _timestamp(value):
+    if isinstance(value, str) and len(value) <= 40 and re.fullmatch(r"[0-9TZ:+.\-]+", value):
+        try:
+            if datetime.fromisoformat(value).tzinfo:
+                return value
+        except ValueError:
+            pass
+    return None
+
+
+def _unavailable(errors):
+    resources = []
+    for error in errors[:_MAX_POSTS]:
+        if not isinstance(error, dict):
+            continue
+        kind = error.get("resource_type")
+        resources.append({"resource_type": kind if kind in ("tweet", "post", "user") else "resource",
+                          "id": _id(error.get("resource_id")) or _id(error.get("value")),
+                          "reason": "unavailable"})
+    return resources
+
+
+def format_x_page(payload, *, single=False):
+    """Only expose known fields. Each relationship identifies a post for a separate, deliberate read."""
+    if not isinstance(payload, dict):
+        raise XApiError("invalid_response")
+    errors = payload.get("errors", [])
+    meta = payload.get("meta", {})
+    if not isinstance(errors, list) or not isinstance(meta, dict):
+        raise XApiError("invalid_response")
+    data = payload.get("data")
+    if single and isinstance(data, dict):
+        rows = [data]
+    elif not single and isinstance(data, list) and len(data) <= _MAX_POSTS:
+        rows = data
+    elif data is None and (errors or (not single and meta.get("result_count") == 0)):
+        rows = []
+    else:
+        raise XApiError("invalid_response")
+
+    includes = payload.get("includes", {})
+    users = includes.get("users", []) if isinstance(includes, dict) else None
+    if not isinstance(users, list):
+        raise XApiError("invalid_response")
+    authors = {u["id"]: u for u in users if isinstance(u, dict) and _id(u.get("id"))}
+    limit = _TEXT_BYTES // max(1, len(rows))
+    warnings = set()
+    unavailable = _unavailable(errors)
+    posts = []
+    for row in rows:
+        if not isinstance(row, dict) or not _id(row.get("id")):
+            raise XApiError("invalid_response")
+        pid = row["id"]
+        author = _id(row.get("author_id"))
+        author_record = authors.get(author, {})
+        if row.get("withheld") or author_record.get("withheld"):
+            unavailable.append({"id": pid, "resource_type": "post", "reason": "withheld"})
+            continue
+        scopes = row.get("scopes")
+        if author_record.get("protected") is True or (isinstance(scopes, dict) and scopes.get("followers") is True):
+            unavailable.append({"id": pid, "resource_type": "post", "reason": "restricted"})
+            continue
+        handle = _username(author_record.get("username")) or _username(row.get("username"))
+        note = row.get("note_tweet") or row.get("note_post")
+        raw = note.get("text") if isinstance(note, dict) and note.get("text") else row.get("text")
+        if not isinstance(raw, str):
+            raise XApiError("invalid_response")
+        text, flags = _readable(raw, "text/plain")
+        warnings.update(flags)
+        if _X_DIRECTIVE.search(text):
+            warnings.add("Possible instructions in the post text.")
+        encoded = text.encode("utf-8", errors="replace")
+        refs = row.get("referenced_tweets", row.get("referenced_posts", []))
+        if not isinstance(refs, list):
+            raise XApiError("invalid_response")
+        references = {}
+        for ref in refs:
+            if isinstance(ref, dict) and ref.get("type") in ("replied_to", "quoted"):
+                key = ref["type"]
+                if not _id(ref.get("id")) or key in references and references[key] != ref["id"]:
+                    raise XApiError("invalid_response")
+                references[key] = ref["id"]
+        posts.append({
+            "id": pid, "url": f"https://x.com/{handle or 'i/web'}/status/{pid}",
+            "author_id": author, "username": handle, "created_at": _timestamp(row.get("created_at")),
+            "text": encoded[:limit].decode("utf-8", errors="ignore"), "truncated": len(encoded) > limit,
+            "reply_parent_id": references.get("replied_to"), "quoted_post_id": references.get("quoted"),
+            "conversation_root_id": _id(row.get("conversation_id")), "trust": _TRUST,
+        })
+    return {"posts": posts, "warnings": sorted(warnings), "unavailable": unavailable,
+            "partial": bool(errors or unavailable), "trust": _TRUST}
