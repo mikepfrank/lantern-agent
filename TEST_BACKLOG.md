@@ -4,8 +4,8 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Public X browsing
 
-- [ ] **First live lookup.** After provisioning the worker's app-only X credential and spend limit, open a known public reply. Check author, date, text, parent ID and canonical source. Compare the receipt with the project's usage. Verify the endpoint accepts the requested fields.
-- [ ] **Branch navigation.** Search for a recent public discussion, list a parent's direct replies, open a sibling, then list quotes and follow a reply to one quote. Check attribution and coverage at each hop. Confirm the action log contains only the selected requests. On a later turn, use a saved post link to reopen the source.
+- [x] **Credentialed adapter check.** On December 5, 2026 (US Central), the Lightsail candidate at `ef2caf5` searched recent NASA posts, opened a source URL, checked the author, date and conversation root, and navigated direct replies and quotes. The second pages contained distinct IDs. X also returned ordinary reposts on its quote endpoint. Request `exclude=retweets` there and retain the local check of the quoted ID.
+- [ ] **Room and billing checks.** Have Lantern use the tools in the signed-in room, then reopen a saved source on a later turn. Compare the host's resource-count estimates with the project's actual billed usage.
 
 ## Compaction notices
 

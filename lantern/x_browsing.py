@@ -95,6 +95,7 @@ def _request(relation, anchor, query, page_token, end):
         return f"/2/tweets/{anchor}", params
     params["max_results"] = PAGE
     if relation == "quotes":
+        params["exclude"] = "retweets"
         if page_token:
             params["pagination_token"] = page_token
         return f"/2/tweets/{anchor}/quote_tweets", params

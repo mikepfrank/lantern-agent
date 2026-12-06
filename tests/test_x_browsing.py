@@ -61,12 +61,18 @@ class XBrowserTests(unittest.TestCase):
             ("/2/tweets/search/recent", "in_reply_to_tweet_id:105"), ("/2/tweets/101", None),
         ])
         self.assertTrue(all(c.args[2]["expansions"] == "author_id" for c in self.fetch.call_args_list))
+        self.assertTrue(all("exclude" not in c.args[2] for c in self.fetch.call_args_list
+                            if not c.args[1].endswith("/quote_tweets")))
 
     def test_continuations_bound_to_room_anchor_query_and_relation(self):
         quote_args = {"relation": "quotes", "post": "102"}
-        row = post("105", "15", "Quotation", quoted="102")
-        self.fetch.return_value = {"data": [row], "meta": {"next_token": "provider-private"}}
+        row = post("105", "15", "Reply quoting 102", quoted="102", parent="101", root="101")
+        repost = post("106", "16", "Repost")
+        repost["referenced_tweets"] = [{"type": "retweeted", "id": "102"}]
+        self.fetch.return_value = {"data": [row, repost], "meta": {"next_token": "provider-private"}}
         first = self.call("x_related_posts", quote_args)
+        self.assertEqual(self.fetch.call_args.args[2]["exclude"], "retweets")
+        self.assertEqual([p["id"] for p in first["posts"]], ["105"])
         self.assertNotIn("provider-private", json.dumps(first))
         cursor = first["next_cursor"]
         for args, thread in (({"relation": "replies", "post": "102"}, "room-1"),
@@ -76,6 +82,7 @@ class XBrowserTests(unittest.TestCase):
         self.assertEqual(self.fetch.call_count, 1)
         self.call("x_related_posts", {**quote_args, "cursor": cursor})
         self.assertEqual(self.fetch.call_args.args[2]["pagination_token"], "provider-private")
+        self.assertEqual(self.fetch.call_args.args[2]["exclude"], "retweets")
         search = self.call("x_search_recent", {"query": "from:someone"})
         self.assertIn("error", self.call("x_search_recent", {"query": "different", "cursor": search["next_cursor"]}))
         self.call("x_search_recent", {"query": "from:someone", "cursor": search["next_cursor"]})
