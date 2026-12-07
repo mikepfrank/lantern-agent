@@ -51,6 +51,22 @@ class CodingBrokerTests(TestCase):
                 broker.execute(None, b"pwd", "sha256:" + "ac" * 32)
             cleanup.assert_called_once()
 
+    def test_shell_gets_two_minutes_and_pdf_keeps_helper_deadline(self):
+        def record_deadline(conn, proc, data, limit=broker.OUTPUT_LIMIT, *,
+                            append_newline=True, seconds=broker.HELPER_SECONDS):
+            deadlines.append(seconds)
+            return {"exit_code": None, "output": "", "timed_out": True, "truncated": False}
+
+        deadlines = []
+        image = "sha256:" + "ac" * 32
+        with patch.object(broker, "VOLUME") as volume, patch.object(broker, "cleanup"), \
+                patch.object(broker, "engine", return_value=Mock(stdout=b"a" * 64)), \
+                patch.object(broker.subprocess, "Popen"), patch.object(broker, "stream_command", record_deadline):
+            volume.is_mount.return_value = True
+            self.assertTrue(broker.execute(None, b"pwd", image)["timed_out"])
+            self.assertIn("30-second", broker.execute(None, broker.PdfPage("/work/input.pdf", 1), image)["error"])
+        self.assertEqual(deadlines, [120, 30])
+
     def test_cleanup_filters_by_both_label_and_exact_name(self):
         with patch.object(broker, "engine", return_value=Mock(stdout=b"")) as engine:
             broker.cleanup()
@@ -69,7 +85,7 @@ class CodingBrokerTests(TestCase):
 
     @skipUnless(os.name == "posix", "Docker host pipe and Unix socket multiplexing requires POSIX")
     def test_stream_bounds_and_disconnect(self):
-        def stream(program, disconnect=False):
+        def stream(program, disconnect=False, **options):
             peer, conn = socket.socketpair()
             with conn, peer, subprocess.Popen(
                 [sys.executable, "-c", program], stdin=subprocess.PIPE,
@@ -78,7 +94,7 @@ class CodingBrokerTests(TestCase):
                 if disconnect:
                     peer.close()
                 try:
-                    return broker.stream_command(conn, proc, b"hello")
+                    return broker.stream_command(conn, proc, b"hello", **options)
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -87,7 +103,6 @@ class CodingBrokerTests(TestCase):
         overflow = stream("import sys;sys.stdout.write('x'*1000000)")
         self.assertTrue(overflow["truncated"])
         self.assertEqual(len(overflow["output"]), broker.OUTPUT_LIMIT)
-        with patch.object(broker, "RUN_SECONDS", 0.1):
-            self.assertTrue(stream("import time;time.sleep(10)")["timed_out"])
+        self.assertTrue(stream("import time;time.sleep(10)", seconds=0.1)["timed_out"])
         with self.assertRaises(ConnectionAbortedError):
             stream("import time;time.sleep(10)", disconnect=True)

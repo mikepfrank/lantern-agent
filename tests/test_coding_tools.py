@@ -40,6 +40,13 @@ class CodingClientTests(unittest.TestCase):
                 run_code("broker.sock", args)
         self.socket.assert_not_called()
 
+    def test_shell_client_waits_for_full_runtime_and_cleanup(self):
+        receipt = {"exit_code": None, "output": "started", "truncated": False, "timed_out": True}
+        self.peer.recv.return_value = json.dumps(receipt).encode() + b"\n"
+        with patch("lantern.coding_tools.time.monotonic", side_effect=[0, 1, 121]):
+            self.assertEqual(run_code("broker.sock", {"command": "sleep 160"}), receipt)
+        self.assertGreater(self.peer.settimeout.call_args.args[0], 0)
+
     def test_connected_disconnect_is_cached_by_supervision_without_reexecution(self):
         self.peer.recv.return_value = b""
         with TemporaryDirectory() as folder:

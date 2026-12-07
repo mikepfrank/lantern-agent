@@ -23,7 +23,8 @@ NAME = "lantern-coding-command"
 COMMAND_LIMIT = 16 * 1024
 REQUEST_LIMIT = 100 * 1024
 OUTPUT_LIMIT = 16 * 1024
-RUN_SECONDS = 30
+SHELL_SECONDS = 120
+HELPER_SECONDS = 30
 ENGINE_TIMEOUT = 6
 PDF_HERITAGE = "heritage/lmstudio-chat.pdf"
 HERITAGE_COPY = "/var/lib/lanterncode/heritage.pdf"
@@ -216,9 +217,9 @@ def cleanup(name=NAME, label=LABEL):
                 raise
 
 
-def stream_command(conn, proc, command, limit=OUTPUT_LIMIT, *, append_newline=True):
+def stream_command(conn, proc, command, limit=OUTPUT_LIMIT, *, append_newline=True, seconds=HELPER_SECONDS):
     """Multiplex stdin, output and disconnects without buffering unbounded data."""
-    deadline = time.monotonic() + RUN_SECONDS
+    deadline = time.monotonic() + seconds
     output = bytearray()
     pending = memoryview(command + b"\n" if append_newline else command)
     timed_out = truncated = False
@@ -316,7 +317,7 @@ def execute(conn, command, image):
                         13: "The coding workspace could not accept the import. Check its space and imports directory.",
                     }.get(code, "Import delivery was interrupted. It is safe to retry.")}
                 if pdf is None:
-                    return stream_command(conn, proc, command)
+                    return stream_command(conn, proc, command, seconds=SHELL_SECONDS)
                 result = stream_command(conn, proc, b"", limit=PDF_REPLY_LIMIT)
                 if result["timed_out"]:
                     return {"error": "Rendering this PDF page exceeded the 30-second limit."}

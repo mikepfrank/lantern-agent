@@ -4,12 +4,14 @@ import json
 import socket
 import time
 
+from .coding_broker import SHELL_SECONDS
 
 DEFAULT_SOCKET = "/run/lantern-code.sock"
 COMMAND_LIMIT = 16 * 1024
 OUTPUT_LIMIT = 16 * 1024
 RESPONSE_LIMIT = 110 * 1024
 DEADLINE_SECONDS = 55
+SHELL_DEADLINE_SECONDS = SHELL_SECONDS + 25  # Allow for container creation, cleanup and the reply.
 
 CODING_TOOL = {
     "name": "coding_run",
@@ -19,7 +21,7 @@ CODING_TOOL = {
         "Use shell, Python 3 and local Git to inspect files, edit code, run tests and commit work. "
         "Files under /work persist between calls. Each call starts a fresh shell. "
         "The operator's live harness, credentials and your separate private notes are outside this workspace. "
-        "Runs stop after 30 seconds or when combined stdout and stderr exceed 16 KiB. "
+        f"Runs stop after {SHELL_SECONDS} seconds or when combined stdout and stderr exceed 16 KiB. "
         "After an interrupted or truncated run, inspect the workspace before repeating changes."
     ),
     "inputSchema": {
@@ -72,10 +74,10 @@ def run_code(socket_path, arguments):
     if not hasattr(socket, "AF_UNIX"):
         return {"error": "This platform has no Unix socket support. The command was not sent."}
     connected = False
-    deadline = time.monotonic() + DEADLINE_SECONDS
+    deadline = time.monotonic() + SHELL_DEADLINE_SECONDS
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-            peer.settimeout(DEADLINE_SECONDS)
+            peer.settimeout(SHELL_DEADLINE_SECONDS)
             peer.connect(str(socket_path))
             connected = True
             peer.settimeout(max(0, deadline - time.monotonic()))
