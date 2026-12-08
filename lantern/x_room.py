@@ -1,5 +1,6 @@
 """Worker-only configuration and per-turn content for supervised X reads."""
 
+import base64
 from decimal import Decimal, InvalidOperation
 from functools import partial
 import json
@@ -7,6 +8,8 @@ import os
 from pathlib import Path
 import re
 from threading import Lock
+
+from .attachments import ImageAttachment, MAX_TURN_IMAGES
 
 
 def x_credentials():
@@ -34,11 +37,21 @@ def x_credentials():
     return token, limit
 
 
+class XPhotoPart(dict):
+    """An in-process image part minted from a reviewed public post attachment."""
+
+    def __init__(self, post_id, image):
+        url = "data:image/png;base64," + base64.b64encode(image.data).decode("ascii")
+        super().__init__(type="input_image", image_url=url, detail="auto")
+        self.post_id = post_id
+
+
 class XTurnContent:
-    """Codex and tool receipts keep stable IDs. Only this turn can expand post text."""
+    """Codex and tool receipts keep stable IDs. Post content lives in this turn's memory."""
 
     def __init__(self):
         self.pages = {}
+        self.images = {}
         self.lock = Lock()
 
     def remember(self, call_id, result):
@@ -54,18 +67,52 @@ class XTurnContent:
             self.pages[call_id] = refs, posts
         return {**result, "posts": refs, "post_content": "references_only"}
 
+    @property
+    def has_content(self):
+        with self.lock:
+            return bool(self.pages or self.images)
+
+    def has_link(self, url):
+        if not isinstance(url, str) or not url.startswith("https://"):
+            return False
+        with self.lock:
+            return any(link["expanded_url"] == url for _, posts in self.pages.values()
+                       for post in posts for link in post.get("links", ()))
+
+    def photo(self, post_id, media_key):
+        with self.lock:
+            for _, posts in reversed(self.pages.values()):
+                for post in posts:
+                    if post["id"] == post_id:
+                        return next((photo for photo in post.get("photos", ())
+                                     if photo["media_key"] == media_key), None)
+        return None
+
+    def remember_image(self, call_id, post_id, media_key, image):
+        if not isinstance(image, ImageAttachment):
+            raise ValueError("Expected a validated X photo.")
+        receipt = {"post": post_id, "media_key": media_key, "url": f"https://x.com/i/web/status/{post_id}",
+                   "image_content": "reference_only", "trust": "untrusted_external_content",
+                   "notice": "Photo available during the viewing turn. Open the source post again to revisit it."}
+        with self.lock:
+            if len(self.images) >= MAX_TURN_IMAGES and call_id not in self.images:
+                del self.images[next(iter(self.images))]
+            self.images[call_id] = receipt.copy(), XPhotoPart(post_id, image)
+        return receipt
+
     def snapshot(self):
         # Parallel comparison arms can start later. Each must see exactly
         # the same set of pages as the speaker did on this model request.
         with self.lock:
-            return partial(self._expand, self.pages.copy())
+            return partial(self._expand, self.pages.copy(), self.images.copy())
 
     @staticmethod
-    def _expand(pages, item):
+    def _expand(pages, images, item):
         if item.get("type") != "function_call_output":
             return item
         page = pages.get(item.get("call_id"))
-        if page is None:
+        image = images.get(item.get("call_id"))
+        if page is None and image is None:
             return item
         output = item.get("output")
         parts = isinstance(output, list)
@@ -75,6 +122,12 @@ class XTurnContent:
             value = json.loads(output[0]["text"] if parts else output)
         except (ValueError, TypeError, KeyError):
             return item
+        if image is not None:
+            receipt, pixels = image
+            if not isinstance(value, dict) or any(value.get(k) != v for k, v in receipt.items()):
+                return item
+            text = json.dumps({**value, "image_content": "current_turn"}, ensure_ascii=False)
+            return {**item, "output": [{"type": "input_text", "text": text}, pixels]}
         refs, posts = page
         if not isinstance(value, dict) or value.get("post_content") != "references_only" or value.get("posts") != refs:
             return item

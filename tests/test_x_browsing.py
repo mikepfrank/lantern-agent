@@ -60,7 +60,8 @@ class XBrowserTests(unittest.TestCase):
             ("/2/tweets/search/recent", "in_reply_to_tweet_id:102"), ("/2/tweets/102/quote_tweets", None),
             ("/2/tweets/search/recent", "in_reply_to_tweet_id:105"), ("/2/tweets/101", None),
         ])
-        self.assertTrue(all(c.args[2]["expansions"] == "author_id" for c in self.fetch.call_args_list))
+        self.assertTrue(all(set(c.args[2]["expansions"].split(",")) == {"author_id", "attachments.media_keys"}
+                            for c in self.fetch.call_args_list))
         self.assertTrue(all("exclude" not in c.args[2] for c in self.fetch.call_args_list
                             if not c.args[1].endswith("/quote_tweets")))
 

@@ -8,6 +8,7 @@ from lantern.page_fetch import FetchedPage
 from lantern.supervision import recent_messages
 from lantern.transport import _handoff_event
 from lantern.web_reader import CHUNK, _readable, read_web_page, remember_search
+from lantern.x_room import XTurnContent
 
 
 URL = "https://example.org/article"
@@ -25,6 +26,23 @@ class WebReaderTests(unittest.TestCase):
 
     def read(self, **args):
         return read_web_page(args, self.store, "room", self.batch)
+
+    def test_only_expanded_x_destinations_from_current_turn_qualify(self):
+        turn = XTurnContent()
+        target = "https://observatory.example.org/observations"
+        short = "https://t.co/dome"
+        prose = "https://different.example.org/article"
+        turn.remember("x-read", {"posts": [{"id": "100", "text": short + " " + prose,
+                                           "links": [{"short_url": short, "expanded_url": target}]}]})
+        def read(url, context):
+            return read_web_page({"url": url}, self.store, "room", self.batch, x_link=context.has_link)
+
+        with patch("lantern.web_reader.fetch_page", return_value=FetchedPage(target, "text/plain", "Data.")) as fetch:
+            self.assertIn("error", read(short, turn))
+            self.assertIn("error", read(prose, turn))
+            self.assertEqual(read(target, turn)["untrusted_web_page"]["text"], "Data.")
+            self.assertIn("error", read(target, XTurnContent()))
+            fetch.assert_called_once_with(target)
 
     def test_operator_link_and_bounded_snapshot_survive_restart(self):
         destination = "https://example.org/article-final"

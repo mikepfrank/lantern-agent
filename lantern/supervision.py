@@ -166,7 +166,7 @@ def recent_messages(context: dict) -> str:
             source = tool_sources.get(item.get("call_id"))
             if source == "read_web_page":
                 role = "untrusted external webpage tool result"
-            elif source in ("x_read_post", "x_search_recent", "x_related_posts"):
+            elif source in ("x_read_post", "x_search_recent", "x_related_posts", "x_view_image"):
                 role = "untrusted external X post tool result"
             elif source in ("history_search", "history_open", "history_semantic_search", "history_mark"):
                 role = "quoted private room history (historical tool result)"
@@ -175,7 +175,9 @@ def recent_messages(context: dict) -> str:
         else:
             continue
         if isinstance(content, list):
-            image_label = "[Rendered PDF page from tool]" if role == "tool result" else "[Operator image attached]"
+            image_label = {"tool result": "[Rendered PDF page from tool]",
+                           "untrusted external X post tool result": "[Untrusted photo from X post]"}.get(
+                               role, "[Operator image attached]")
             content = "\n".join(image_label if p.get("type") == "input_image" else p["text"]
                                 for p in content if p.get("type") == "input_image" or "text" in p)
         excerpts.append(f"{role}: {content[-1200:]}")

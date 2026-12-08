@@ -19,7 +19,8 @@ class PageReadArgumentsError(ValueError):
 WEB_READ_TOOL = {
     "name": "read_web_page",
     "description": (
-        "Read public HTTPS article text. Start with an exact URL from Mike or web_search. "
+        "Read public HTTPS article text. Start with an exact URL from Mike or web_search, or an "
+        "expanded HTTPS link from a public X post read in the current turn. "
         "If the usual 512 KiB source limit is too small, retry the same URL with large_page=true (up to 4 MiB). "
         "Set include_links to true on the initial URL read to show embedded web destinations beside their labels. "
         "Follow an HTML link from one of the room's eight latest snapshots by calling this tool again "
@@ -248,7 +249,7 @@ def _known_url(store, thread, batch_id, url):
         return any(_operator_link(row[0], url) for row in rows)
 
 
-def read_web_page(arguments, store, thread, batch_id):
+def read_web_page(arguments, store, thread, batch_id, *, x_link=None):
     if "url" in arguments and arguments.keys() <= {"url", "include_links", "large_page"}:
         url = arguments["url"]
         include_links = arguments.get("include_links", False)
@@ -258,11 +259,13 @@ def read_web_page(arguments, store, thread, batch_id):
         if type(large_page) is not bool:
             raise PageReadArgumentsError("large_page must be true or false.")
         if not isinstance(url, str) or not url.startswith("https://") or len(url) > MAX_URL:
-            raise PageReadArgumentsError("Supply an exact public HTTPS URL from Mike, web_search, or a displayed page link.")
-        if not _known_url(store, thread, batch_id, url):
+            raise PageReadArgumentsError("Supply an exact public HTTPS URL from Mike, web_search, a displayed "
+                                         "page link or a current-turn X post's expanded link.")
+        if not ((x_link and x_link(url)) or _known_url(store, thread, batch_id, url)):
             return {"error": "Use an exact public HTTPS URL from Mike, a recent web_search result, or a link "
                     "on one of this room's eight latest snapshots. Read the source with include_links=true "
-                    "to expose its link destinations."}
+                    "to expose its link destinations. An exact expanded HTTPS link from an X post read "
+                    "during this turn can also be opened."}
         link_targets = set()
         try:
             page = fetch_page(url, large_page=True) if large_page else fetch_page(url)

@@ -20,7 +20,7 @@ _GRANTS = frozenset({
 # Their discrete error messages can still be useful when investigating an incident.
 _EXACT_RESULTS = frozenset({
     "budget_status", "provider_stats", "chess_analyze", "web_search", "read_web_page",
-    "x_read_post", "x_search_recent", "x_related_posts",
+    "x_read_post", "x_search_recent", "x_related_posts", "x_view_image",
     "workspace_list", "harness_logs", "read_heritage", "view_pdf_page", "coding_run",
 })
 _DIAGNOSTICS = frozenset({"error", "error_code", "judgment", "question", "review_id"})

@@ -11,7 +11,9 @@ import subprocess
 import sys
 from urllib.parse import urlencode
 
-from .web_reader import _readable
+from .page_fetch import PageFetchError, _checked_url
+from .web_reader import _display_url, _readable
+from .x_photo_fetch import safe_photo_url
 
 
 _HOST = "api.x.com"
@@ -20,10 +22,13 @@ _PATH = re.compile(r"/2/tweets/(?:search/recent|[1-9][0-9]{0,18}(?:/quote_tweets
 _USERNAME = re.compile(r"[A-Za-z0-9_]{1,15}")
 _BODY_BYTES = 1024 * 1024
 _TEXT_BYTES = 6000
+_LINK_BYTES = 8192
+_SHORT_URL = re.compile(r"https?://t\.co/[A-Za-z0-9]+")
 _DEADLINE = 18
 _MAX_POSTS = 10
 _TRUST = "untrusted_external_content"
-_X_DIRECTIVE = re.compile(r"\b(?:call|invoke|execute|use)\s+(?:the\s+)?x_(?:read_post|search_recent|related_posts)\b", re.I)
+_X_DIRECTIVE = re.compile(r"\b(?:call|invoke|execute|use)\s+(?:the\s+)?x_(?:read_post|search_recent|related_posts|view_image)\b", re.I)
+MEDIA_KEY = re.compile(r"[0-9]{1,3}_[0-9]{1,20}")
 
 _ERRORS = {
     "invalid_request": "X rejected the request. Check the query and configured API fields.",
@@ -156,6 +161,90 @@ def _unavailable(errors):
     return resources
 
 
+def _link_destination(entity):
+    for field in ("unwound_url", "expanded_url"):
+        value = entity.get(field)
+        if not isinstance(value, str):
+            continue
+        url = _display_url("", value)
+        if not url or url == entity["url"]:
+            continue
+        if url.lower().startswith("https://"):
+            try:
+                canonical = _checked_url(url)
+            except PageFetchError:
+                continue
+            # Keep a safe fragment visible even though the HTTP request omits it.
+            _, separator, fragment = url.partition("#")
+            return canonical + separator + fragment
+        return url
+    return None
+
+
+def _post_links(row, note, visible_text, byte_limit, warnings):
+    """Match X's URL entities to the short links in the returned post text."""
+    visible = set(_SHORT_URL.findall(visible_text))
+    links = []
+    for record in (note, row):
+        entities = record.get("entities") if isinstance(record, dict) else None
+        urls = entities.get("urls") if isinstance(entities, dict) else None
+        if not isinstance(urls, list):
+            continue
+        for entity in urls:
+            short = entity.get("url") if isinstance(entity, dict) else None
+            if not isinstance(short, str) or short not in visible:
+                continue
+            destination = _link_destination(entity)
+            if destination:
+                visible.remove(short)
+                size = len(short) + len(destination.encode("utf-8"))
+                if len(links) >= 16 or size > byte_limit:
+                    warnings.add("Some expanded links were omitted at the post link limit.")
+                    continue
+                byte_limit -= size
+                links.append({"short_url": short, "expanded_url": destination})
+    return links
+
+
+def _media_index(includes):
+    records = includes.get("media", [])
+    if not isinstance(records, list):
+        raise XApiError("invalid_response")
+    media = {}
+    for record in records:
+        key = record.get("media_key") if isinstance(record, dict) else None
+        if isinstance(key, str) and MEDIA_KEY.fullmatch(key):
+            # An ambiguous key cannot establish which photo belongs to a post.
+            media[key] = record if key not in media else None
+    return media
+
+
+def _post_photos(row, media, warnings):
+    attachments = row.get("attachments", {})
+    keys = attachments.get("media_keys", []) if isinstance(attachments, dict) else None
+    if not isinstance(keys, list):
+        return []
+    photos = []
+    seen = set()
+    for key in keys[:4]:
+        if not isinstance(key, str) or key in seen:
+            continue
+        seen.add(key)
+        record = media.get(key)
+        if not record or record.get("type") != "photo" or not safe_photo_url(record.get("url")):
+            continue
+        photo = {"media_key": key, "url": record["url"]}
+        alt = record.get("alt_text")
+        if isinstance(alt, str) and alt:
+            alt, flags = _readable(alt, "text/plain")
+            warnings.update(flags)
+            if _X_DIRECTIVE.search(alt):
+                warnings.add("Possible instructions in photo alt text.")
+            photo["alt_text"] = alt[:512]
+        photos.append(photo)
+    return photos
+
+
 def format_x_page(payload, *, single=False):
     """Only expose known fields. Each relationship identifies a post for a separate, deliberate read."""
     if not isinstance(payload, dict):
@@ -179,7 +268,9 @@ def format_x_page(payload, *, single=False):
     if not isinstance(users, list):
         raise XApiError("invalid_response")
     authors = {u["id"]: u for u in users if isinstance(u, dict) and _id(u.get("id"))}
+    media = _media_index(includes)
     limit = _TEXT_BYTES // max(1, len(rows))
+    link_limit = _LINK_BYTES // max(1, len(rows))
     warnings = set()
     unavailable = _unavailable(errors)
     posts = []
@@ -216,10 +307,13 @@ def format_x_page(payload, *, single=False):
                 if not _id(ref.get("id")) or key in references and references[key] != ref["id"]:
                     raise XApiError("invalid_response")
                 references[key] = ref["id"]
+        visible_text = encoded[:limit].decode("utf-8", errors="ignore")
         posts.append({
             "id": pid, "url": f"https://x.com/{handle or 'i/web'}/status/{pid}",
             "author_id": author, "username": handle, "created_at": _timestamp(row.get("created_at")),
-            "text": encoded[:limit].decode("utf-8", errors="ignore"), "truncated": len(encoded) > limit,
+            "text": visible_text, "truncated": len(encoded) > limit,
+            "links": _post_links(row, note, visible_text, link_limit, warnings),
+            "photos": _post_photos(row, media, warnings),
             "reply_parent_id": references.get("replied_to"), "quoted_post_id": references.get("quoted"),
             "conversation_root_id": _id(row.get("conversation_id")), "trust": _TRUST,
         })

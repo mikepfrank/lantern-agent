@@ -79,6 +79,18 @@ class TransportTests(unittest.TestCase):
                                  reserve=self.reserve, settle=self.settle, observe=self.observe,
                                  unregistered=self.unregistered, **kwargs)
 
+    def test_x_enabled_non_object_request_returns_protocol_error(self):
+        content = Mock()
+        with self.gateway("fastest", x_content=content) as gate:
+            with closing(HTTPConnection("127.0.0.1", urlsplit(gate.base_url).port, timeout=3)) as conn:
+                conn.request("POST", "/v1/responses", b"[]", {"Authorization": "Bearer " + gate.token})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 400)
+                self.assertIn("expected a streaming request", json.loads(response.read())["error"]["message"])
+        content.snapshot.assert_not_called()
+        self.reserve.assert_not_called()
+        self.assertFalse(self.wire)
+
     def test_image_references_resolve_only_for_recent_operator_messages(self):
         png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+N8AAAKCAYAQWoUWAAAAAElFTkSuQmCC"
         data = base64.b64decode(png)
