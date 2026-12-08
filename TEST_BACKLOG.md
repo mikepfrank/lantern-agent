@@ -5,7 +5,9 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 ## Public X browsing
 
 - [x] **Credentialed adapter check.** On December 5, 2026 (US Central), the Lightsail candidate at `ef2caf5` searched recent NASA posts, opened a source URL, checked the author, date and conversation root, and navigated direct replies and quotes. The second pages contained distinct IDs. X also returned ordinary reposts on its quote endpoint. Request `exclude=retweets` there and retain the local check of the quoted ID.
-- [ ] **Room and billing checks.** Have Lantern use the tools in the signed-in room, then reopen a saved source on a later turn. Compare the host's resource-count estimates with the project's actual billed usage.
+- [x] **Links and photos in the room, December 8, 2026.** Mike confirmed the live trial on `1e5240f`, and the saved room history contains a successful `x_view_image` receipt. An independent Lightsail check opened NASA post `2116173868326846654`, expanded its t.co link to the photo permalink and fetched a 680 × 510 image. A two-process test with real Codex and a mock model endpoint verified that the resumed thread received the source reference.
+- [ ] **Reopen a source in the live room.** On a later turn, use a saved post reference to fetch that post again and view its photo.
+- [ ] **Billing reconciliation.** Compare the host’s resource-count estimates with the project’s actual billed usage on X.
 
 ## Compaction notices
 
