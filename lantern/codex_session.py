@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from .chat_text import trim_reply_segment
-from .image_ref import image_reference
+from .image_ref import PAGE_TAG, SHARED_TAG, image_reference
 from .rolling_catalog import CARRIER_WINDOW, catalog_resolved, write_catalog
 
 
@@ -235,13 +235,14 @@ class _Peer:
                         raise CodexError("Codex omitted the tool call ID")
                     value = self.dispatch(call_id, name, args)
                     success = "error" not in value
-                    if success and name == "view_pdf_page":
-                        ref = value.get("page_image")
+                    if success and name in ("view_pdf_page", "share_image"):
+                        field, tag = ("page_image", PAGE_TAG) if name == "view_pdf_page" else ("room_image", SHARED_TAG)
+                        ref = value.get(field)
                         if (not isinstance(ref, dict) or type(ref.get("id")) is not int
                                 or not isinstance(ref.get("sha256"), str)):
-                            raise ValueError("The rendered page is missing its private image reference.")
-                        image_url = image_reference(ref["id"], ref["sha256"], page=True)
-                        value = {k: v for k, v in value.items() if k != "page_image"}
+                            raise ValueError("The tool result is missing its private image reference.")
+                        image_url = image_reference(ref["id"], ref["sha256"], tag=tag)
+                        value = {k: v for k, v in value.items() if k != field}
                 except ValueError as exc:
                     value, success = {"error": str(exc)}, False
                 if success:

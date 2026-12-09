@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from threading import Lock
 
-from .attachments import ImageAttachment, MAX_TURN_IMAGES
+from .attachments import ImageAttachment, MAX_TURN_IMAGES, parse_image
 
 
 def x_credentials():
@@ -99,6 +99,15 @@ class XTurnContent:
                 del self.images[next(iter(self.images))]
             self.images[call_id] = receipt.copy(), XPhotoPart(post_id, image)
         return receipt
+
+    def viewed_image(self, post_id, media_key):
+        """Reuse the exact rendition Lantern saw when sharing it to the room."""
+        with self.lock:
+            for receipt, pixels in reversed(self.images.values()):
+                if (receipt["post"], receipt["media_key"]) == (post_id, media_key):
+                    encoded = pixels["image_url"].split(",", 1)[1]
+                    return parse_image({"mime_type": "image/png", "data": encoded})
+        return None
 
     def snapshot(self):
         # Parallel comparison arms can start later. Each must see exactly

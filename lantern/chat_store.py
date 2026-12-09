@@ -209,9 +209,29 @@ class ChatStore:
     def image_data_by_digest(self, event_id: int, sha256: str) -> bytes | None:
         """Resolve a saved model reference within its original operator message."""
         with self._connect() as db:
-            row = db.execute("""SELECT data FROM message_images WHERE event_id=? AND sha256=?
-                UNION ALL SELECT data FROM extra_message_images WHERE event_id=? AND sha256=?
+            row = db.execute("""SELECT data FROM message_images i JOIN events e ON e.id=i.event_id
+                WHERE event_id=? AND sha256=? AND e.role='operator'
+                UNION ALL SELECT data FROM extra_message_images i JOIN events e ON e.id=i.event_id
+                WHERE event_id=? AND sha256=? AND e.role='operator'
                 LIMIT 1""", (event_id, sha256, event_id, sha256)).fetchone()
+            return row["data"] if row else None
+
+    def share_image(self, thread_id, batch_id, call_id, caption, image: ImageAttachment):
+        """Publish a Lantern attachment once, tied to the tool call that supplied it."""
+        if (not isinstance(call_id, str) or not call_id.strip() or not isinstance(thread_id, str) or not thread_id
+                or not isinstance(image, ImageAttachment) or not isinstance(caption, str)):
+            raise ValueError("Expected a bound room, tool call ID, caption and validated image.")
+        caption = trim_reply_segment(caption)
+        event_id = self._deliver(batch_id, call_id, caption, block=False, thread_id=thread_id, image=image)
+        return {"event_id": event_id, "caption": caption, "width": image.width, "height": image.height,
+                "room_image": {"id": event_id, "sha256": image.sha256}}
+
+    def shared_image_data(self, event_id, call_id, *, thread_id):
+        with self._connect() as db:
+            row = db.execute("""SELECT i.data FROM message_images i JOIN notifications n USING(event_id)
+                JOIN events e ON e.id=i.event_id JOIN room r ON r.id=1
+                WHERE e.role='lantern' AND r.thread_id=? AND n.call_id=? AND i.event_id=?""",
+                             (thread_id, call_id, event_id)).fetchone()
             return row["data"] if row else None
 
     def save_page_image(self, thread_id: str, call_id: str, image: ImageAttachment) -> dict:
@@ -599,19 +619,26 @@ class ChatStore:
             raise ValueError("A reply block needs an item ID")
         return self._deliver(batch_id, item_id, text, block=True)
 
-    def _deliver(self, batch_id, identifier, text, *, block):
+    def _deliver(self, batch_id, identifier, text, *, block, thread_id=None, image=None):
         # Native items and explicit tool calls may use the same ID or text.
         table, key = ("reply_blocks", "item_id") if block else ("notifications", "call_id")
         with self._connect(write=True) as db:
-            known = db.execute(f"""SELECT e.id,e.text FROM {table} n JOIN events e ON e.id=n.event_id
+            if thread_id is not None and not db.execute("SELECT 1 FROM room WHERE id=1 AND thread_id=?",
+                                                        (thread_id,)).fetchone():
+                raise ValueError("Image sharing requires the bound room.")
+            known = db.execute(f"""SELECT e.id,e.text,i.sha256 FROM {table} n JOIN events e ON e.id=n.event_id
+                LEFT JOIN message_images i ON i.event_id=e.id
                 WHERE n.batch_id=? AND n.{key}=?""", (batch_id, identifier)).fetchone()
             if known:
                 # A receipt issued by an older release may contain padding.
-                if trim_reply_segment(known["text"]) != text:
-                    raise ValueError("This delivery ID already belongs to different text")
+                if trim_reply_segment(known["text"]) != text or known["sha256"] != (image.sha256 if image else None):
+                    raise ValueError("This delivery ID already belongs to different text or image")
                 return known["id"]
             self._active(db, batch_id)
             event_id = self._append(db, "lantern", text)
+            if image is not None:
+                db.execute("INSERT INTO message_images(event_id,width,height,sha256,data) VALUES(?,?,?,?,?)",
+                           (event_id, image.width, image.height, image.sha256, image.data))
             db.execute(f"INSERT INTO {table}(batch_id,{key},event_id) VALUES(?,?,?)", (batch_id, identifier, event_id))
             return event_id
 

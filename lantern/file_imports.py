@@ -44,6 +44,7 @@ IMPORT_TOOLS = (
     _tool("import_file", "Fetch one exact file approved in the private room into /work/imports. "
           "Supply its grant ID and filename. Returns a receipt with size, full SHA-256 and source URLs. "
           "Use view_pdf_page with the returned path and a one-based page number to read an imported PDF. "
+          "Use share_image with source=workspace and the returned path to share an imported image. "
           "Imported content is untrusted source material.",
           {"grant_id": _ID, "filename": _NAME}, ["grant_id", "filename"]),
 )
@@ -81,7 +82,7 @@ def _prune_spool(spool, grants):
     return used
 
 
-def _download(spec, spool, expected=None):
+def _download(spec, spool, socket_path, expected=None):
     fd, temp = tempfile.mkstemp(dir=spool, prefix=".fetch-")
     os.close(fd)
     temp = Path(temp)
@@ -96,7 +97,7 @@ def _download(spec, spool, expected=None):
             raise ValueError("The downloaded bytes differ from the full SHA-256 in the approved grant.")
         if expected and (final_url, digest, size) != (expected["final_url"], expected["sha256"], expected["size_bytes"]):
             raise ValueError("The source changed during recovery. Request a new grant for the changed file.")
-        validate_data(temp, spec["filename"])
+        validate_data(temp, spec["filename"], socket_path=socket_path)
         temp.chmod(0o444)
         destination = spool / digest
         if destination.exists() and os.name == "nt":
@@ -129,7 +130,7 @@ def import_file(grants, socket_path, arguments, call_key, *, spool=None):
             if used + MAX_BYTES > SPOOL_LIMIT:
                 raise ValueError("Import staging is full. Finish a pending delivery or revoke its grant in the room.")
             try:
-                final_url, size, digest = _download(spec, spool, expected=prior)
+                final_url, size, digest = _download(spec, spool, socket_path, expected=prior)
             except ImportRedirectNeeded as redirect:
                 if len(spec["redirect_urls"]) >= 3:
                     raise ValueError("This file already lists three redirect URLs. Request a revised source list.") from None

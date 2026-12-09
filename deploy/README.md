@@ -298,6 +298,14 @@ In the pinned Codex 0.169 runtime, Qwen writes the prose summary from the active
 
 Use the [SSH command in the project README](../README.md#talk-to-lantern-on-lightsail) on the laptop. The local and remote ports for the SSH room are both 8765. Its web service listens on host loopback, issues a fresh key at startup, and saves it in the owner-only `web-key` file in Lantern's private state. The operator link passes the key in the URL fragment. The browser clears it from the address bar and authenticates API requests from the tab. To rotate tunnel access, restart `lantern-web.service` and get a fresh link. Starting or stopping the web service does not interrupt the model worker.
 
+## Room image sharing and generation
+
+Install the matching coding broker and its image with `sudo bash deploy/install-coding.sh PATH_TO_SEED_BUNDLE FULL_GIT_REVISION`. At an idle boundary, run the full `sudo bash deploy/install.sh FULL_GIT_REVISION` to update the worker and both web services. Reload open room tabs to load the gallery change. Restarting the optional SSH-link web service rotates its private key, so obtain a fresh operator link for that room.
+
+Image sharing is available in the independent private room without an OpenAI image budget. The worker can share PNG, JPEG, WebP and GIF sources. The raster reader accepts files up to 16 MiB and 20 megapixels and returns a still PNG up to 1600 pixels on its longest side and 1 MiB. Animated inputs use the first frame.
+
+For generation, provide the worker’s `OPENAI_API_KEY` with access to `gpt-image-2.6-sunburst` and install the [example worker drop-in](lantern-image-generation.conf) under `/etc/systemd/system/lantern-chat.service.d/` before activating the release. Set `LANTERN_IMAGE_DAILY_USD` to the desired allowance per UTC day. The default is zero (generation disabled); the example is $2. `budget_status` reports image-generation estimates, holds and the remaining balance separately. If OpenAI may have processed a request but its response was lost, the worker keeps the reservation and suppresses a second charge for the same tool call. [Usage and examples](../README.md#generate-and-share-images)
+
 ## Coding environment
 
 For a PDF viewer upgrade, install the coding broker and image first, then update the chat worker with `deploy/install.sh --worker-only FULL_GIT_REVISION` at an idle boundary. The existing browser connection stays available.

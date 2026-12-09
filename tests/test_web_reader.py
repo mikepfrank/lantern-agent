@@ -9,6 +9,9 @@ from lantern.supervision import recent_messages
 from lantern.transport import _handoff_event
 from lantern.web_reader import CHUNK, _readable, read_web_page, remember_search
 from lantern.x_room import XTurnContent
+from lantern.attachments import parse_image
+from lantern.room_image_tools import share_image
+from test_attachments import png, upload
 
 
 URL = "https://example.org/article"
@@ -116,6 +119,34 @@ class WebReaderTests(unittest.TestCase):
             self.assertEqual(second["untrusted_web_page"]["text"], citation)
             self.assertEqual(self.read(url=citation)["untrusted_web_page"]["text"], "References.")
             self.assertEqual(fetch.call_args_list, [call(URL), call(part), call(citation)])
+
+    def test_link_view_makes_only_actual_visible_image_sources_available_for_sharing(self):
+        article = "https://journal.example.org/volume/article"
+        visible = "https://journal.example.org/volume/figs/a.png?v=2"
+        decoy = "https://elsewhere.example.org/not-a-source"
+        hidden = "https://journal.example.org/ghost.png"
+        html = (f'<p>Calibration</p><img src="figs/a.png?v=2" alt="Flux curve {decoy}">'
+                f'<div hidden><img src="{hidden}"></div><img alt="unlinked" data-src="/unused">')
+        fixture = parse_image(upload(png()))
+
+        def share(url):
+            return share_image({"source": "url", "url": url}, state=self.state, store=self.store, thread="room",
+                               batch_id=self.batch, call_id="share", workspace_root=self.state,
+                               socket_path="fixture.sock", x_turn=None)
+
+        with patch("lantern.web_reader.fetch_page", return_value=FetchedPage(article, "text/html", html)), \
+                patch("lantern.room_image_tools.fetch_web_image", return_value=fixture) as load:
+            self.assertNotIn(visible, self.read(url=URL)["untrusted_web_page"]["text"])
+            self.assertIn("error", share(visible))
+            view = self.read(url=URL, include_links=True)
+            self.assertIn(f"[Image: Flux curve {decoy}] {visible}", view["untrusted_web_page"]["text"])
+            self.assertNotIn(hidden, view["untrusted_web_page"]["text"])
+            self.store = ChatStore(self.state)
+            for denied in (decoy, hidden, visible.split("?")[0], visible + "9", article + "/unused"):
+                self.assertIn("error", share(denied))
+            load.assert_not_called()
+            self.assertNotIn("error", share(visible))
+            load.assert_called_once_with(visible, socket_path="fixture.sock")
 
     def test_only_visible_html_anchors_with_public_https_destinations_are_admitted(self):
         def link(path):

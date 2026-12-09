@@ -10,6 +10,10 @@ Mike confirmed the link and photo trial worked in the live room. The room histor
 
 Rolling context and the room’s turn and context-boundary indicators shipped on `main` in release `rolling-context-2026-12-01`. The worker allows 15 minutes per room turn and two minutes per supervised shell command. [Rolling-context release](https://github.com/mikepfrank/lantern-agent/tree/rolling-context-2026-12-01)
 
+### Room image sharing and generation branch
+
+The December 8 feature branch adds supervised `generate_image` and `share_image`. Generated images have room-scoped IDs. Lantern can also share a workspace file, an approved import or clone image, a prior room attachment, a direct web image, or an X photo. Local checks exercised native image delivery and replay, both rolling policies, desktop and phone galleries, and embedding the attachment in full and date-filtered RTF exports. The operator setup covers the coding broker, both browser services and the separate image-generation allowance. [Usage](README.md#generate-and-share-images) · [Deployment](deploy/README.md#room-image-sharing-and-generation)
+
 ## Earlier release notes
 
 **Approved PDF imports, November 26 (Central).** Lantern can request a PDF up to 16 MiB with `request_file_import`. Once Mike approves, `import_file` delivers the original bytes and `view_pdf_page` renders selected pages from the receipt path. A disposable Lightsail test imported the 13,970,118-byte `handout.pdf` from the proof writeup, checked its SHA-256 in the coding workspace, and rendered pages 1 and 677 of 1,353. The production file request goes through the room.

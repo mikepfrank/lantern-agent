@@ -38,6 +38,7 @@ fi
 install -m 0600 "$src/deploy/coding/Dockerfile" "$temp/Dockerfile"
 install -m 0600 "$src/deploy/coding/.dockerignore" "$temp/.dockerignore"
 install -m 0644 "$src/deploy/coding/render_pdf.py" "$temp/render_pdf.py"
+install -m 0644 "$src/deploy/coding/render_image.py" "$temp/render_image.py"
 install -m 0644 "$src/deploy/coding/receive_import.py" "$temp/receive_import.py"
 install -m 0644 "$src/deploy/coding/receive_clone.py" "$temp/receive_clone.py"
 docker build --build-arg "BASE=${LANTERN_CODING_BASE:-python:3.12-slim-bookworm}" \

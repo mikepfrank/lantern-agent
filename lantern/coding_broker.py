@@ -30,6 +30,7 @@ PDF_HERITAGE = "heritage/lmstudio-chat.pdf"
 HERITAGE_COPY = "/var/lib/lanterncode/heritage.pdf"
 ACTION_LOCK = "/var/lib/lanterncode/action.lock"
 PDF_REPLY_LIMIT = 1400000  # One base64-encoded 1 MiB PNG plus its small JSON envelope.
+IMAGE_SOURCE_LIMIT = 16 * 1024 * 1024
 IMPORT_OBJECTS = Path("/var/lib/lantern-imports/objects")
 IMPORT_LIMIT = 16 * 1024 * 1024
 CLONE_PACKS = Path("/var/lib/lantern-imports/clone-packs")
@@ -40,6 +41,11 @@ CHECKOUT_LIMIT = 64 * 1024 * 1024
 class PdfPage(NamedTuple):
     path: str
     page: int
+
+
+class RasterInput(NamedTuple):
+    path: str | None
+    data: bytes = b""
 
 
 class BadRequest(ValueError):
@@ -113,6 +119,13 @@ def pdf_request(path, page):
     return PdfPage(path, page)
 
 
+def raster_path(path):
+    if (not isinstance(path, str) or len(path) > 512 or not path.startswith("/work/")
+            or not path.isprintable() or "\\" in path or any(p in ("", ".", "..") for p in path[6:].split("/"))):
+        raise BadRequest("Choose an absolute image path under /work without traversal or links.")
+    return path
+
+
 def read_command(conn):
     deadline = time.monotonic() + 4
     raw = bytearray()
@@ -128,9 +141,26 @@ def read_command(conn):
         if len(raw) > REQUEST_LIMIT:
             raise BadRequest("Coding request exceeds the size limit.")
     try:
-        if raw.index(b"\n") != len(raw) - 1:
+        header, _, remaining = raw.partition(b"\n")
+        body = json.loads(header.decode("utf-8"))
+        if type(body) is dict and set(body) == {"image_bytes"}:
+            length = body["image_bytes"]
+            if type(length) is not int or not 0 < length <= IMAGE_SOURCE_LIMIT or len(remaining) > length:
+                raise BadRequest("An image source must contain 1 byte to 16 MiB.")
+            while len(remaining) < length:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    raise BadRequest("Incomplete image upload.")
+                conn.settimeout(wait)
+                chunk = conn.recv(min(65536, length - len(remaining)))
+                if not chunk:
+                    raise BadRequest("Incomplete image upload.")
+                remaining.extend(chunk)
+            return RasterInput(None, bytes(remaining))
+        if remaining:
             raise ValueError
-        body = json.loads(raw.decode("utf-8"))
+        if type(body) is dict and set(body) == {"image_path"}:
+            return RasterInput(raster_path(body["image_path"]))
         if type(body) is dict and set(body) == {"pdf_path", "page"}:
             return pdf_request(body["pdf_path"], body["page"])
         if type(body) is dict and set(body) == {"import_filename", "sha256"}:
@@ -169,6 +199,11 @@ def container_args(image, name, label):
 
 def create_args(image, request=None):
     args = container_args(image, NAME, LABEL)
+    if isinstance(request, RasterInput):
+        if request.path:
+            args.extend(["--volume", f"{VOLUME}/files:/work:ro,z"])
+        return [*args, "--workdir=/", "--env=HOME=/tmp", "--entrypoint=/usr/bin/python3", image,
+                "-I", "/opt/lantern/render_image.py", request.path or "-"]
     if isinstance(request, RepoClone):
         # One filesystem mount lets the helper publish a whole checkout atomically.
         # Its private staging sibling is absent from ordinary coding containers.
@@ -316,6 +351,11 @@ def execute(conn, command, image):
                         12: "The staged file did not match its approved SHA-256 or exceeded 16 MiB.",
                         13: "The coding workspace could not accept the import. Check its space and imports directory.",
                     }.get(code, "Import delivery was interrupted. It is safe to retry.")}
+                if isinstance(command, RasterInput):
+                    result = stream_command(conn, proc, command.data, limit=PDF_REPLY_LIMIT, append_newline=False)
+                    if result["timed_out"] or result["truncated"] or result["exit_code"] != 0:
+                        return {"error": "Image decoding exceeded the sandbox limits or failed. Try a smaller image."}
+                    return json.loads(result["output"])
                 if pdf is None:
                     return stream_command(conn, proc, command, seconds=SHELL_SECONDS)
                 result = stream_command(conn, proc, b"", limit=PDF_REPLY_LIMIT)
@@ -349,6 +389,8 @@ def serve_connection(conn, image):
         logging.warning("Coding request did not finish (%s)", type(exc).__name__)
         if isinstance(command, PdfPage):
             reply = {"error": "The read-only PDF renderer is unavailable or interrupted."}
+        elif isinstance(command, RasterInput):
+            reply = {"error": "The isolated image renderer is unavailable or interrupted."}
         elif isinstance(command, (FileImport, RepoClone)):
             reply = {"error": "Import delivery is unavailable or interrupted. It is safe to retry."}
         else:

@@ -15,7 +15,7 @@ async function exercise(browser, cookieRoom) {
     const image = {mime_type: "image/png", width: 1, height: 1};
     const at = "2026-11-26T13:15:00Z";
     const old = {at, id: 1, role: "operator", text: "Earliest event", image};
-    const latest = {at, id: 7, role: "lantern", text: "Latest **message**"};
+    const latest = {at, id: 7, role: "lantern", text: "Latest **message**", images: [image]};
     const service = {at, id: 6, role: "system", text: "Service notice"};
     const marker = {at, role: "annotation", ref: "annotation:1", after_event_id: 1,
       text: "Reconstructed checkpoint. This notice was added later."};
@@ -38,6 +38,7 @@ async function exercise(browser, cookieRoom) {
         return missingImage ? route.fulfill({status: 404, json: {error: "Missing image"}})
           : route.fulfill({body: png, contentType: "image/png"});
       }
+      if (url.pathname === "/api/messages/7/images/0") return route.fulfill({body: png, contentType: "image/png"});
       if (url.pathname === "/api/export") {
         exports.push(url.search);
         if (url.searchParams.get("cursor") === "fixed+page/2") return reply({events: [service, latest], next_cursor: null});
@@ -66,7 +67,8 @@ async function exercise(browser, cookieRoom) {
     assert.equal(all.name, "Lantern-conversation-all.rtf");
     assert.deepEqual(exports, ["", "?cursor=fixed%2Bpage%2F2"]);
     assert.ok(all.rtf.startsWith("{\\rtf1"));
-    assert.ok(all.rtf.includes("\\pngblip"));
+    assert.equal(all.rtf.split("\\pngblip").length - 1, 2);
+    assert.equal(all.rtf.split(png.toString("hex")).length - 1, 2);
     assert.ok(all.rtf.includes("Earliest event"));
     assert.ok(all.rtf.indexOf("Earliest event") < all.rtf.indexOf("Service notice"));
     assert.ok(all.rtf.indexOf("Earliest event") < all.rtf.indexOf("Historical annotation"));
@@ -82,6 +84,8 @@ async function exercise(browser, cookieRoom) {
     const recent = await download();
     assert.equal(recent.name, "Lantern-conversation-last-7-days.rtf");
     assert.ok(recent.rtf.includes("Service notice"));
+    assert.ok(recent.rtf.includes(png.toString("hex")));
+    assert.equal(recent.rtf.split("\\pngblip").length - 1, 1);
     assert.ok(!recent.rtf.includes("Earliest event"));
     await days.fill("2");
     await submit.click();

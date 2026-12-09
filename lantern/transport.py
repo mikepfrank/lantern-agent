@@ -16,7 +16,7 @@ from threading import Event, Lock, Thread, Timer
 import time
 
 from .attachments import MAX_IMAGE_BYTES, MAX_TURN_IMAGES, SIGNATURE
-from .image_ref import parse_reference
+from .image_ref import PAGE_TAG, SHARED_TAG, TAG, parse_reference
 from .local_time import central_time
 from .routing import ROUTES, TOOL_PROVIDER_EXCLUSIONS, safe_provider
 from .rolling_window import (
@@ -82,7 +82,7 @@ class UnregisteredCall(ProtocolError):
 
 
 def _prepare_input(items, names, image_loader, page_image_loader, reviewed_calls=None, *, image_by_digest=None,
-                   x_expand=None):
+                   shared_image_loader=None, x_expand=None):
     if isinstance(items, str):
         return items
     if not isinstance(items, list):
@@ -97,6 +97,7 @@ def _prepare_input(items, names, image_loader, page_image_loader, reviewed_calls
     images = []
     latest_user = None
     image_calls = {}
+    tool_images = {"view_pdf_page": (PAGE_TAG, page_image_loader), "share_image": (SHARED_TAG, shared_image_loader)}
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise ProtocolError("invalid conversation item")
@@ -109,30 +110,33 @@ def _prepare_input(items, names, image_loader, page_image_loader, reviewed_calls
                 continue
             if not isinstance(content, list):
                 raise ProtocolError("invalid message content")
-            page_call = item.get("call_id") if kind == "function_call_output" else None
+            tool_call = item.get("call_id") if kind == "function_call_output" else None
             for position, part in enumerate(content):
                 if not isinstance(part, dict):
                     raise ProtocolError("invalid content part")
                 if part.get("type") in ("input_text", "output_text") and isinstance(part.get("text"), str):
                     continue
                 if isinstance(part, XPhotoPart):
-                    if kind != "function_call_output" or image_calls.get(page_call) != "x_view_image":
+                    if kind != "function_call_output" or image_calls.get(tool_call) != "x_view_image":
                         raise ProtocolError("X photo does not match its tool call")
-                    images.append((index, position, None, None, "auto", page_call))
+                    images.append((index, position, None, None, "auto", tool_call, "x_view_image"))
                     continue
-                is_page = kind == "function_call_output"
-                if (part.get("type") != "input_image" or set(part) - {"type", "image_url", "detail"}
-                        or (is_page and (not page_image_loader or image_calls.get(page_call) != "view_pdf_page"))
-                        or (not is_page and (not image_by_digest or item.get("role") != "user"))):
+                image_tool = image_calls.get(tool_call) if kind == "function_call_output" else None
+                if kind == "function_call_output":
+                    tag, loader = tool_images.get(image_tool, (None, None))
+                else:
+                    tag, loader = TAG, image_by_digest if item.get("role") == "user" else None
+                if not loader or part.get("type") != "input_image" or set(part) - {"type", "image_url", "detail"}:
                     raise ProtocolError("unsupported content part")
                 try:
-                    event_id, digest = parse_reference(part.get("image_url"), page=is_page)
+                    event_id, digest = parse_reference(part.get("image_url"), tag=tag)
                 except ValueError:
                     raise ProtocolError("unknown private image reference") from None
                 detail = part.get("detail") or "auto"
                 if detail not in ("auto", "low", "high", "original"):
                     raise ProtocolError("unsupported image detail")
-                images.append((index, position, event_id, digest, "high" if detail == "original" else detail, page_call))
+                images.append((index, position, event_id, digest, "high" if detail == "original" else detail,
+                               tool_call, image_tool))
         elif kind == "function_call":
             if item.get("name") not in names and (reviewed_calls is None or
                     (item.get("name"), item.get("call_id")) not in reviewed_calls()):
@@ -146,12 +150,14 @@ def _prepare_input(items, names, image_loader, page_image_loader, reviewed_calls
     # Codex persists only short host references in its stateless history. Expand
     # recent images after validation, without exposing a fetchable URL upstream.
     result = list(items)
-    for number, (index, position, event_id, digest, detail, page_call) in enumerate(images):
-        field = "output" if page_call is not None else "content"
+    for number, (index, position, event_id, digest, detail, tool_call, image_tool) in enumerate(images):
+        field = "output" if tool_call is not None else "content"
         photo = items[index][field][position]
         if isinstance(photo, XPhotoPart):
             source = f"X photo from post {photo.post_id}"
-        elif page_call is not None:
+        elif image_tool == "share_image":
+            source = f"image shared by Lantern, message #{event_id}"
+        elif tool_call is not None:
             source = f"rendered PDF page (image #{event_id})"
         else:
             source = f"operator image, message #{event_id}"
@@ -166,15 +172,16 @@ def _prepare_input(items, names, image_loader, page_image_loader, reviewed_calls
             part = dict(photo)
         else:
             try:
-                if page_call is not None:
-                    data = page_image_loader(event_id, page_call)
+                if tool_call is not None:
+                    loader = tool_images[image_tool][1]
+                    data = loader(event_id, tool_call)
                 else:
                     data = image_by_digest(event_id, digest)
             except Exception as exc:
                 raise ProtocolError("stored image is unavailable") from exc
             if (not isinstance(data, bytes) or not 0 < len(data) <= MAX_IMAGE_BYTES
                     or not data.startswith(SIGNATURE) or hashlib.sha256(data).hexdigest() != digest):
-                if index == latest_user or (page_call is not None and (latest_user is None or index > latest_user)):
+                if index == latest_user or (tool_call is not None and (latest_user is None or index > latest_user)):
                     raise ProtocolError("stored image does not match its reference")
                 # A later turn can still discuss the text. Never present unrelated
                 # or corrupt pixels, or silently imply that the reviewer saw them.
@@ -188,7 +195,7 @@ def _prepare_input(items, names, image_loader, page_image_loader, reviewed_calls
 
 
 def _prepare(payload, route, tools, *, resuming=False, managed_registry=False, reviewed_calls=None,
-             image_loader=None, page_image_loader=None, image_by_digest=None, x_expand=None):
+             image_loader=None, page_image_loader=None, image_by_digest=None, shared_image_loader=None, x_expand=None):
     if not isinstance(payload, dict) or payload.get("model") != MODEL or payload.get("stream") is not True:
         raise ProtocolError("expected a streaming request for " + MODEL)
     if payload.get("previous_response_id") is not None:
@@ -198,7 +205,7 @@ def _prepare(payload, route, tools, *, resuming=False, managed_registry=False, r
     # permits replay as input only. Outputs and tool_choice use the active list.
     prepared_input = _prepare_input(payload.get("input"), names, image_loader, page_image_loader,
                                      reviewed_calls if resuming else None, image_by_digest=image_by_digest,
-                                     x_expand=x_expand)
+                                     shared_image_loader=shared_image_loader, x_expand=x_expand)
     incoming = payload.get("tools", [])
     if not isinstance(incoming, list) or any(not isinstance(tool, dict) for tool in incoming):
         raise ProtocolError("invalid tool declarations")
@@ -574,7 +581,8 @@ class OpenRouterGateway:
 
     def __init__(self, api_key, *, route, tools, reserve, settle, observe, unregistered, resuming=False,
                  operator_context="", finish=None, handoff_due=None, image_loader=None, page_image_loader=None,
-                 managed_registry=False, reviewed_calls=None, image_by_digest=None, route_source=None, x_content=None,
+                 managed_registry=False, reviewed_calls=None, image_by_digest=None, shared_image_loader=None,
+                 route_source=None, x_content=None,
                  on_response_messages=None, latest_compaction=None, trial_rolling=None, open_upstream=None,
                  trial_identity=None, on_trial_admitted=None, long_native_history=False, trial_compaction_hooks=None):
         if route not in ROUTES or not api_key:
@@ -603,6 +611,7 @@ class OpenRouterGateway:
         self.image_by_digest = image_by_digest
         self.x_content = x_content
         self.page_image_loader = page_image_loader
+        self.shared_image_loader = shared_image_loader
         self.managed_registry = managed_registry
         # Historical lookup is needed only when replaying a retired tool.
         # The configured tools stay fixed for this one gateway/turn.
@@ -761,6 +770,7 @@ class OpenRouterGateway:
                                         resuming=gateway.resuming, image_loader=gateway.image_loader,
                                         image_by_digest=gateway.image_by_digest,
                                         page_image_loader=gateway.page_image_loader,
+                                        shared_image_loader=gateway.shared_image_loader,
                                         managed_registry=gateway.managed_registry, reviewed_calls=gateway.reviewed_calls,
                                         x_expand=expand)
                     if gateway.operator_context:
@@ -797,7 +807,7 @@ class OpenRouterGateway:
                     wire_options = {
                         "offered_tools": current_tools, "reviewed_calls": gateway.reviewed_calls if gateway.resuming else None,
                         "image_loader": gateway.image_loader, "page_image_loader": gateway.page_image_loader,
-                        "image_by_digest": gateway.image_by_digest,
+                        "image_by_digest": gateway.image_by_digest, "shared_image_loader": gateway.shared_image_loader,
                     }
                     if expand:
                         wire_options["x_expand"] = expand

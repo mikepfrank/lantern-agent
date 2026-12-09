@@ -7,6 +7,7 @@ from unittest.mock import patch
 from lantern.file_grants import FileGrants
 from lantern.import_fetch import ImportRedirectNeeded
 from lantern.file_imports import _transfer_slot, import_file, import_tool
+from test_attachments import chunk, png
 
 
 class ApprovedImportsTests(unittest.TestCase):
@@ -114,6 +115,28 @@ class ApprovedImportsTests(unittest.TestCase):
                 self.request([{**self.spec, "filename": name}])
         self.assertEqual(self.grants.overview()["requests"], [])
         self.fetch.assert_not_called()
+
+    def test_image_approval_delivers_original_bytes_after_validating_the_raster(self):
+        filename = "figure.png"
+        number = self.request([{"filename": filename, "url": "https://example.org/figures/1"}])
+        with self.assertRaisesRegex(ValueError, "active grant"):
+            self.run_import(number, filename=filename)
+        self.fetch.assert_not_called()
+        self.grants.decide(number, "allow_once")
+        self.data = b"<html>Not an image</html>"
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.run_import(number, filename=filename)
+        self.delivery.assert_not_called()
+        self.assertEqual(self.grants.status(number)["status"], "approved")
+
+        # The room thumbnail strips comments, but the approved scientific file
+        # and its receipt must still describe the exact downloaded original.
+        self.data = png(extra=chunk(b"tEXt", b"Comment\0calibration curve A"))
+        receipt = self.run_import(number, filename=filename)
+        self.assertEqual(receipt["path"], "/work/imports/" + filename)
+        self.assertEqual(self.destinations[receipt["path"]], self.data)
+        self.assertEqual(receipt["sha256"], hashlib.sha256(self.data).hexdigest())
+        self.assertEqual(self.grants.status(number)["status"], "fulfilled")
 
     def test_revocation_while_fetching_prevents_handoff(self):
         number = self.request()

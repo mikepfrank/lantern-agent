@@ -22,7 +22,7 @@ WEB_READ_TOOL = {
         "Read public HTTPS article text. Start with an exact URL from Mike or web_search, or an "
         "expanded HTTPS link from a public X post read in the current turn. "
         "If the usual 512 KiB source limit is too small, retry the same URL with large_page=true (up to 4 MiB). "
-        "Set include_links to true on the initial URL read to show embedded web destinations beside their labels. "
+        "Set include_links to true on the initial URL read to show embedded links and visible image URLs. "
         "Follow an HTML link from one of the room's eight latest snapshots by calling this tool again "
         "with its exact displayed HTTPS destination. Use include_links=true again to see the next page's links. "
         "For additional text use only the returned page_id and next_offset as offset. "
@@ -82,6 +82,7 @@ class _ReadableHTML(HTMLParser):
         self.active_link = None
         self.link_alt = ""
         self.links = []
+        self.image_sources = []
 
     def handle_starttag(self, tag, attrs):
         if attrs:
@@ -102,8 +103,12 @@ class _ReadableHTML(HTMLParser):
             if fields.get("href"):
                 self.active_link = (len(self.visible), fields["href"])
                 self.link_alt = ""
-        elif self.active_link is not None and tag == "img" and not self.link_alt:
-            self.link_alt = fields.get("alt") or ""
+        elif self.page_url and tag == "img":
+            alt = fields.get("alt") or ""
+            if self.active_link is not None and not self.link_alt:
+                self.link_alt = alt
+            if fields.get("src") and len(self.image_sources) < 32:
+                self.image_sources.append((fields["src"], alt[:160]))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -133,7 +138,7 @@ class _ReadableHTML(HTMLParser):
 
     def text(self, warnings, link_targets):
         self._end_link()
-        if not self.links:
+        if not self.links and not self.image_sources:
             return "".join(self.visible)
         base = self.page_url
         if self.base_href:
@@ -167,6 +172,24 @@ class _ReadableHTML(HTMLParser):
                 # Store the displayed spelling. The fetcher checks the address and redirects at read time.
                 link_targets.add(target)
         chunks.extend(self.visible[cursor:])
+        seen = set()
+        for src, alt in self.image_sources:
+            target = _display_url(base, src)
+            if not target or not target.startswith("https://") or target in seen:
+                continue
+            try:
+                _checked_url(target)
+            except PageFetchError:
+                continue
+            annotation = f"\n[Image{': ' + alt if alt else ''}] {target}\n"
+            size = len(annotation.encode("utf-8"))
+            if remaining is None or size > remaining:
+                break
+            remaining -= size
+            seen.add(target)
+            chunks.append(annotation)
+            if link_targets is not None:
+                link_targets.add(target)
         return "".join(chunks)
 
 
@@ -234,7 +257,7 @@ def remember_search(store, thread, result):
     return result
 
 
-def _known_url(store, thread, batch_id, url):
+def known_web_url(store, thread, batch_id, url):
     with store._connect() as db:
         if db.execute("SELECT 1 FROM web_sources WHERE thread=? AND url=?", (thread, url)).fetchone():
             return True
@@ -261,7 +284,7 @@ def read_web_page(arguments, store, thread, batch_id, *, x_link=None):
         if not isinstance(url, str) or not url.startswith("https://") or len(url) > MAX_URL:
             raise PageReadArgumentsError("Supply an exact public HTTPS URL from Mike, web_search, a displayed "
                                          "page link or a current-turn X post's expanded link.")
-        if not ((x_link and x_link(url)) or _known_url(store, thread, batch_id, url)):
+        if not ((x_link and x_link(url)) or known_web_url(store, thread, batch_id, url)):
             return {"error": "Use an exact public HTTPS URL from Mike, a recent web_search result, or a link "
                     "on one of this room's eight latest snapshots. Read the source with include_links=true "
                     "to expose its link destinations. An exact expanded HTTPS link from an X post read "

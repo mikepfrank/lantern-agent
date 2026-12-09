@@ -1148,7 +1148,7 @@ function messageNode(event) {
     appendPlainMessage(body, event.text);
   }
   item.append(header);
-  if (role === "operator") {
+  if (role === "operator" || role === "lantern") {
     const images = imageMetadata(event);
     if (images.length) {
       const gallery = document.createElement("div");

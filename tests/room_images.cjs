@@ -219,6 +219,18 @@ async function exercise(browser, width) {
       assert.equal(posts[5].text, caption);
       console.log("Four large Unicode-named screenshots and a Unicode caption survived reload and an unconfirmed delivery.");
     }
+    const sharedId = rows.length + 1;
+    payloads.set(sharedId + "/images/0", lastImage);
+    rows.push({ id: sharedId, role: "lantern", text: "The selected figure.",
+      images: [rows[0].images[0]], at: "2026-11-19T12:05:00Z" });
+    await page.reload();
+    const shared = page.locator("#room-event-" + sharedId);
+    assert.equal(await shared.locator(".speaker").textContent(), "Lantern");
+    await shared.scrollIntoViewIfNeeded();
+    await shared.locator("img[src^='blob:']").waitFor();
+    await shared.getByRole("button", {name: "Open attached image"}).click();
+    await page.locator("#image-dialog[open]").waitFor();
+    await page.keyboard.press("Escape");
     assert.ok(imageReads >= 1);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.deepEqual(errors, []);

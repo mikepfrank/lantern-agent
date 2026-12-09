@@ -164,6 +164,31 @@ class ImportFetchTests(unittest.TestCase):
                      "A" * 120 + ".txt", "code.py", "archive.zip", "a.tar.gz.sh"):
             self.assertFalse(imports.valid_filename(name), name)
 
+    def test_raster_signature_and_decoder_must_both_accept_the_declared_format(self):
+        signatures = {".png": imports.SIGNATURE, ".JPG": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff",
+                      ".gif": b"GIF89a", ".WEBP": b"RIFF\x04\0\0\0WEBP"}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "staged"
+            for extension, signature in signatures.items():
+                filename = "figure" + extension
+                with self.subTest(filename=filename), patch.object(imports, "normalize_image") as decode:
+                    path.write_bytes(b"<html>File unavailable</html>")
+                    with self.assertRaisesRegex(imports.ImportFetchError, "does not match"):
+                        imports.validate_data(path, filename, socket_path="fixture.sock")
+                    decode.assert_not_called()
+                    candidate = signature + b"fixture"
+                    path.write_bytes(candidate)
+                    decode.side_effect = ValueError("Unsupported image layout")
+                    with self.assertRaisesRegex(imports.ImportFetchError, "could not be verified"):
+                        imports.validate_data(path, filename, socket_path="fixture.sock")
+                    decode.assert_called_once_with(candidate, socket_path="fixture.sock")
+                    decode.side_effect = None
+                    imports.validate_data(path, filename, socket_path="fixture.sock")
+                    self.assertEqual(path.read_bytes(), candidate)
+            path.write_bytes(b"RIFF\x04\0\0\0WAVE")
+            with self.assertRaisesRegex(imports.ImportFetchError, "does not match"):
+                imports.validate_data(path, "wrong.webp")
+
     def test_binary_pdf_checks_the_final_revision_without_decoding_the_body(self):
         trailer = b"\nstartxref\n12\n%%EOF\r\n"
         body = b"\n%\xe2\xe3\xcf\xd3\n" + bytes(range(256)) * 20

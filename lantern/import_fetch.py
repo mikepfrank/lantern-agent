@@ -12,6 +12,9 @@ import subprocess
 import sys
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
+from .attachments import SIGNATURE
+from .coding_tools import DEFAULT_SOCKET
+from .image_sources import normalize_image
 from .page_fetch import MAX_REDIRECTS, PageFetchError, _checked_url, _PublicConnection
 
 
@@ -21,7 +24,8 @@ DEADLINE_SECONDS = 30
 _CHUNK = 64 * 1024
 _JSON_BYTES = 2 * 1024 * 1024  # The standard JSON decoder materializes the entire tree.
 _TABULAR_LINE = 256 * 1024
-_EXTENSIONS = (".txt", ".csv", ".tsv", ".json", ".pdf", ".tar", ".tar.gz", ".tgz")
+_RASTERS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_EXTENSIONS = (".txt", ".csv", ".tsv", ".json", ".pdf", ".tar", ".tar.gz", ".tgz", *_RASTERS)
 SUPPORTED_FORMATS = ", ".join(_EXTENSIONS) + ", or numbered tar archive parts"
 _ARCHIVE_PART = re.compile(r"\.(?:tar(?:\.gz)?|tgz)\.(?:part[0-9]{2,6}|[0-9]{3})$", re.I)
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -239,7 +243,7 @@ def _table_lines(stream):
         yield line
 
 
-def validate_data(path, filename):
+def validate_data(path, filename, *, socket_path=DEFAULT_SOCKET):
     """Check the declared format without changing any bytes or unpacking archives."""
     checked_filename(filename)
     path = Path(path)
@@ -248,6 +252,18 @@ def validate_data(path, filename):
         size = path.stat().st_size
         if not 1 <= size <= MAX_BYTES:
             raise ImportFetchError("The data file is empty or exceeds the import size limit.")
+        if name.endswith(_RASTERS):
+            data = path.read_bytes()
+            extension = Path(name).suffix
+            signatures = {".png": (SIGNATURE,), ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",),
+                          ".gif": (b"GIF87a", b"GIF89a"), ".webp": (b"RIFF",)}
+            if not data.startswith(signatures[extension]) or (extension == ".webp" and data[8:12] != b"WEBP"):
+                raise ImportFetchError(f"The downloaded file does not match its {extension} image format.")
+            try:
+                normalize_image(data, socket_path=socket_path)
+            except ValueError as exc:
+                raise ImportFetchError(f"The image could not be verified: {exc}") from None
+            return
         if name.endswith(".pdf"):
             _check_pdf(path, size)
             return

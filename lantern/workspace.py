@@ -167,7 +167,7 @@ class _ToolValueError(ValueError):
     """A vetted workspace diagnostic safe to show in tool results and edit previews."""
 
 
-def _read(parent, name):
+def _read(parent, name, *, limit=MAX_BYTES, oversize=OVERSIZE_ERROR):
     path, kwargs = _at(parent, name)
     before = os.stat(path, follow_symlinks=False, **kwargs)
     if not _plain_file(before):
@@ -180,11 +180,11 @@ def _read(parent, name):
         info = os.fstat(source.fileno())
         if not _plain_file(info) or not os.path.samestat(before, info):
             raise _ToolValueError("The workspace file changed while opening it. Read the file again.")
-        if info.st_size > MAX_BYTES:
-            raise _ToolValueError(OVERSIZE_ERROR)
-        data = source.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        raise _ToolValueError(OVERSIZE_ERROR)
+        if info.st_size > limit:
+            raise _ToolValueError(oversize)
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise _ToolValueError(oversize)
     return data
 
 

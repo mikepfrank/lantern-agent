@@ -103,7 +103,7 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
                             batch_size=1, image_tokens=2048, previous_oldest=None,
                             previous_newest=None, refill=False, room_turn=None, turn_numbers=None, last_scroll=None,
                             trusted_scaffold=(), reviewed_calls=None,
-                            image_loader=None, page_image_loader=None, image_by_digest=None, x_expand=None,
+                            image_loader=None, page_image_loader=None, image_by_digest=None, shared_image_loader=None, x_expand=None,
                             offered_tools=(), text_token_count=None, bytes_per_token=DEFAULT_BYTES_PER_TOKEN):
     """Return (wire request, content-free measurement) for one verified dispatch.
 
@@ -212,7 +212,8 @@ def prepare_rolling_request(prepared, native_input, sealed, current, *, mode, wi
     items = scaffold + kept[:newest_user] + [host] + kept[newest_user:]
     names = {tool["name"] for tool in prepared["tools"]}
     wire = {**prepared, "input": _prepare_input(items, names, image_loader, page_image_loader,
-                                                reviewed_calls, image_by_digest=image_by_digest)}
+                                                reviewed_calls, image_by_digest=image_by_digest,
+                                                shared_image_loader=shared_image_loader)}
     cost = sizer.text_cost({**wire, "input": []}) + sum(sizer.item_cost(item, image_tokens) for item in wire["input"])
     if cost + prepared["max_output_tokens"] > window_tokens:
         raise RollingCapacityError(

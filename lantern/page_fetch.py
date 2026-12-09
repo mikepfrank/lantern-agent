@@ -132,23 +132,27 @@ def _check_source_size(size, limit):
         )
 
 
-def _response_text(response, *, large_page=False):
-    content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-    if content_type not in ("text/html", "text/plain"):
-        raise PageFetchError("The page reader accepts HTML and plain text.")
+def _bounded_body(response, limit, check_size):
     if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
         raise PageFetchError("The server returned an unsupported content encoding.")
     length = response.headers.get("Content-Length")
     if length is not None and (not length.isascii() or not length.isdigit() or len(length) > 16):
         raise PageFetchError("The server returned an invalid content length.")
-    limit = MAX_LARGE_BODY if large_page else MAX_BODY
     if length is not None:
         length = int(length)
-        _check_source_size(length, limit)
+        check_size(length, limit)
     body = response.read(limit + 1)
-    _check_source_size(len(body), limit)
+    check_size(len(body), limit)
     if length is not None and len(body) != length:
-        raise PageFetchError("The page transfer was incomplete.")
+        raise PageFetchError("The transfer was incomplete.")
+    return body
+
+
+def _response_text(response, *, large_page=False):
+    content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    if content_type not in ("text/html", "text/plain"):
+        raise PageFetchError("The page reader accepts HTML and plain text.")
+    body = _bounded_body(response, MAX_LARGE_BODY if large_page else MAX_BODY, _check_source_size)
     # Accept ordinary text encodings only. Python's general codec registry also
     # includes transformations unrelated to decoding a page's text.
     try:
@@ -165,14 +169,14 @@ def _response_text(response, *, large_page=False):
     return content_type, body.decode(encoding, errors="replace")
 
 
-def _fetch(url, *, large_page=False):
+def _fetch_public_resource(url, accept, read_response):
     url = _checked_url(url)
     for hop in range(MAX_REDIRECTS + 1):
         parts = urlsplit(url)
         path = urlunsplit(("", "", parts.path, parts.query, ""))
         with closing(_PublicConnection(parts.hostname, port=443, timeout=5)) as connection:
             connection.request("GET", path, headers={
-                "Accept": "text/html, text/plain", "Accept-Encoding": "identity",
+                "Accept": accept, "Accept-Encoding": "identity",
                 "User-Agent": "Lantern-Page-Reader/1.0", "Connection": "close",
             })
             with connection.getresponse() as response:
@@ -185,8 +189,13 @@ def _fetch(url, *, large_page=False):
                     continue
                 if response.status != 200:
                     raise PageFetchError(f"The server returned HTTP {response.status:d}.")
-                content_type, text = _response_text(response, large_page=large_page)
-                return FetchedPage(url, content_type, text)
+                return url, read_response(response)
+
+
+def _fetch(url, *, large_page=False):
+    url, (content_type, text) = _fetch_public_resource(
+        url, "text/html, text/plain", lambda response: _response_text(response, large_page=large_page))
+    return FetchedPage(url, content_type, text)
 
 
 def _fetch_child():

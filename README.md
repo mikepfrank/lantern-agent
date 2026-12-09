@@ -130,6 +130,22 @@ The feature is off by default. To enable it, provision a dedicated app-only bear
 
 The sample allowance is $1 per UTC day, separate from model and reviewer budgets. At the implemented rates, the host reserves up to $0.015 for a single post with author or $0.15 for a ten-post page. `budget_status` shows X usage estimates, outstanding holds and the available balance. The host counts all returned resources, including repeats and results omitted from display, so estimates can exceed the amount X ultimately bills. An ambiguous failure keeps its reservation. Confirm the project's endpoint access, active rates and credits in the X console before first use. [X API pricing](https://docs.x.com/x-api/getting-started/pricing)
 
+### Generate and share images
+
+Ask Lantern to “generate an illustration of a reversible logic gate, share it here, and describe one detail you can see.” `generate_image(prompt)` sends the prompt to OpenAI’s GPT Image 2.6 Sunburst. It makes one 1024 × 1024 medium-quality image and returns a private `image_id`. Lantern can share it immediately or save the ID for a later turn in the same room.
+
+`share_image` posts one image under Lantern’s name with an optional caption. It accepts these sources:
+
+| Source | What Lantern supplies |
+| --- | --- |
+| Generated image | The `image_id` from `generate_image`. |
+| File | A relative private workspace path or an absolute coding path under `/work/`, including an approved file import or a file in a cloned repository. |
+| Room attachment | Its numeric room event ID and optionally an attachment position, starting at 0. `history_open` lists the attachments on an older message from either participant. |
+| Web image | An exact public HTTPS image URL from Mike, a search result, a link displayed by `read_web_page`, or a destination returned by X this turn. |
+| X photo | The post ID and a `media_key` returned when Lantern read the post this turn. The post link appears with the photo. |
+
+The picture opens at full size from the conversation, travels with the message in a Word-compatible export, and reaches Lantern as native image input. The model sees up to four recent images in the retained context. An older room attachment can be shared again by event ID. [Operator setup](deploy/README.md#room-image-sharing-and-generation)
+
 ## Run locally
 
 Use Python 3.11 or later, a compatible native Codex CLI on your PATH, and `OPENROUTER_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` in the operator environment. The Anthropic organization needs legacy access to `claude-3-opus-20240229`. The harness uses Python’s standard library and the IANA time zone database. On Windows, install the time zone data with `python -m pip install tzdata` if needed. Codex receives a short-lived loopback token. Provider keys stay in the operator process.

@@ -142,19 +142,26 @@ _COVERAGE = {
 }
 
 
+def get_x_photo(post, key, turn):
+    post = _post_id(post)
+    if not isinstance(key, str) or not MEDIA_KEY.fullmatch(key):
+        raise _ArgumentsError("Use the media_key shown in the post's photos list.")
+    image = turn.viewed_image(post, key)
+    if image is None:
+        photo = turn.photo(post, key)
+        if photo is None:
+            raise _ArgumentsError("This photo is unavailable in the current turn. Read the source post again "
+                                  "and choose a media_key from its photos list.")
+        image = fetch_x_photo(photo["url"])
+    return post, image
+
+
 def x_view_image(arguments, turn, call_id):
     if not isinstance(arguments, dict) or set(arguments) != {"post", "media_key"}:
         return {"error": "Supply the post ID and the media_key of one of its photos."}
     try:
-        post = _post_id(arguments["post"])
         key = arguments["media_key"]
-        if not isinstance(key, str) or not MEDIA_KEY.fullmatch(key):
-            raise _ArgumentsError("Use the media_key shown in the post's photos list.")
-        photo = turn.photo(post, key)
-        if photo is None:
-            return {"error": "This photo is unavailable in the current turn. Read the source post again "
-                    "and choose a media_key from its photos list."}
-        image = fetch_x_photo(photo["url"])
+        post, image = get_x_photo(arguments["post"], key, turn)
         return turn.remember_image(call_id, post, key, image)
     except (_ArgumentsError, XPhotoError) as exc:
         return {"error": str(exc)}
