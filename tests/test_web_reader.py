@@ -47,6 +47,48 @@ class WebReaderTests(unittest.TestCase):
             self.assertIn("error", read(target, XTurnContent()))
             fetch.assert_called_once_with(target)
 
+    def test_http_search_results_offer_only_the_matching_https_page(self):
+        suffix = "/paper:80/a%2Fb?section=First&edition=2#figure"
+        target = "https://atlas.example.org" + suffix
+        raw = "http://atlas.example.org" + suffix
+        port80 = "http://archive.example.org:80/paper?volume=3"
+        second = "https://archive.example.org/paper?volume=3"
+        snippet = "https://elsewhere.example.org/other"
+        result = remember_search(self.store, "room", {"untrusted_search_results": [
+            {"url": raw, "snippet": "See " + snippet}, {"url": port80}, {"url": URL}]})
+        first, explicit_port, already_secure = result["untrusted_search_results"]
+        self.assertEqual((first["url"], first["https_url"]), (raw, target))
+        self.assertEqual((explicit_port["url"], explicit_port["https_url"]), (port80, second))
+        self.assertEqual(already_secure, {"url": URL})
+
+        self.store = ChatStore(self.state)
+        with patch("lantern.web_reader.fetch_page",
+                   side_effect=lambda url: FetchedPage(url, "text/plain", "Data.")) as fetch:
+            for other in (target.replace("atlas.", "mirror."), target.replace("%2F", "/"),
+                          target.replace("edition=2", "edition=3"), target.replace("#figure", "#table"), snippet):
+                with self.subTest(other=other):
+                    self.assertIn("error", self.read(url=other))
+            self.assertIn("error", read_web_page({"url": target}, self.store, "different-room", self.batch))
+            with self.assertRaises(ValueError):
+                self.read(url=raw)
+            fetch.assert_not_called()
+            for url in (target, second):
+                self.assertEqual(self.read(url=url)["untrusted_web_page"]["requested_url"], url)
+            self.assertEqual(fetch.call_args_list, [call(target), call(second)])
+
+    def test_ineligible_http_results_dont_register_an_https_alternative(self):
+        for source, alternative in (
+                ("http://archive.example.org:8080/one", "https://archive.example.org/one"),
+                ("http://archive.example.org:443/two", "https://archive.example.org:443/two"),
+                ("http://archive.example.org/three?token=private", "https://archive.example.org/three?token=private"),
+                ("http://127.0.0.1/four", "https://127.0.0.1/four"),
+                ("http://user@archive.example.org/five", "https://archive.example.org/five")):
+            with self.subTest(source=source), patch("lantern.web_reader.fetch_page") as fetch:
+                result = remember_search(self.store, "room", {"untrusted_search_results": [{"url": source}]})
+                self.assertEqual(result["untrusted_search_results"], [{"url": source}])
+                self.assertIn("error", self.read(url=alternative))
+                fetch.assert_not_called()
+
     def test_operator_link_and_bounded_snapshot_survive_restart(self):
         destination = "https://example.org/article-final"
         page = FetchedPage(destination, "text/plain", "A" * CHUNK + "Tail of article.")

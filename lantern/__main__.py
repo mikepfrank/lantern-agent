@@ -524,6 +524,7 @@ async def main(args):
                 "harness_logs shows individual requests. "
                 "Public search sends only the approved keywords to the selected index. Keep personal and "
                 "archival material private. Use read_web_page to open a public HTTPS URL from Mike or web_search. "
+                "When web_search returns an HTTP result with an https_url, use that HTTPS address. "
                 "To follow references, read the source with include_links=true. While it is one of this room's "
                 "eight latest snapshots, you may open a displayed HTML link with a separate read_web_page call "
                 "using its exact public HTTPS destination, including across sites. Set include_links=true again "

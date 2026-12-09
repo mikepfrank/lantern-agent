@@ -21,6 +21,7 @@ WEB_READ_TOOL = {
     "description": (
         "Read public HTTPS article text. Start with an exact URL from Mike or web_search, or an "
         "expanded HTTPS link from a public X post read in the current turn. "
+        "For an HTTP search result, use its https_url field. "
         "If the usual 512 KiB source limit is too small, retry the same URL with large_page=true (up to 4 MiB). "
         "Set include_links to true on the initial URL read to show embedded links and visible image URLs. "
         "Follow an HTML link from one of the room's eight latest snapshots by calling this tool again "
@@ -246,9 +247,38 @@ def _operator_link(text, url):
     return False
 
 
+def _upgrade_search_url(url):
+    """Preserve the search hit's spelling, changing only the transport and its default port."""
+    if not url.isprintable():
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        if port not in (None, 80) or parts.netloc.endswith(":"):
+            return None
+        authority = parts.netloc.rsplit(":", 1)[0] if port == 80 else parts.netloc
+        # Preserve even empty query/fragment delimiters for exact source matching.
+        upgraded = "https://" + authority + url[len("http://") + len(parts.netloc):]
+        _checked_url(upgraded)
+    except ValueError:
+        return None
+    return upgraded
+
+
 def remember_search(store, thread, result):
-    urls = [hit["url"] for hit in result.get("untrusted_search_results", [])
-            if isinstance(hit.get("url"), str) and hit["url"].startswith("https://") and len(hit["url"]) <= MAX_URL]
+    urls = []
+    for hit in result.get("untrusted_search_results", []):
+        url = hit.get("url")
+        if not isinstance(url, str) or len(url) > MAX_URL:
+            continue
+        if url[:7].lower() == "http://":
+            url = _upgrade_search_url(url)
+            if url is None:
+                continue
+            hit["https_url"] = url
+        elif not url.startswith("https://"):
+            continue
+        urls.append(url)
     if urls:
         with store._connect(write=True) as db:
             db.executemany("INSERT OR REPLACE INTO web_sources(thread,url) VALUES(?,?)", [(thread, u) for u in urls])
@@ -283,7 +313,8 @@ def read_web_page(arguments, store, thread, batch_id, *, x_link=None):
             raise PageReadArgumentsError("large_page must be true or false.")
         if not isinstance(url, str) or not url.startswith("https://") or len(url) > MAX_URL:
             raise PageReadArgumentsError("Supply an exact public HTTPS URL from Mike, web_search, a displayed "
-                                         "page link or a current-turn X post's expanded link.")
+                                         "page link or a current-turn X post's expanded link. For an HTTP search "
+                                         "result, use the https_url returned by web_search.")
         if not ((x_link and x_link(url)) or known_web_url(store, thread, batch_id, url)):
             return {"error": "Use an exact public HTTPS URL from Mike, a recent web_search result, or a link "
                     "on one of this room's eight latest snapshots. Read the source with include_links=true "

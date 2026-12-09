@@ -102,7 +102,7 @@ The private pilot report shows both timings, the top source references, agreemen
 
 The supervised `web_search` tool returns links and short excerpts from Mwmbl, Wikipedia or Crossref. `budget_status` reports both ledgers, outstanding reservations and time to midnight UTC. If a daily cap blocks a turn, the worker durably defers pending work. If a request already ran, a continuation asks Lantern to inspect earlier effects before resuming.
 
-Use `read_web_page` for a public HTTPS article. Give Lantern its URL in the private room, or ask it to find the article with `web_search`. The host labels the text with its source. The room keeps its eight latest snapshots, including across restarts.
+Use `read_web_page` for a public HTTPS article. Give Lantern its URL in the private room, or ask it to find the article with `web_search`. When an index returns a public HTTP link on its default port, the result keeps the original URL and adds `https_url` for the reader. The reader connects over HTTPS and verifies the server certificate. The host labels the text with its source. The room keeps its eight latest snapshots, including across restarts.
 
 For example, ask Lantern to “follow the paper linked from this article.” Lantern reads the article with `include_links: true`, which shows HTML links as `Read the paper (https://…)`. It can then call `read_web_page` with the exact displayed destination, even on a different site. Each hop is a separate supervised read. Lantern can set `include_links: true` on the paper to follow one of its references. A URL that appears only in page prose does not qualify as a link.
 
