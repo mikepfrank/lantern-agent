@@ -2,15 +2,15 @@
 
 ## Current state
 
-**December 8, 2026 (US Central).** The Lightsail worker is running `1e5240f`. GitHub `main` contains the original X browser (`codex/x-browsing` through `85ba19a`) and the link and photo update (`codex/x-links-images` through `1e5240f`). Both branches were integrated by fast-forward. [Released code](https://github.com/mikepfrank/lantern-agent/commit/1e5240f8cd979c1de61f65e1fb47b844d9c15b62)
+**December 8, 2026 (US Central).** The Lightsail worker and web room run `51ad8cf`. GitHub `main` includes X browsing, expanded links, X photos, image generation and room image sharing. The release tag identifies the deployed revision. [Tagged source](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08)
 
 The live room has four supervised X tools and a **$2 per UTC day** allowance. Use `x_read_post` for one public post, `x_search_recent` for recent search, and `x_related_posts` for direct replies or quotes. Post results pair visible t.co links with destinations supplied by X. Lantern can open an expanded HTTPS destination with `read_web_page` during the same turn. To view an attached photo, pass the post ID and its returned `media_key` to `x_view_image`. For a quoted post’s photo, open the quoted post first. Saved tool receipts keep stable references. Reopen the post on a later turn to retrieve its text or photos again. [X tool guide](README.md#read-public-posts-on-x)
 
-Mike confirmed the link and photo trial worked in the live room. The room history contains a successful photo receipt. An independent check on the deployed worker expanded a NASA post’s t.co link and retrieved its 680 × 510 photo. The release suite ran 803 tests on Amazon Linux with five skips and zero failures. Reopening a saved source in a later room turn and reconciling the host’s cost estimates against X billing are tracked separately. [X acceptance checks](TEST_BACKLOG.md#public-x-browsing)
+Mike confirmed the live link and photo trial. In a later turn, Lantern reopened a previously viewed X post and shared the same attached photo in the room. An independent Lightsail check also expanded a NASA post’s t.co link and retrieved its 680 × 510 photo. Comparing the host’s estimates with the actual X bill remains open. [X acceptance checks](TEST_BACKLOG.md#public-x-browsing)
 
 Rolling context and the room’s turn and context-boundary indicators shipped on `main` in release `rolling-context-2026-12-01`. The worker allows 15 minutes per room turn and two minutes per supervised shell command. [Rolling-context release](https://github.com/mikepfrank/lantern-agent/tree/rolling-context-2026-12-01)
 
-### Room image sharing and generation branch
+### Room image sharing and generation
 
 The December 8 release `51ad8cf` enabled supervised `generate_image` and `share_image` in the live room, with a separate $2 UTC daily generation allowance. An isolated Lightsail check generated one 1024 × 1024 image for an estimated $0.04359 and verified identical bytes in the room attachment and native model input. Generated image IDs work across turns in the same room. Lantern can also share workspace files, images from approved imports and clones, prior room attachments, direct web images, and X photos. Regression checks cover native replay, both rolling policies, desktop and phone galleries, and full and date-filtered RTF exports. [Usage](README.md#generate-and-share-images) · [Deployment](deploy/README.md#room-image-sharing-and-generation)
 
