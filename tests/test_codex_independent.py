@@ -193,7 +193,7 @@ class NativeIndependentWorker(unittest.TestCase):
             (state / "heritage" / "Lantern.md").write_text("Private persona fixture.", encoding="utf-8")
             store = ChatStore(state)
             store.submit(operator_text)
-            with patch.dict(os.environ, OPENROUTER_API_KEY="offline", OPENAI_API_KEY="offline",
+            with patch.dict(os.environ, OPENROUTER_API_KEY="offline", OPENAI_API_KEY="offline", LANTERN_IMAGE_DAILY_USD="0",
                             ANTHROPIC_API_KEY="offline", LANTERN_REVIEW_DAILY_USD="5"), \
                  patch("lantern.transport._open_upstream", provider), \
                  patch("lantern.review_vendors.request_json", side_effect=reviewer), \
@@ -356,7 +356,7 @@ class NativeIndependentWorker(unittest.TestCase):
         for request in requests[1:]:
             tools = {tool["name"] for tool in request["tools"]}
             self.assertEqual(tools, previous | {"workspace_write", "workspace_append", "workspace_replace",
-                                                "workspace_list", "workspace_read", "heartbeat",
+                                                "workspace_list", "workspace_read", "heartbeat", "share_image",
                                                 "set_alarm", "cancel_alarm", "schedule_status", "web_search", "read_web_page", "budget_status",
                                                 "harness_logs", "set_provider_route", "provider_stats",
                                                 "history_search", "history_open"})
