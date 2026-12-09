@@ -12,7 +12,7 @@ Rolling context and the room’s turn and context-boundary indicators shipped on
 
 ### Room image sharing and generation branch
 
-The December 8 feature branch adds supervised `generate_image` and `share_image`. Generated images have room-scoped IDs. Lantern can also share a workspace file, an approved import or clone image, a prior room attachment, a direct web image, or an X photo. Local checks exercised native image delivery and replay, both rolling policies, desktop and phone galleries, and embedding the attachment in full and date-filtered RTF exports. The operator setup covers the coding broker, both browser services and the separate image-generation allowance. [Usage](README.md#generate-and-share-images) · [Deployment](deploy/README.md#room-image-sharing-and-generation)
+The December 8 release `51ad8cf` enabled supervised `generate_image` and `share_image` in the live room, with a separate $2 UTC daily generation allowance. An isolated Lightsail check generated one 1024 × 1024 image for an estimated $0.04359 and verified identical bytes in the room attachment and native model input. Generated image IDs work across turns in the same room. Lantern can also share workspace files, images from approved imports and clones, prior room attachments, direct web images, and X photos. Regression checks cover native replay, both rolling policies, desktop and phone galleries, and full and date-filtered RTF exports. [Usage](README.md#generate-and-share-images) · [Deployment](deploy/README.md#room-image-sharing-and-generation)
 
 ## Earlier release notes
 

@@ -24,7 +24,7 @@ class ImageSourceTests(unittest.TestCase):
         raw = png()
         answer = {"png": base64.b64encode(raw).decode("ascii")}
         with tempfile.TemporaryDirectory() as folder, patch.object(sources, "request_raster", return_value=answer) as rpc:
-            root = Path(folder)
+            root = Path(folder).resolve()
             (root / "note.png").write_bytes(raw)
             self.assertEqual(sources.read_workspace_image("note.png", workspace_root=root).data, raw)
             rpc.assert_not_called()

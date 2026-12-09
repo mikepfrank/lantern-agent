@@ -18,7 +18,7 @@ from test_attachments import png, upload
 
 class RoomImageTools(unittest.TestCase):
     def setUp(self):
-        self.state = Path(self.enterContext(TemporaryDirectory()))
+        self.state = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.store = ChatStore(self.state)
         self.workspace = self.state / "workspace"
         self.workspace.mkdir()
