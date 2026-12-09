@@ -134,7 +134,7 @@ The sample allowance is $1 per UTC day, separate from model and reviewer budgets
 
 Ask Lantern to “generate an illustration of a reversible logic gate, share it here, and describe one detail you can see.” `generate_image(prompt)` sends the prompt to OpenAI’s GPT Image 2.6 Sunburst. It makes one 1024 × 1024 medium-quality image and returns a private `image_id`. Lantern can share it immediately or save the ID for a later turn in the same room.
 
-`share_image` posts one image under Lantern’s name with an optional caption. It accepts these sources:
+`share_image` posts one image under Lantern’s name with an optional caption. Lantern can choose from five sources.
 
 | Source | What Lantern supplies |
 | --- | --- |
