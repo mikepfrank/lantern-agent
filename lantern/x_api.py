@@ -1,7 +1,7 @@
 """Fetch one bounded page from X and present attributed public post records."""
 
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 import http.client
 import json
 import os
@@ -142,9 +142,10 @@ def _username(value):
 def _timestamp(value):
     if isinstance(value, str) and len(value) <= 40 and re.fullmatch(r"[0-9TZ:+.\-]+", value):
         try:
-            if datetime.fromisoformat(value).tzinfo:
-                return value
-        except ValueError:
+            instant = datetime.fromisoformat(value)
+            if instant.tzinfo is not None:
+                return instant.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except (ValueError, OverflowError):
             pass
     return None
 
@@ -302,7 +303,7 @@ def format_x_page(payload, *, single=False):
             raise XApiError("invalid_response")
         references = {}
         for ref in refs:
-            if isinstance(ref, dict) and ref.get("type") in ("replied_to", "quoted"):
+            if isinstance(ref, dict) and ref.get("type") in ("replied_to", "quoted", "retweeted"):
                 key = ref["type"]
                 if not _id(ref.get("id")) or key in references and references[key] != ref["id"]:
                     raise XApiError("invalid_response")
@@ -315,7 +316,11 @@ def format_x_page(payload, *, single=False):
             "links": _post_links(row, note, visible_text, link_limit, warnings),
             "photos": _post_photos(row, media, warnings),
             "reply_parent_id": references.get("replied_to"), "quoted_post_id": references.get("quoted"),
+            "reposted_post_id": references.get("retweeted"),
             "conversation_root_id": _id(row.get("conversation_id")), "trust": _TRUST,
         })
-    return {"posts": posts, "warnings": sorted(warnings), "unavailable": unavailable,
+    return {"post_time_basis": "created_at is X's UTC publication time for this ID. Missing means unknown. "
+                               "For an original's time, look up reposted_post_id or quoted_post_id. "
+                               "window_utc bounds the search. The receipt dates the read.",
+            "posts": posts, "warnings": sorted(warnings), "unavailable": unavailable,
             "partial": bool(errors or unavailable), "trust": _TRUST}

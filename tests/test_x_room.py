@@ -50,6 +50,25 @@ class XRoomTests(unittest.TestCase):
         self.assertIs(turn.snapshot()(item), item)
         self.assertIn("fixture text", at_dispatch(item)["output"])
 
+    def test_repost_and_original_keep_own_timestamps_in_history(self):
+        recent = "2026-12-09T15:11:12Z"
+        older = "2023-06-07T01:02:03Z"
+        posts = [
+            {"id": "42", "created_at": recent, "reposted_post_id": "10", "text": "Reposted original"},
+            {"id": "10", "created_at": older, "quoted_post_id": "33", "text": "Original text"},
+            {"id": "33", "created_at": None, "reposted_post_id": None, "text": "Undated"},
+        ]
+        turn = XTurnContent()
+        result = turn.remember("search", {"posts": posts})
+        self.assertEqual(result["posts"], [
+            {"id": "42", "url": "https://x.com/i/web/status/42", "created_at": recent, "reposted_post_id": "10"},
+            {"id": "10", "url": "https://x.com/i/web/status/10", "created_at": older, "quoted_post_id": "33"},
+            {"id": "33", "url": "https://x.com/i/web/status/33"},
+        ])
+        item = {"type": "function_call_output", "call_id": "search", "output": json.dumps(result)}
+        self.assertEqual(json.loads(turn.snapshot()(item)["output"])["posts"], posts)
+        self.assertIs(XTurnContent().snapshot()(item), item)
+
     def test_rolling_admits_expanded_bytes_from_the_active_turn_only(self):
         expand = XTurnContent()
         post = {"id": "42", "text": "private fixture word " * 230}

@@ -93,6 +93,25 @@ class XBrowserTests(unittest.TestCase):
         self.assertEqual(continued["end_time"], search["window_utc"]["requested_end_exclusive"])
         self.assertEqual(self.fetch.call_count, 4)
 
+    def test_recent_search_distinguishes_repost_and_original_publication_times(self):
+        reshare = post("202", "12", "Redistributed text")
+        reshare["referenced_tweets"] = [{"type": "retweeted", "id": "101"}]
+        reshare["created_at"] = "2026-12-01T16:02:44-06:00"
+        original = post("101", "11", "Original text")
+        original["created_at"] = "2026-12-01T13:11:00-06:00"
+        self.fetch.side_effect = [{"data": [reshare]}, {"data": original}]
+        search = self.call("x_search_recent", {"query": "news"})
+        hit = search["posts"][0]
+        self.assertEqual((hit["id"], hit["created_at"], hit["reposted_post_id"]),
+                         ("202", "2026-12-01T22:02:44Z", "101"))
+        self.fetch.assert_called_once()
+        self.assertIn("reposted_post_id", search["post_time_basis"])
+        self.assertIn("created_at", self.fetch.call_args.args[2]["tweet.fields"].split(","))
+        result = self.call("x_read_post", {"post": hit["reposted_post_id"]})["posts"][0]
+        self.assertEqual((result["id"], result["created_at"], result["reposted_post_id"]),
+                         ("101", "2026-12-01T19:11:00Z", None))
+        self.assertEqual(self.fetch.call_count, 2)
+
     def test_recent_pages_pin_cutoff_and_leave_the_full_rolling_retention_window_to_x(self):
         self.fetch.return_value = {"meta": {"result_count": 0, "next_token": "next"}}
         initial = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)

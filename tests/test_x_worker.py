@@ -65,7 +65,8 @@ class XWorker(unittest.TestCase):
         photo_url = "https://pbs.twimg.com/media/south_dome.jpg"
         pixels = base64.b64encode(png()).decode("ascii")
         photo = parse_image({"mime_type": "image/png", "data": pixels})
-        fixture = {"data": {"id": post_id, "author_id": "2323", "text": body_text,
+        posted_at = "2026-04-12T04:05:06Z"
+        fixture = {"data": {"id": post_id, "author_id": "2323", "text": body_text, "created_at": posted_at,
                             "attachments": {"media_keys": ["3_99"]}},
                    "includes": {"users": [{"id": "2323", "username": "dome_fixture"}],
                                 "media": [{"type": "photo", "media_key": "3_99", "url": photo_url}]}}
@@ -169,6 +170,7 @@ class XWorker(unittest.TestCase):
         self.assertEqual(fetch.call_args.args[2]["expansions"], "author_id,attachments.media_keys")
         self.assertEqual(results[0]["receipt"]["estimated_usd"], "0.015")
         self.assertEqual(tool_output(outgoing[1], "call_1")["posts"][0]["text"], body_text)
+        self.assertEqual(tool_output(outgoing[1], "call_1")["posts"][0]["created_at"], posted_at)
         fetch_photo.assert_called_once_with(photo_url)
         self.assertIn("data:image/png;base64," + pixels, json.dumps(outgoing[3]))
         self.assertEqual(tool_output(outgoing[4], "call_1"), results[0])
@@ -180,6 +182,6 @@ class XWorker(unittest.TestCase):
         with closing(sqlite3.connect(self.state / DATABASE)) as db:
             receipt, = db.execute("SELECT result FROM actions WHERE thread=? AND call_id='call_1'", (THREAD,)).fetchone()
         self.assertEqual(json.loads(receipt), results[0])
-        self.assertEqual(results[0]["posts"], [{"id": post_id, "url": url}])
+        self.assertEqual(results[0]["posts"], [{"id": post_id, "url": url, "created_at": posted_at}])
         self.assertEqual(results[0]["post_content"], "references_only")
         self.assertNotIn(body_text, receipt)

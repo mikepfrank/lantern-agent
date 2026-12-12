@@ -28,13 +28,13 @@ def _tool(name, description, properties, required):
 
 
 X_TOOLS = (
-    _tool("x_read_post", "Read one public X post. To go up, read a returned reply_parent_id, "
-          "quoted_post_id, or conversation_root_id in a separate call. Returned links show their "
+    _tool("x_read_post", "Read one public X post. To go up, read its reply_parent_id, quoted_post_id, "
+          "reposted_post_id, or conversation_root_id. Each post has its own publication time. Returned links show their "
           "expanded destinations. Open attached photos with x_view_image. " + NOTICE,
           {"post": _POST}, ["post"]),
     _tool("x_search_recent", "Search public posts published in the last seven days. The query goes to X. "
           "Use keywords, hashtags or an author filter such as from:username. Each call reads up to ten posts. "
-          "To continue, repeat the query with its next_cursor. " + NOTICE,
+          "To date an announcement, open the original source post. To continue, repeat the query with its next_cursor. " + NOTICE,
           {"query": {"type": "string", "minLength": 1, "maxLength": 512}, "cursor": _CURSOR}, ["query"]),
     _tool("x_related_posts", "Read one page of direct replies to a post (last seven days) or public posts "
           "quoting it (X quote listing). Open any result by ID, or use it to start another branch. "

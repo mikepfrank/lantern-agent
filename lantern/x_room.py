@@ -47,7 +47,7 @@ class XPhotoPart(dict):
 
 
 class XTurnContent:
-    """Codex and tool receipts keep stable IDs. Post content lives in this turn's memory."""
+    """Receipts keep source references and posting times. Post bodies live in turn memory."""
 
     def __init__(self):
         self.pages = {}
@@ -58,7 +58,15 @@ class XTurnContent:
         posts = result.get("posts")
         if not posts:
             return result
-        refs = [{"id": post["id"], "url": f"https://x.com/i/web/status/{post['id']}"} for post in posts]
+        refs = []
+        for post in posts:
+            ref = {"id": post["id"], "url": f"https://x.com/i/web/status/{post['id']}"}
+            # format_x_page validates these fields. This time belongs to this
+            # post ID, even when it points to an older original.
+            for field in ("created_at", "reposted_post_id", "quoted_post_id"):
+                if post.get(field) is not None:
+                    ref[field] = post[field]
+            refs.append(ref)
         # Each API page already has a bounded text budget. Keep only the last
         # eight in RAM. This also bounds their contribution to subsequent queries.
         with self.lock:
