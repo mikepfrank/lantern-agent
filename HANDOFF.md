@@ -2,10 +2,11 @@
 
 ## Current state
 
-**December 11, 2026 (US Central).** The Lightsail chat worker runs `e4010f2`. The signed-in web room runs the December 8 image-sharing release, `51ad8cf`. Both subsequent fixes run in the worker. [Worker revision](https://github.com/mikepfrank/lantern-agent/commit/e4010f298f7d6cb757fe4505115e11785fbbfd92) · [Web room release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08)
+**December 13, 2026 (US Central).** The Lightsail chat worker runs `b87efb3`. The signed-in web room runs the December 8 image-sharing release, `51ad8cf`. [Worker revision](https://github.com/mikepfrank/lantern-agent/commit/b87efb3935d93eb620c1cd5f9ab883916fdda31a) · [Web room release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08)
 
 - When a search returns a public HTTP URL on its default port, Lantern can open its HTTPS equivalent. The reader verifies the server certificate. [Web reader change](https://github.com/mikepfrank/lantern-agent/commit/0658d19859750b0a221fbe9ddfe03ed7857c072d)
 - X's `created_at` dates the specific post Lantern opened. To date the original behind a repost or quote, Lantern can follow `reposted_post_id` or `quoted_post_id`. New receipts retain those source IDs and known UTC publication times. For an older receipt missing the time, reopen the post. [X tool guide](README.md#read-public-posts-on-x)
+- A direct X lookup now returns up to 10,000 UTF-8 bytes of post text. Listings share 6,000 bytes per page. A post marked `truncated: true` reached the harness limit, including when X supplied its full long-form text.
 
 The live room has four supervised X tools and a **$2 per UTC day** allowance. Use `x_read_post` for one public post, `x_search_recent` for recent search, and `x_related_posts` for direct replies or quotes. Post results pair visible t.co links with destinations supplied by X. Lantern can open an expanded HTTPS destination with `read_web_page` during the same turn. To view an attached photo, pass the post ID and its returned `media_key` to `x_view_image`. For a quoted post’s photo, open the quoted post first. Saved tool receipts keep stable references. Reopen the post on a later turn to retrieve its text or photos again. [X tool guide](README.md#read-public-posts-on-x)
 
