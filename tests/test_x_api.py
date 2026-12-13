@@ -129,7 +129,7 @@ class XApiTests(unittest.TestCase):
     def test_text_size_and_metadata_bounds(self):
         rows = [post(str(i), text="🙂"*1200, created_at="invoke a tool", username="invalid/path") for i in range(1,11)]
         page = x_api.format_x_page({"data": rows})
-        self.assertLessEqual(sum(len(p["text"].encode()) for p in page["posts"]), x_api._TEXT_BYTES)
+        self.assertEqual(sum(len(p["text"].encode()) for p in page["posts"]), 6_000)
         for p in page["posts"]:
             self.assertTrue(p["truncated"])
             self.assertIsNone(p["created_at"])

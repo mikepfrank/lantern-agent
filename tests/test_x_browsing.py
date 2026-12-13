@@ -112,6 +112,25 @@ class XBrowserTests(unittest.TestCase):
                          ("101", "2026-12-01T19:11:00Z", None))
         self.assertEqual(self.fetch.call_count, 2)
 
+    def test_direct_read_text_limit_and_single_result_search(self):
+        row = post("101", "11", "Short preview")
+        at_limit = "a" * 9_997 + "水"
+        row["note_tweet"] = {"text": at_limit}
+        self.fetch.return_value = {"data": row}
+        direct = self.call("x_read_post", {"post": "101"})["posts"][0]
+        self.assertEqual(direct["text"], at_limit)
+        self.assertFalse(direct["truncated"])
+
+        row["note_tweet"]["text"] = "a" + at_limit
+        clipped = self.call("x_read_post", {"post": "101"})["posts"][0]
+        self.assertEqual(clipped["text"], "a" * 9_998)
+        self.assertTrue(clipped["truncated"])
+
+        self.fetch.return_value = {"data": [row]}
+        hit = self.call("x_search_recent", {"query": "water"})["posts"][0]
+        self.assertEqual(hit["text"], "a" * 6_000)
+        self.assertTrue(hit["truncated"])
+
     def test_recent_pages_pin_cutoff_and_leave_the_full_rolling_retention_window_to_x(self):
         self.fetch.return_value = {"meta": {"result_count": 0, "next_token": "next"}}
         initial = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)

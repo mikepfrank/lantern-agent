@@ -28,7 +28,8 @@ def _tool(name, description, properties, required):
 
 
 X_TOOLS = (
-    _tool("x_read_post", "Read one public X post. To go up, read its reply_parent_id, quoted_post_id, "
+    _tool("x_read_post", "Read up to 10,000 UTF-8 bytes of text from one public X post. "
+          "truncated=true means the harness clipped the text. To go up, read its reply_parent_id, quoted_post_id, "
           "reposted_post_id, or conversation_root_id. Each post has its own publication time. Returned links show their "
           "expanded destinations. Open attached photos with x_view_image. " + NOTICE,
           {"post": _POST}, ["post"]),
