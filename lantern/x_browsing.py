@@ -1,10 +1,10 @@
-"""Supervised, one-request-at-a-time browsing of public posts on X."""
+"""Supervised, one-page-at-a-time browsing of public posts on X."""
 
 from datetime import datetime, timedelta, timezone
 import re
 import sqlite3
 
-from .x_api import MEDIA_KEY, XApiError, fetch_x, format_x_page
+from .x_api import MEDIA_KEY, XApiError, fetch_x, format_x_page, public_user_id, valid_username
 from .x_budget import XBudget, XBudgetError
 from .x_photo_fetch import XPhotoError, fetch_x_photo
 
@@ -19,6 +19,7 @@ _STATUS_URL = re.compile(
 _POST = {"type": "string", "minLength": 1, "maxLength": 2048,
          "description": "Public X post ID as a decimal string, or its x.com/twitter.com HTTPS status URL."}
 _CURSOR = {"type": "string", "description": "Optional next_cursor from the preceding page of this exact request."}
+_TIMELINE_OPTIONS = {"include_replies": "replies", "include_reposts": "retweets"}
 
 
 def _tool(name, description, properties, required):
@@ -37,6 +38,14 @@ X_TOOLS = (
           "Use keywords, hashtags or an author filter such as from:username. Each call reads up to ten posts. "
           "To date an announcement, open the original source post. To continue, repeat the query with its next_cursor. " + NOTICE,
           {"query": {"type": "string", "minLength": 1, "maxLength": 512}, "cursor": _CURSOR}, ["query"]),
+    _tool("x_user_posts", "Browse one public account, newest first, up to ten posts per page. "
+          "Defaults to top-level posts including quotes. For older posts, repeat the username and filters "
+          "with next_cursor as cursor. A page may be empty and still have a cursor. " + NOTICE,
+          {"username": {"type": "string", "description": "X handle, with or without @.",
+                        "pattern": "^@?[a-zA-Z0-9_]{1,15}$"},
+           "include_replies": {"type": "boolean", "description": "Include replies. Defaults to false."},
+           "include_reposts": {"type": "boolean", "description": "Include ordinary reposts. Defaults to false."},
+           "cursor": _CURSOR}, ["username"]),
     _tool("x_related_posts", "Read one page of direct replies to a post (last seven days) or public posts "
           "quoting it (X quote listing). Open any result by ID, or use it to start another branch. "
           "For another page repeat post and relation with next_cursor. " + NOTICE,
@@ -73,6 +82,14 @@ def _selection(name, args):
         if fields != {"post"}:
             raise _ArgumentsError("x_read_post requires just post.")
         return "lookup", _post_id(args["post"]), ""
+    if name == "x_user_posts":
+        username = args.get("username")
+        if not isinstance(username, str) or not valid_username(username.removeprefix("@")):
+            raise _ArgumentsError("Supply an X username of 1 to 15 letters, digits or underscores, optionally with @.")
+        if fields - {"username", "cursor"} - _TIMELINE_OPTIONS.keys() or any(
+                not isinstance(args.get(option, False), bool) for option in _TIMELINE_OPTIONS):
+            raise _ArgumentsError("Only include_replies and include_reposts (true or false) and cursor are optional.")
+        return "timeline", "", username.removeprefix("@").lower()
     if name == "x_related_posts":
         if fields - {"cursor"} != {"post", "relation"} or args.get("relation") not in ("replies", "quotes"):
             raise _ArgumentsError("Supply post and relation (replies or quotes), with an optional cursor.")
@@ -96,7 +113,7 @@ def _recent_window(stored):
     return (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"), end
 
 
-def _request(relation, anchor, query, page_token, end):
+def _request(relation, anchor, query, page_token, end, exclude=""):
     # Request IDs of related posts. Fetch their text only on a subsequent reviewed lookup.
     params = {"tweet.fields": "author_id,created_at,conversation_id,referenced_tweets,note_tweet,entities,attachments,withheld,scopes",
               "expansions": "author_id,attachments.media_keys", "user.fields": "username,protected,withheld",
@@ -104,10 +121,14 @@ def _request(relation, anchor, query, page_token, end):
     if relation == "lookup":
         return f"/2/tweets/{anchor}", params
     params["max_results"] = PAGE
-    if relation == "quotes":
-        params["exclude"] = "retweets"
+    if relation in ("quotes", "timeline"):
+        if exclude:
+            params["exclude"] = exclude
         if page_token:
             params["pagination_token"] = page_token
+        if relation == "timeline":
+            return f"/2/users/{anchor}/tweets", params
+        params["exclude"] = "retweets"
         return f"/2/tweets/{anchor}/quote_tweets", params
     params.update(query=query, end_time=end)
     if page_token:
@@ -140,7 +161,18 @@ _COVERAGE = {
     "search": "Matching public posts published in the last seven days.",
     "replies": "Direct public replies published in the last seven days, regardless of the parent post's age.",
     "quotes": "Public posts returned by X's quote listing for this post. Historical coverage may be incomplete.",
+    "timeline": "Public account timeline, newest first. X limits how far back it can go. "
+                "Filters can leave short or empty pages. Continue while next_cursor is present.",
 }
+
+
+def _matches(post, relation, anchor, arguments):
+    if relation == "timeline":
+        return (post["author_id"] == anchor
+                and (arguments.get("include_replies") or not post["reply_parent_id"])
+                and (arguments.get("include_reposts") or not post["reposted_post_id"]))
+    key = {"lookup": "id", "replies": "reply_parent_id", "quotes": "quoted_post_id"}.get(relation)
+    return key is None or post.get(key) == anchor
 
 
 def get_x_photo(post, key, turn):
@@ -177,30 +209,46 @@ def x_browse(name, arguments, *, state, thread, token, daily_limit):
         budget = XBudget(state, daily_limit)
         page_token = ""
         stored = None
+        exclude = ""
+        cursor_query = query
+        if relation == "timeline":
+            exclude = ",".join(kind for option, kind in _TIMELINE_OPTIONS.items() if not arguments.get(option))
+            cursor_query = f"{query}:{exclude}"
         if "cursor" in arguments:
             stored = budget.resolve_cursor(thread, arguments["cursor"])
-            if (stored["relation"], stored["anchor"], stored["query"]) != (relation, anchor, query):
-                raise _ArgumentsError("Use this cursor with its original query, post and relationship.")
+            if relation == "timeline":
+                # A continuation stays with the resolved account even if a handle changes hands.
+                anchor = stored["anchor"]
+            if (stored["relation"], stored["anchor"], stored["query"]) != (relation, anchor, cursor_query):
+                raise _ArgumentsError("Repeat the original X request and filters with this cursor.")
             page_token = stored["next_token"]
         estimated_start, end = _recent_window(stored) if relation in ("search", "replies") else ("", "")
-        path, params = _request(relation, anchor, query, page_token, end)
         limit = 1 if relation == "lookup" else PAGE
-        ticket = budget.reserve(limit)
+        lookup_user = relation == "timeline" and stored is None
+        ticket = budget.reserve(limit, lookup_user=lookup_user)
+        lookup_count = 0
         try:
+            if lookup_user:
+                account = fetch_x(token, f"/2/users/by/username/{query}", {"user.fields": "username,protected,withheld"})
+                if account.get("data") is None and account.get("errors"):
+                    raise XApiError("account_unavailable", 404)
+                lookup_count = 1
+                anchor = public_user_id(account.get("data"), query)
+            path, params = _request(relation, anchor, query, page_token, end, exclude)
             payload = fetch_x(token, path, params)
             posts, users = _resource_counts(payload)
             page = format_x_page(payload, single=relation == "lookup")
         except XApiError as exc:
             # X bills reads by returned resource. Other failures can conceal a successful response.
-            receipt = (budget.settle(ticket, 0, 0) if exc.status in (400, 401, 402, 403, 404, 429)
+            receipt = (budget.settle(ticket, 0, lookup_count)
+                       if exc.status in (400, 401, 402, 403, 404, 410, 429) or exc.code == "restricted_account"
                        else budget.hold(ticket))
             return {"error": str(exc), "code": exc.code, "receipt": receipt}
         except (TypeError, ValueError):
             return {"error": "X returned an unreadable response. Its charge could not be established.",
                     "receipt": budget.hold(ticket)}
-        receipt = budget.settle(ticket, posts, users)
-        key = {"lookup": "id", "replies": "reply_parent_id", "quotes": "quoted_post_id"}.get(relation)
-        matches = [p for p in page["posts"] if key is None or p.get(key) == anchor]
+        receipt = budget.settle(ticket, posts, users + lookup_count)
+        matches = [p for p in page["posts"] if _matches(p, relation, anchor, arguments)]
         if len(matches) != len(page["posts"]) or len(matches) > limit:
             page["partial"] = True
             page["warnings"].append("Some returned posts could not be matched to this request or exceeded the page size.")
@@ -214,7 +262,7 @@ def x_browse(name, arguments, *, state, thread, token, daily_limit):
         following = meta.get("next_token") if isinstance(meta, dict) else None
         if following and relation != "lookup":
             try:
-                page["next_cursor"] = budget.save_cursor(thread, query=query, relation=relation,
+                page["next_cursor"] = budget.save_cursor(thread, query=cursor_query, relation=relation,
                                                          anchor=anchor, next_token=following, end_time=end)
             except (OSError, sqlite3.Error, XBudgetError):
                 page["partial"] = True

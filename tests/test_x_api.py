@@ -41,12 +41,21 @@ class XApiTests(unittest.TestCase):
     def test_rejects_paths_and_invalid_credentials_before_connection(self):
         with patch.object(x_api.http.client, "HTTPSConnection") as connection:
             for path in ("https://other.example/2/tweets/1", "//other.example/2/tweets/1", "/2/tweets",
-                         "/2/users/me", "/2/tweets/../users", "/2/tweets/1?query=anything"):
+                         "/2/users/me", "/2/tweets/../users", "/2/tweets/1?query=anything",
+                         "/2/users/by/username/abc/tweets", "/2/users/by/username/abc?foo=bar",
+                         "/2/users/me/tweets", "/2/users/12/following", "/2/users/12/timelines/reverse_chronological"):
                 with self.subTest(path=path), self.assertRaises(x_api.XApiError):
                     x_api._get("fixture", path, {})
             with self.assertRaises(x_api.XApiError):
                 x_api._get("fixture\r\nsecret", "/2/tweets/1", {})
             connection.assert_not_called()
+
+    def test_public_timeline_paths_use_the_fixed_x_host(self):
+        for path in ("/2/users/by/username/sky_writer", "/2/users/123/tweets"):
+            cls, connection = self.connected()
+            x_api._get("fixture", path, {"test": "123"})
+            self.assertEqual(cls.call_args.args, ("api.x.com",))
+            self.assertEqual(connection.request.call_args.args[:2], ("GET", path + "?test=123"))
 
     def test_redirects_and_api_errors_do_not_replay_or_echo_remote_body(self):
         for status, code in [(301, "redirect"), (401, "unauthorized"), (402, "credits"), (403, "forbidden"),

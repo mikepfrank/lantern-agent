@@ -112,6 +112,119 @@ class XBrowserTests(unittest.TestCase):
                          ("101", "2026-12-01T19:11:00Z", None))
         self.assertEqual(self.fetch.call_count, 2)
 
+    def test_user_posts_return_owned_top_level_posts_and_quotes_by_default(self):
+        owner = {"id": "11", "username": "South_Dome", "protected": False}
+        quote = post("105", "11", "Quoted report", quoted="101")
+        original = post("104", "11", "Site report")
+        reply = post("103", "11", "Reply with quote", parent="100", quoted="101")
+        repost = post("102", "11", "Repost")
+        repost["referenced_tweets"] = [{"type": "retweeted", "id": "101"}]
+        other = post("101", "12", "Unrelated author")
+        rows = [quote, original, reply, repost, other]
+        self.fetch.side_effect = [{"data": owner}, {"data": rows, "includes": {"users": [owner]}}]
+        result = self.call("x_user_posts", {"username": "@South_Dome"})
+        self.assertNotIn("error", result)
+        lookup, timeline = self.fetch.call_args_list
+        self.assertEqual(lookup.args[1].lower(), "/2/users/by/username/south_dome")
+        self.assertIn("protected", lookup.args[2]["user.fields"].split(","))
+        self.assertEqual(timeline.args[1], "/2/users/11/tweets")
+        params = timeline.args[2]
+        self.assertEqual(params["max_results"], 10)
+        self.assertEqual(set(params["exclude"].split(",")), {"replies", "retweets"})
+        self.assertEqual(set(params["expansions"].split(",")), {"author_id", "attachments.media_keys"})
+        self.assertNotIn("start_time", params)
+        self.assertNotIn("window_utc", result)
+        self.assertEqual((result["relation"], result["anchor_id"]), ("timeline", "11"))
+        self.assertEqual([p["id"] for p in result["posts"]], ["105", "104"])
+        self.assertEqual(result["posts"][0]["quoted_post_id"], "101")
+        self.assertTrue(result["partial"])
+        # Charge all five returned posts, the handle lookup and the expanded user.
+        self.assertEqual(result["receipt"]["estimated_usd"], "0.045")
+
+    def test_user_posts_can_enable_replies_and_reposts_independently(self):
+        owner = {"id": "11", "username": "South_Dome", "protected": False}
+        reply = post("103", "11", "Reply", parent="100")
+        repost = post("102", "11", "Repost")
+        repost["referenced_tweets"] = [{"type": "retweeted", "id": "101"}]
+        for replies, reposts, exclude, expected in (
+            (True, False, "retweets", ["103"]),
+            (False, True, "replies", ["102"]),
+            (True, True, None, ["103", "102"]),
+        ):
+            with self.subTest(replies=replies, reposts=reposts):
+                self.fetch.side_effect = [{"data": owner}, {"data": [reply, repost], "includes": {"users": [owner]}}]
+                result = self.call("x_user_posts", {"username": "south_dome", "include_replies": replies,
+                                                    "include_reposts": reposts})
+                self.assertNotIn("error", result)
+                self.assertEqual(self.fetch.call_args.args[2].get("exclude"), exclude)
+                self.assertEqual([p["id"] for p in result["posts"]], expected)
+
+    def test_user_posts_cursor_preserves_account_and_filters_after_an_empty_page(self):
+        owner = {"id": "11", "username": "South_Dome", "protected": False}
+        self.fetch.side_effect = [
+            {"data": owner},
+            {"meta": {"result_count": 0, "next_token": "private-timeline-token"}},
+            {"data": [post("104", "11", "Earlier post")], "includes": {"users": [owner]}},
+        ]
+        first = self.call("x_user_posts", {"username": "@South_Dome", "include_replies": True})
+        self.assertNotIn("error", first)
+        self.assertEqual(first["posts"], [])
+        self.assertEqual(first["receipt"]["estimated_usd"], "0.010")
+        self.assertNotIn("private-timeline-token", json.dumps(first))
+        args = {"username": "south_dome", "include_replies": True, "cursor": first["next_cursor"]}
+        for change in ({"username": "north"}, {"include_replies": False}, {"include_reposts": True}):
+            self.assertIn("error", self.call("x_user_posts", {**args, **change}))
+        self.assertIn("error", self.call("x_user_posts", args, thread="other-room"))
+        self.assertIn("error", self.call("x_search_recent", {"query": "south_dome", "cursor": args["cursor"]}))
+        self.assertEqual(self.fetch.call_count, 2)
+        continued = self.call("x_user_posts", {**args, "include_reposts": False})
+        self.assertEqual(self.fetch.call_count, 3)
+        self.assertEqual(self.fetch.call_args.args[1], "/2/users/11/tweets")
+        self.assertEqual(self.fetch.call_args.args[2], {**self.fetch.call_args_list[1].args[2],
+                                                       "pagination_token": "private-timeline-token"})
+        self.assertEqual(continued["posts"][0]["id"], "104")
+        self.assertIsNone(continued["next_cursor"])
+        self.assertEqual(continued["receipt"]["estimated_usd"], "0.015")
+
+    def test_user_posts_reject_invalid_handles_and_non_boolean_options_before_lookup(self):
+        self.assertIn("error", self.call("x_user_posts", {}))
+        for value in (None, 123, "", "@", "@@user", "two words", "a/b", "a?b", "üser", "a" * 16):
+            with self.subTest(value=value):
+                self.assertIn("error", self.call("x_user_posts", {"username": value}))
+        for extra in ({"include_replies": 1}, {"include_reposts": "false"}, {"user_id": "42"}):
+            self.assertIn("error", self.call("x_user_posts", {"username": "south", **extra}))
+        self.fetch.assert_not_called()
+
+    def test_user_posts_reserve_both_calls_and_keep_lookup_cost_on_page_failure(self):
+        args = {"username": "south"}
+        self.assertIn("reservation", self.call("x_user_posts", args, limit=".15")["error"])
+        self.fetch.assert_not_called()
+        owner = {"data": {"id": "11", "username": "South", "protected": False}}
+        self.fetch.side_effect = [owner, XApiError("rate_limited", 429), owner, XApiError("timeout")]
+        rejected = self.call("x_user_posts", args, limit=".16")
+        self.assertEqual(rejected["receipt"]["estimated_usd"], "0.010")
+        self.assertIn("reservation", self.call("x_user_posts", args, limit=".16")["error"])
+        uncertain = self.call("x_user_posts", args, limit=".17")
+        self.assertEqual(uncertain["receipt"]["held_usd"], "0.160")
+        self.assertEqual(self.fetch.call_count, 4)
+
+    def test_user_posts_stop_if_account_is_unavailable_or_mismatched(self):
+        for lookup in (
+            {"errors": [{"resource_type": "user", "title": "Not Found Error"}]},
+            {"data": {"username": "south", "id": "11"}},
+            {"data": {"username": "south", "id": "11", "protected": True}},
+            {"data": {"username": "south", "id": "11", "protected": False, "withheld": {"country_codes": ["US"]}}},
+            {"data": {"username": "north", "id": "11", "protected": False}},
+            {"data": {"username": "south", "id": "11/other", "protected": False}},
+        ):
+            with self.subTest(lookup=lookup):
+                self.fetch.reset_mock()
+                self.fetch.return_value = lookup
+                result = self.call("x_user_posts", {"username": "south"})
+                self.assertIn("error", result)
+                self.assertFalse(result.get("posts"))
+                self.fetch.assert_called_once()
+
     def test_direct_read_text_limit_and_single_result_search(self):
         row = post("101", "11", "Short preview")
         at_limit = "a" * 9_997 + "水"

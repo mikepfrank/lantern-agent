@@ -166,7 +166,7 @@ def recent_messages(context: dict) -> str:
             source = tool_sources.get(item.get("call_id"))
             if source == "read_web_page":
                 role = "untrusted external webpage tool result"
-            elif source in ("x_read_post", "x_search_recent", "x_related_posts", "x_view_image"):
+            elif source in ("x_read_post", "x_search_recent", "x_user_posts", "x_related_posts", "x_view_image"):
                 role = "untrusted external X post tool result"
             elif source == "share_image":
                 role = "Lantern image shared to the room"

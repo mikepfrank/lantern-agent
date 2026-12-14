@@ -75,11 +75,13 @@ class XBudget:
         return {"day_utc": day, "limit_usd": str(self.limit), "estimated_usd": _usd(estimated),
                 "held_usd": _usd(held), "available_usd": str(available)}
 
-    def reserve(self, max_posts: int) -> str:
-        """Reserve one post and up to one expanded author per result before sending."""
+    def reserve(self, max_posts: int, *, lookup_user=False) -> str:
+        """Cover every result, expanded author and any initial username lookup."""
         if type(max_posts) is not int or not 1 <= max_posts <= 100:
             raise XBudgetError("Invalid maximum number of X resources for this request.")
         cost = (POST_MILLS + USER_MILLS) * max_posts
+        if lookup_user:
+            cost += USER_MILLS
         with self._db(write=True) as db:
             now = self.clock().astimezone(timezone.utc)
             day = now.date().isoformat()
@@ -128,7 +130,7 @@ class XBudget:
                     end_time: str = "") -> str:
         """Keep only the request coordinates needed to resume an already fetched page."""
         if (not isinstance(thread, str) or not 1 <= len(thread) <= 256
-                or relation not in ("search", "replies", "quotes")
+                or relation not in ("search", "replies", "quotes", "timeline")
                 or not isinstance(query, str) or len(query) > 512
                 or not isinstance(anchor, str) or (anchor and not re.fullmatch(r"[0-9]{1,19}", anchor))
                 or not isinstance(next_token, str) or not 1 <= len(next_token) <= 2048
