@@ -1,6 +1,7 @@
 *
 !Dockerfile
 !render_pdf.py
+!verify_extracts.py
 !render_image.py
 !receive_import.py
 !receive_clone.py

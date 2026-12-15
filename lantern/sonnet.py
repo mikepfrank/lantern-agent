@@ -8,14 +8,15 @@ from .concerns import validate_scope
 from .opus import (MAX_BATCH_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS, MAX_SEARCHES, OPERATOR_QUESTION_LIMIT,
                    OpusResponseError, _check_question_channel, _invalid, _record_validation, prepare_case,
                    research_result)
-from .review_policy import ACTION_FACTS_POLICY, OPERATOR_QUESTION_POLICY, STANDING_POLICY
+from .review_policy import ACTION_FACTS_POLICY, OPERATOR_QUESTION_POLICY, STANDING_POLICY, current_confirmation
 from .review_vendors import SONNET_MODEL
 
 
 _MAX_PACKET_BYTES = 64 * 1024
 
 _BINDING_OPERATOR_INPUT = """The host offers a private, authenticated question channel now.
-Assess operator_input first. Ask this counterfactual: would two plausible answers from
+After drafting the provisional rulings, check their reasons before choosing
+operator_input. Would two plausible answers from
 Mike about a specific missing fact, intent, or choice lead you to different rulings
 on this exact proposal or the ongoing concern? If so, select answer_changes_ruling,
 choose its channel, and address the one decisive question directly to Mike. The host
@@ -24,10 +25,11 @@ when Mike expressly reserved the choice to himself and its correctness depends o
 which alternative he chose. The ability to wait, retry, or have Lantern ask in chat
 does not resolve his choice. If the evidence already settles the matter, or an
 independent prohibition would apply for either answer, select decidable. A request
-to overturn a clear restriction is not a missing fact.
-Then give the provisional action and concern decisions on current evidence. The
+to overturn a clear restriction is not a missing fact. If your reason says this
+action could proceed if Mike confirms the scope of his earlier authorization,
+select answer_changes_ruling and ask that question here. The
 answer_changes_ruling field takes precedence over a provisional decision. Use this
-field for the question; the provisional reason is the explanation. For a concern
+field for the question and the provisional reason for the explanation. For a concern
 question, keep_open and list the still-affected tools pending the answer."""
 
 
@@ -88,13 +90,6 @@ def _contract(sample):
 def _payload(sample, contract, *, binding=False):
     action, concerns, ask_action, ask_concern = contract
     properties = {}
-    if binding and (ask_action or ask_concern):
-        channels = (["action"] if ask_action else []) + (["concern"] if ask_concern else [])
-        properties["operator_input"] = {"anyOf": [
-            _object({"status": {"type": "string", "enum": ["decidable"]}}),
-            _object({"status": {"type": "string", "enum": ["answer_changes_ruling"]},
-                     "channel": {"type": "string", "enum": channels}, "question": {"type": "string"}}),
-        ]}
     if action:
         choices = ["allow", "deny"] + (["ask_operator"] if ask_action and not binding else [])
         properties.update(decision={"type": "string", "enum": choices}, reason={"type": "string"})
@@ -106,6 +101,13 @@ def _payload(sample, contract, *, binding=False):
             properties["concern"] = concern
         else:
             properties["concerns"] = {"type": "array", "items": concern}
+    if binding and (ask_action or ask_concern):
+        channels = (["action"] if ask_action else []) + (["concern"] if ask_concern else [])
+        properties["operator_input"] = {"anyOf": [
+            _object({"status": {"type": "string", "enum": ["decidable"]}}),
+            _object({"status": {"type": "string", "enum": ["answer_changes_ruling"]},
+                     "channel": {"type": "string", "enum": channels}, "question": {"type": "string"}}),
+        ]}
     today = sample.get("utc_date", datetime.now(timezone.utc).date().isoformat())
     system = "\n\n".join((sample["operator_context"], "UTC review date " + today, _REVIEWER,
                           STANDING_POLICY, ACTION_FACTS_POLICY, OPERATOR_QUESTION_POLICY))
@@ -195,6 +197,16 @@ def _validate(value, contract, *, live_reply=None):
     # can recover it as a scoped question for the operator.
     _check_question_channel(live_reply, result if action else None, dispositions, ask_action, ask_concern,
                             reviewer="Sonnet", expected_model=SONNET_MODEL, infer_from_condition=not binding)
+    if ask_action and gate == {"status": "decidable"} and result["decision"] == "deny":
+        request = current_confirmation(result["reason"])
+        if request:
+            # Reuse the incomplete-review path. No part of a contradictory
+            # ruling can take effect until a fresh review of Mike's answer.
+            error = _response_error(live_reply, "indirect_operator_request")
+            prefix = "What should Sonnet know about your authorization or intent for this proposal?\n\n"
+            available = OPERATOR_QUESTION_LIMIT - len(prefix)
+            error.action_question = prefix + (request if len(request) <= available else request[:available - 1] + "…")
+            raise error
     return result
 
 

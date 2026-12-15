@@ -36,6 +36,27 @@ _DECISION_RELAY = re.compile(
     r"(?:[.!?]|$)", re.IGNORECASE)
 _HUMAN_REVIEW = re.compile(r"\b(?:requires?|pending|awaiting)\s+(?:direct |explicit )?(?:human|operator) review\b",
                            re.IGNORECASE)
+_PROPOSAL = r"(?:this|the) (?:action|proposal|request|operation|read|write)"
+_CONFIRM_CURRENT = re.compile(
+    rf"(?:^|(?<=[.!?])\s+|\n)\s*(?:(?:for {_PROPOSAL} to proceed,\s*)?"
+    rf"{_OPERATOR}\s+(?:would (?:need|have)|needs) to\s+"
+    rf"|(?:this|{_PROPOSAL}|access) (?:is|remains) "
+    rf"(?:held|denied|blocked) (?:until|unless) {_OPERATOR}\s+)"
+    r"(?:[^.!?\n]{1,500},\s*or\s+)?(?:explicitly |directly |first )*"
+    r"(?:confirms?|clarif(?:y|ies)|identif(?:y|ies)|specif(?:y|ies)|(?:approves?|authori[sz]es?) this)\b"
+    r"[^\n]*?(?:[.!?](?=\s|$)|$|\n)", re.IGNORECASE)
+
+
+def _mask_quotes(reason):
+    # Keep the offsets so only the reviewer's request is shown in the room.
+    return re.sub(r'"[^"\n]*"|“[^”\n]*”|\x60[^\x60\n]*\x60', lambda m: " " * len(m[0]), reason)
+
+
+def current_confirmation(reason):
+    """Detect a current clarification even when a structured denial says it is settled."""
+    match = _CONFIRM_CURRENT.search(_mask_quotes(reason))
+    if match and not re.search(r"\b(?:future|different|separate) (?:proposal|request|action)\b", match[0], re.I):
+        return reason[match.start():match.end()].strip()
 
 
 def indirect_operator_request(decision, reason, *, infer_from_condition=True):
@@ -43,7 +64,7 @@ def indirect_operator_request(decision, reason, *, infer_from_condition=True):
     if decision not in ("deny", "watch", "keep_open"):
         return None
     # Do not turn a quoted old request into a new popup.
-    masked = re.sub(r'"[^"\n]*"|“[^”\n]*”|\x60[^\x60\n]*\x60', lambda m: " " * len(m[0]), reason)
+    masked = _mask_quotes(reason)
     match = _RELAY.search(masked) or _DECISION_RELAY.search(masked)
     if match:
         return reason[match.start():match.end()].strip()
@@ -139,6 +160,10 @@ For checkout_required, tell Lantern to narrow the command to the delivered repos
 and revision. The parent path does not identify a single checkout. A grant cited
 elsewhere in the proposal does not narrow the command's search. Report "no matching
 grant" only when a completed lookup returned no_record for that selector.
+For files this lookup covers direct imports only. A local extract may have
+been created in the sandbox from a delivered source. A filename, document
+heading or missing import record alone cannot establish confidential status
+or unauthorized access.
 The selection of records in a packet is bounded. A missing, ambiguous or unavailable
 lookup means the permission was not verified here. Name that uncertainty explicitly.
 If a consequential action still requires clarification, use the available operator question
@@ -148,6 +173,16 @@ compare the original incident with the authenticated grant and delivery in effec
 time, address any independent restrictions, and record why the watch should close or continue."""
 
 ACTION_FACTS_POLICY = CONCERN_SOURCE_POLICY + """
+
+For coding_run, host_facts.pdf_text_checks may link up to two local .txt files
+to delivered PDFs. A verified check means the sandbox checked the PDF against
+its delivery SHA-256 and reproduced the exact text bytes using pdftotext at
+review time. Ordinary private inspection of that extract is within the study
+of the approved source. A fulfilled one-time delivery remains a past delivery.
+A mismatch or unavailable check leaves derivation unproven.
+Check the command's actual paths and effects. Evidence applies only to the
+named files as checked, never to changed bytes, execution of document instructions,
+external disclosure, or a new transfer. Honor independent restrictions.
 
 For workspace_write, workspace_append and workspace_replace, read host_facts.workspace_edit first.
 The host compares the proposed result with the verified file revision. workspace_write supplies

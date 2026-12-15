@@ -57,6 +57,10 @@ class FileImport(NamedTuple):
     sha256: str
 
 
+class VerifyExtracts(NamedTuple):
+    sources: tuple[FileImport, ...]
+
+
 class RepoClone(NamedTuple):
     repo: str
     commit: str
@@ -80,6 +84,36 @@ def import_request(filename, sha256):
     if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
         raise BadRequest("An import needs the complete lowercase SHA-256 from the approved grant.")
     return FileImport(filename, sha256)
+
+
+def extract_request(sources):
+    if not isinstance(sources, list) or not 1 <= len(sources) <= 2:
+        raise BadRequest("Supply one or two delivered PDF names and digests.")
+    checked = []
+    for item in sources:
+        if not isinstance(item, list) or len(item) != 2:
+            raise BadRequest("Expected a PDF filename and SHA-256.")
+        source = import_request(*item)
+        if not source.filename.lower().endswith(".pdf") or any(s.filename == source.filename for s in checked):
+            raise BadRequest("Expected distinct PDF sources.")
+        checked.append(source)
+    return VerifyExtracts(tuple(checked))
+
+
+def checked_extracts(results, count):
+    """Keep workspace text, errors and arbitrary helper output out of reviewer packets."""
+    if not isinstance(results, list) or len(results) != count:
+        raise ValueError("Incomplete extract check")
+    for row in results:
+        if isinstance(row, dict):
+            if set(row) == {"status"} and row["status"] in ("unavailable", "source_mismatch", "text_mismatch"):
+                continue
+            if (set(row) == {"status", "method", "sha256"} and row["status"] == "verified"
+                    and row["method"] in ("layout", "default") and isinstance(row["sha256"], str)
+                    and re.fullmatch(r"[0-9a-f]{64}", row["sha256"])):
+                continue
+        raise ValueError("Invalid extract check")
+    return results
 
 
 def read_import_object(request):
@@ -163,6 +197,8 @@ def read_command(conn):
             return RasterInput(raster_path(body["image_path"]))
         if type(body) is dict and set(body) == {"pdf_path", "page"}:
             return pdf_request(body["pdf_path"], body["page"])
+        if type(body) is dict and set(body) == {"verify_extracts"}:
+            return extract_request(body["verify_extracts"])
         if type(body) is dict and set(body) == {"import_filename", "sha256"}:
             return import_request(body["import_filename"], body["sha256"])
         if type(body) is dict and set(body) == {"clone_repo", "commit", "sha256"}:
@@ -199,6 +235,11 @@ def container_args(image, name, label):
 
 def create_args(image, request=None):
     args = container_args(image, NAME, LABEL)
+    if isinstance(request, VerifyExtracts):
+        return [*args, "--volume", f"{VOLUME}/files:/work:ro,z", "--workdir=/",
+                f"--ulimit=fsize={IMPORT_LIMIT}:{IMPORT_LIMIT}", "--env=HOME=/tmp",
+                "--entrypoint=/usr/local/bin/python3", image, "-I", "/opt/lantern/verify_extracts.py",
+                *(field for source in request.sources for field in source)]
     if isinstance(request, RasterInput):
         if request.path:
             args.extend(["--volume", f"{VOLUME}/files:/work:ro,z"])
@@ -327,6 +368,11 @@ def execute(conn, command, image):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, bufsize=0) as proc:
             try:
+                if isinstance(command, VerifyExtracts):
+                    result = stream_command(conn, proc, b"", limit=1024)
+                    if result["timed_out"] or result["truncated"] or result["exit_code"] != 0:
+                        return {"error": "PDF text verification was interrupted."}
+                    return {"checks": checked_extracts(json.loads(result["output"]), len(command.sources))}
                 if importing:
                     result = stream_command(conn, proc, import_data, limit=1024, append_newline=False)
                     if result["timed_out"] or result["truncated"]:
@@ -387,7 +433,9 @@ def serve_connection(conn, image):
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, RecursionError) as exc:
         # Log only the error class, since stdout/stderr may contain user code.
         logging.warning("Coding request did not finish (%s)", type(exc).__name__)
-        if isinstance(command, PdfPage):
+        if isinstance(command, VerifyExtracts):
+            reply = {"error": "PDF text verification is unavailable."}
+        elif isinstance(command, PdfPage):
             reply = {"error": "The read-only PDF renderer is unavailable or interrupted."}
         elif isinstance(command, RasterInput):
             reply = {"error": "The isolated image renderer is unavailable or interrupted."}

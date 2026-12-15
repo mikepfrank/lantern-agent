@@ -403,6 +403,7 @@ async def main(args):
         raise ValueError("GitHub tools require the coding workspace.")
     if coding_socket:
         from .coding_tools import CODING_TOOL, run_code
+        from .import_client import verify_extracts
     file_grants = (FileGrants(state) if private_chat and coding_socket
                    and os.environ.get("LANTERN_FILE_IMPORTS") == "1" else None)
     clone_grants = (CloneGrants(state) if private_chat and coding_socket
@@ -709,6 +710,7 @@ async def main(args):
                                 tool_names=[tool["name"] for tool in tools], batch_id=batch_id, operator_room=operator_room,
                                 draft_evidence=partial(draft_evidence, github_socket) if github_socket else None,
                                 import_evidence=file_grants.evidence if file_grants else None,
+                                extract_verifier=partial(verify_extracts, coding_socket) if file_grants else None,
                                 clone_evidence=clone_grants.evidence if clone_grants else None,
                                 reviewer=reviewer, workspace_root=files if independent else None)
 

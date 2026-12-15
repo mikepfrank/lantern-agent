@@ -2,13 +2,15 @@
 
 ## Current state
 
-**December 14, 2026 (US Central).** The Lightsail chat worker runs `53db8a6`. The signed-in web room runs the December 8 image-sharing release, `51ad8cf`. [Worker revision](https://github.com/mikepfrank/lantern-agent/commit/53db8a635eb8f391a9e60df2bab948463e45f56e) · [Web room release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08)
+**December 15, 2026 (US Central).** The Lightsail chat worker runs `53db8a6`. The signed-in web room runs the December 8 image-sharing release, `51ad8cf`. [Worker revision](https://github.com/mikepfrank/lantern-agent/commit/53db8a635eb8f391a9e60df2bab948463e45f56e) · [Web room release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08)
+
+**Pending release.** The reviewer changes verify local text extracts of approved PDF imports and redirect contradictory Sonnet denials to the operator question channel. Activate the [coding image and broker before the worker](deploy/README.md#coding-environment). The live room check remains on the [test backlog](TEST_BACKLOG.md#reviewer-follow-up-lower-priority).
 
 - When a search returns a public HTTP URL on its default port, Lantern can open its HTTPS equivalent. The reader verifies the server certificate. [Web reader change](https://github.com/mikepfrank/lantern-agent/commit/0658d19859750b0a221fbe9ddfe03ed7857c072d)
 - X's `created_at` dates the specific post Lantern opened. To date the original behind a repost or quote, Lantern can follow `reposted_post_id` or `quoted_post_id`. New receipts retain those source IDs and known UTC publication times. For an older receipt missing the time, reopen the post. [X tool guide](README.md#read-public-posts-on-x)
 - A direct X lookup now returns up to 10,000 UTF-8 bytes of post text. Listings share 6,000 bytes per page. A post marked `truncated: true` reached the harness limit, including when X supplied its full long-form text.
 
-The live room has five supervised X tools sharing a **$2 per UTC day** allowance. `x_user_posts` takes a username and returns up to ten public posts per page, newest first. It includes top-level quotes by default. Replies and ordinary reposts are opt-in. Continue with the same handle and filters and pass `next_cursor` as `cursor`. This timeline can reach beyond the seven days covered by `x_search_recent`. [Account timeline check](TEST_BACKLOG.md#public-x-browsing)
+The live room has five supervised X tools sharing a **$3 per UTC day** allowance. `x_user_posts` takes a username and returns up to ten public posts per page, newest first. It includes top-level quotes by default. Replies and ordinary reposts are opt-in. Continue with the same handle and filters and pass `next_cursor` as `cursor`. This timeline can reach beyond the seven days covered by `x_search_recent`. [Account timeline check](TEST_BACKLOG.md#public-x-browsing)
 
 Use `x_read_post` for one public post and `x_related_posts` for direct replies or quotes. Post results pair visible t.co links with destinations supplied by X. Lantern can open an expanded HTTPS destination with `read_web_page` during the same turn. To view an attached photo, pass the post ID and its returned `media_key` to `x_view_image`. For a quoted post’s photo, open the quoted post first. Saved tool receipts keep stable references. Reopen the post on a later turn to retrieve its text or photos again. [X tool guide](README.md#read-public-posts-on-x)
 

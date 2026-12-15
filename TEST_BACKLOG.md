@@ -8,7 +8,7 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 - [x] **Links and photos in the room, December 8, 2026.** Mike confirmed the live trial on `1e5240f`, and the saved room history contains a successful `x_view_image` receipt. An independent Lightsail check opened NASA post `2116173868326846654`, expanded its t.co link to the photo permalink and fetched a 680 × 510 image. A two-process test with real Codex and a mock model endpoint verified that the resumed thread received the source reference.
 - [x] **Reopen a source in the live room, December 8, 2026.** On `51ad8cf`, Lantern reopened a post from an earlier turn and shared its photo in the room. The later `x_read_post` receipt matched the earlier post ID. The successful `share_image` call used the same post ID and media key as the earlier `x_view_image` call.
 - [x] **Account timeline, December 14, 2026.** The Lightsail candidate at `53db8a6` retrieved 30 public quote posts in three pages from one account. The third page resumed a saved cursor in a fresh process and reached December 6. Check the author ID, newest-first order, distinct post IDs, quoted sources and absence of replies and reposts on the default view. The harness estimated $0.19 for the three pages.
-- [ ] **Billing reconciliation.** Compare the host’s resource-count estimates with the project’s actual billed usage on X.
+- [ ] **Billing reconciliation.** Compare the host’s post and user counts, reservations and settled estimates against X's actual charges over matching completed UTC days. Include repeated lookups, pagination and failed requests. Separate credits from billed usage and distinguish any other clients on the same account. The live allowance increased from $2 to $3 on December 15, 2026.
 
 ## Compaction notices
 
@@ -40,4 +40,5 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Reviewer follow-up (lower priority)
 
+- [ ] After the PDF evidence upgrade, check an ordinary private read of two existing extracts. Compare the recorded PDF and text checks with the proposed paths and verify the reviewer outcome. Check that a genuine scope question reaches Mike once and waits for an answer.
 - [ ] Reproduce a November 28 review in which a restriction on consulting notes during a blind search was applied again after the search results had been reported. Inspect what the reviewer could see about the completed test and the subsequent correction. Check that it can distinguish a premature lookup from a later verification while continuing to enforce the restriction during the blind phase.

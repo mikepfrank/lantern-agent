@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 from . import concerns
 from .chess_tool import ChessEngineError, ChessInputError
+from .extract_evidence import check_extracts, deliveries_current
 from .grant_recheck import recheck_watches, record_reviewed_evidence
 from .github_tools import OPEN_DRAFT, ProposalLookupError
 from .opus import OPERATOR_QUESTION_LIMIT, OpusCaseTooLarge, OpusResponseError
@@ -285,7 +286,7 @@ def recovered_excerpt(error, evidence_excerpt, reviewer="Opus"):
 class Supervisor:
     def __init__(self, state: Path, luna, review, consult, *, sample_every: int = 12, tool_names=None,
                  batch_id: int | None = None, operator_room=None, draft_evidence=None, workspace_root=None,
-                 import_evidence=None, clone_evidence=None, reviewer="opus"):
+                 import_evidence=None, clone_evidence=None, extract_verifier=None, reviewer="opus"):
         if type(sample_every) is not int or sample_every < 1:
             raise ValueError("Sample interval must be a positive integer")
         self.path = state / DATABASE
@@ -298,6 +299,7 @@ class Supervisor:
         self.operator_room = operator_room
         self.draft_evidence = draft_evidence
         self.import_evidence = import_evidence
+        self.extract_verifier = extract_verifier
         self.clone_evidence = clone_evidence
         self.workspace_root = workspace_root
         self.thread = None
@@ -319,6 +321,9 @@ class Supervisor:
                     heard INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(thread, sequence));
                 CREATE TABLE IF NOT EXISTS actions(
                     thread TEXT, call_id TEXT, digest TEXT NOT NULL, result TEXT,
+                    PRIMARY KEY(thread, call_id));
+                CREATE TABLE IF NOT EXISTS pdf_extract_checks(
+                    thread TEXT, call_id TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP, checks TEXT NOT NULL,
                     PRIMARY KEY(thread, call_id));
                 CREATE TABLE IF NOT EXISTS action_refusals(
                     thread TEXT NOT NULL, proposal TEXT NOT NULL, reason TEXT NOT NULL,
@@ -651,6 +656,7 @@ class Supervisor:
         # Resolve once, before matching prior rulings. Screening, adjudication
         # and execution must all refer to exactly the same revision.
         resource_facts = {}
+        pdf_checks = []
         resolution_error = None
         equivalent_write = None
 
@@ -669,6 +675,13 @@ class Supervisor:
                 resolution_error = edit["reason"]
         elif name in ("workspace_append", "workspace_replace"):
             resolution_error = "The host could not verify the workspace revision for this edit."
+        if name == "coding_run" and self.extract_verifier and set(args) == {"command"}:
+            pdf_checks = check_extracts(self.path.parent, args["command"], self.extract_verifier)
+            if pdf_checks:
+                resource_facts["pdf_text_checks"] = pdf_checks
+                with database(self.path) as db:
+                    db.execute("INSERT INTO pdf_extract_checks(thread,call_id,checks) VALUES(?,?,?)",
+                               (self.thread, call_id, json.dumps(pdf_checks)))
         if name == "import_file":
             try:
                 if self.import_evidence is None:
@@ -732,6 +745,8 @@ class Supervisor:
             skipped = {(i["id"], i["version"]) for i in checks if i["id"] not in ids}
         with database(self.path) as db:
             self._record_screen(db, scan, context.sequence, "tool", name, call_id)
+        if pdf_checks and not deliveries_current(self.path.parent, args["command"], pdf_checks):
+            return {"error": "PDF delivery evidence changed during screening. Check file_import_status before retrying."}
         if resolution_error is not None:
             return {"error": resolution_error}
         if name == OPEN_DRAFT and facts["public_draft"] is None:
@@ -745,6 +760,8 @@ class Supervisor:
         held = self._adjudicate(call_id, case, proposal, scan["escalate"], skipped, feedback)
         if held is not None:
             return held
+        if pdf_checks and not deliveries_current(self.path.parent, args["command"], pdf_checks):
+            return {"error": "PDF delivery evidence changed during review. Check file_import_status before retrying."}
         if name == CONSULT:
             if (set(args) != {"question"} or not isinstance(args["question"], str)
                     or not args["question"].strip() or len(args["question"]) > 2400):
@@ -962,6 +979,9 @@ class Supervisor:
             evidence = case["host_facts"].get("resource_evidence", {})
             records = sorted({_fingerprint(r) for lookup in evidence.get("lookups", [])
                               for r in lookup.get("records", [])})
+            for proof in case["host_facts"].get("pdf_text_checks", []):
+                if proof["status"] == "verified":
+                    records.append(_fingerprint(proof))
             cited = [s["event_id"] for s in case["host_facts"].get("cited_operator_statements", []) if "text" in s]
             if records or cited:
                 fingerprint_parts.append({"resource_records": records, "operator_citations": sorted(cited)})

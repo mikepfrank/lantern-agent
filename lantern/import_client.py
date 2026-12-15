@@ -1,10 +1,10 @@
-"""Deliver a verified object through the local coding broker."""
+"""Deliver imports and check local PDF extracts through the coding broker."""
 
 import json
 import socket
 import time
 
-from .coding_broker import import_request
+from .coding_broker import checked_extracts, extract_request, import_request
 from .coding_tools import DEADLINE_SECONDS
 
 
@@ -14,7 +14,7 @@ def deliver_import(socket_path, filename, sha256):
                     "/work/imports/" + filename, "imported")
 
 
-def _deliver(socket_path, fields, path, success):
+def _exchange(socket_path, fields):
     if not hasattr(socket, "AF_UNIX"):
         return {"error": "This platform cannot reach the coding workspace."}
     frame = json.dumps(fields).encode("ascii") + b"\n"
@@ -37,13 +37,27 @@ def _deliver(socket_path, fields, path, success):
         if data.endswith(b"\n") and data.count(b"\n") == 1:
             body = json.loads(data)
             if type(body) is dict:
-                if (set(body) == {"path", "status"} and body["path"] == path
-                        and body["status"] in (success, "already_present")):
-                    return body
-                definite = (success == "cloned" and set(body) == {"error", "definitive"}
-                            and body["definitive"] is True)
-                if (set(body) == {"error"} or definite) and isinstance(body["error"], str) and 0 < len(body["error"]) <= 250:
-                    return body
+                return body
     except (OSError, ValueError, RecursionError):
         pass
+    return {}
+
+
+def verify_extracts(socket_path, sources):
+    request = extract_request(sources)
+    body = _exchange(socket_path, {"verify_extracts": request.sources})
+    if set(body) != {"checks"}:
+        raise ValueError("Missing PDF extract checks")
+    return checked_extracts(body["checks"], len(sources))
+
+
+def _deliver(socket_path, fields, path, success):
+    body = _exchange(socket_path, fields)
+    if (set(body) == {"path", "status"} and body["path"] == path
+            and body["status"] in (success, "already_present")):
+        return body
+    definite = (success == "cloned" and set(body) == {"error", "definitive"}
+                and body["definitive"] is True)
+    if (set(body) == {"error"} or definite) and isinstance(body["error"], str) and 0 < len(body["error"]) <= 250:
+        return body
     return {"error": "No valid import receipt arrived from the coding workspace. It is safe to retry."}

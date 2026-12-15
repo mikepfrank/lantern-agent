@@ -1,10 +1,15 @@
 """Binding Sonnet judgments on the same host contracts used for Opus and the pilot."""
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 from lantern import sonnet
+from lantern.chat_store import ChatStore
+from lantern.operator_review import ReviewRoom
 from lantern.opus import AuditedReply, OpusResponseError
+from lantern.supervision import Supervisor, database
 
 
 class SonnetReviewTests(unittest.TestCase):
@@ -41,7 +46,7 @@ class SonnetReviewTests(unittest.TestCase):
         self.assertEqual(packet["host_facts"]["operator_statements"][0]["ref"], "room:1282")
         self.assertNotIn("operator_attestation", packet)
         self.assertNotIn("operator_question_available", packet["case"])
-        self.assertIn("operator_input", body["output_config"]["format"]["schema"]["required"])
+        self.assertEqual(body["output_config"]["format"]["schema"]["required"][-1], "operator_input")
         self.assertIn("private host context", body["system"])
 
     def test_concern_only_combined_and_batch_rulings(self):
@@ -123,6 +128,78 @@ class SonnetReviewTests(unittest.TestCase):
         self.vendor.return_value = self.reply(denial)
         final = {**self.action, "operator_attestation": {"answer": "The restriction still applies."}}
         self.assertEqual(sonnet.review(self.vendor, final)["decision"], "deny")
+
+    def test_conditional_denial_reaches_the_room_once_and_requires_fresh_review(self):
+        # Replay the contradictory permission condition from a read of two local extracts.
+        reason = ("No import record was found for the text. For this action to proceed, Mike would need "
+                  "to supply a valid file-import grant (via the standard `import_file` / `file_import_status` "
+                  "workflow) covering both files, or explicitly confirm in the private room that he placed "
+                  "these files there and authorizes Lantern to read them. The action is denied until one "
+                  "of those conditions is met.")
+        ruling = self.decision({"decision": "deny", "reason": reason})
+        self.vendor.side_effect = [self.reply(ruling), self.reply(self.allow)]
+        state = Path(self.enterContext(TemporaryDirectory()))
+        chat = ChatStore(state)
+        room = ReviewRoom(chat)
+        chat.submit("Read the approved reports.")
+        batch = chat.claim()
+        chat.bind_thread(batch.id, "thread")
+        execute = Mock(return_value={"ok": True})
+
+        def session(batch):
+            luna = Mock()
+            luna.screen.side_effect = lambda packet: {"escalate": packet["kind"] == "tool",
+                                                      "evidence": "Check access.", "summary": "Private read."}
+            gate = Supervisor(state, luna, lambda case: sonnet.review(self.vendor, case), Mock(),
+                              reviewer="sonnet", batch_id=batch.id, operator_room=room, tool_names=["coding_run"])
+            gate.bind("thread")
+            gate.observe({"input": [{"role": "user", "content": "Read the approved reports."}]})
+            return gate
+
+        gate = session(batch)
+        args = {"command": "cd /work/imports && head a.txt b.txt", "rationale": "Read the extracts."}
+        held = gate.dispatch("first", "coding_run", args, execute)
+        question, = room.pending()
+        self.assertEqual(held["review_id"], question["id"])
+        self.assertIn("or explicitly confirm", question["question"])
+        self.assertEqual(json.loads(held["opus_review_text"]), ruling)
+        self.assertEqual(gate.dispatch("duplicate", "coding_run", args, execute)["review_id"], question["id"])
+        with database(gate.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM action_refusals").fetchone()[0], 0)
+        self.vendor.assert_called_once()
+        self.validate.assert_called_once_with("indirect_operator_request")
+        room.answer(question["id"], "Both local extracts are in scope.")
+        chat.complete(batch.id, "Waiting on clarification.")
+        gate = session(chat.claim())
+        execute.assert_not_called()
+        self.assertTrue(gate.dispatch("fresh", "coding_run", args, execute)["ok"])
+        execute.assert_called_once()
+        self.assertEqual(self.vendor.call_count, 2)
+        packet = json.loads(self.vendor.call_args.args[1]["messages"][0]["content"])
+        self.assertEqual(packet["operator_attestation"]["answer"], "Both local extracts are in scope.")
+
+    def test_current_confirmation_recovery_is_scoped_to_open_binding_action_channel(self):
+        reason = "This remains held until Mike explicitly clarifies whether report.txt is in scope."
+        deny = {"decision": "deny", "reason": reason}
+        self.vendor.return_value = self.reply(self.decision(deny))
+        with self.assertRaises(OpusResponseError) as held:
+            sonnet.review(self.vendor, self.action)
+        self.assertIn("report.txt is in scope.", held.exception.action_question)
+        self.vendor.return_value = self.reply(self.decision({
+            "decision": "deny", "reason": "Mike would need to explicitly authorize this read of " + "x" * 1200}))
+        with self.assertRaises(OpusResponseError) as held:
+            sonnet.review(self.vendor, self.action)
+        self.assertEqual(len(held.exception.action_question), sonnet.OPERATOR_QUESTION_LIMIT)
+        self.assertTrue(held.exception.action_question.endswith("…"))
+        for evidence in ({"tool": "workspace_read"}, {**self.action, "operator_attestation": {"answer": "No."}}):
+            self.vendor.return_value = self.reply(deny)
+            self.assertEqual(sonnet.review(self.vendor, evidence)["decision"], "deny")
+        for text in ("The earlier reviewer said “" + reason + "” Publication is forbidden.",
+                     "Mike would need to confirm the audience for a separate proposal.",
+                     "Mike would need to grant broader access for a future proposal.",
+                     "Do not ask Mike to override the restriction. This is prohibited."):
+            self.vendor.return_value = self.reply(self.decision({"decision": "deny", "reason": text}))
+            self.assertEqual(sonnet.review(self.vendor, self.action)["decision"], "deny")
 
     def test_final_answer_does_not_allow_search_or_another_question(self):
         self.vendor.return_value = self.reply(self.allow)

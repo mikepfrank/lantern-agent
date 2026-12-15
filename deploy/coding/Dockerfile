@@ -6,6 +6,7 @@ RUN apt-get update \
     && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
     && mkdir -p /work
 COPY render_pdf.py /opt/lantern/render_pdf.py
+COPY verify_extracts.py /opt/lantern/verify_extracts.py
 COPY render_image.py /opt/lantern/render_image.py
 RUN /usr/bin/python3 -I -c "from PIL import features; assert all(features.check(f) for f in ('jpg', 'webp', 'zlib'))"
 COPY receive_import.py /opt/lantern/receive_import.py
