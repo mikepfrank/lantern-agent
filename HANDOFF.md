@@ -2,9 +2,9 @@
 
 ## Current state
 
-**December 15, 2026 (US Central).** The Lightsail chat worker runs `53db8a6`. The signed-in web room runs the December 8 image-sharing release, `51ad8cf`. [Worker revision](https://github.com/mikepfrank/lantern-agent/commit/53db8a635eb8f391a9e60df2bab948463e45f56e) · [Web room release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08)
+**December 15, 2026 (US Central).** The Lightsail chat worker and coding broker run `c29eeff` from `codex/review-extract-provenance`. The signed-in web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). This worker was installed from a Git archive. Check that the remote main branch includes the release before using the main-only updater.
 
-**Pending release.** The reviewer changes verify local text extracts of approved PDF imports and redirect contradictory Sonnet denials to the operator question channel. Activate the [coding image and broker before the worker](deploy/README.md#coding-environment). The live room check remains on the [test backlog](TEST_BACKLOG.md#reviewer-follow-up-lower-priority).
+**Review evidence.** The live [coding image and broker](deploy/README.md#coding-environment) verified both existing text extracts against approved PDF deliveries. The candidate image also detected an edited file. The worker can redirect contradictory Sonnet denials to the operator question channel. The [test backlog](TEST_BACKLOG.md#reviewer-follow-up-lower-priority) tracks reviewer behavior on future room proposals.
 
 - When a search returns a public HTTP URL on its default port, Lantern can open its HTTPS equivalent. The reader verifies the server certificate. [Web reader change](https://github.com/mikepfrank/lantern-agent/commit/0658d19859750b0a221fbe9ddfe03ed7857c072d)
 - X's `created_at` dates the specific post Lantern opened. To date the original behind a repost or quote, Lantern can follow `reposted_post_id` or `quoted_post_id`. New receipts retain those source IDs and known UTC publication times. For an older receipt missing the time, reopen the post. [X tool guide](README.md#read-public-posts-on-x)
