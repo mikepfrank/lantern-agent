@@ -1,6 +1,7 @@
 """Host-side Docker broker. Run from its operator-owned systemd unit only."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -25,6 +26,7 @@ REQUEST_LIMIT = 100 * 1024
 OUTPUT_LIMIT = 16 * 1024
 SHELL_SECONDS = 120
 HELPER_SECONDS = 30
+CLONE_SECONDS = 240
 ENGINE_TIMEOUT = 6
 PDF_HERITAGE = "heritage/lmstudio-chat.pdf"
 HERITAGE_COPY = "/var/lib/lanterncode/heritage.pdf"
@@ -34,8 +36,8 @@ IMAGE_SOURCE_LIMIT = 16 * 1024 * 1024
 IMPORT_OBJECTS = Path("/var/lib/lantern-imports/objects")
 IMPORT_LIMIT = 16 * 1024 * 1024
 CLONE_PACKS = Path("/var/lib/lantern-imports/clone-packs")
-PACK_LIMIT = 48 * 1024 * 1024
-CHECKOUT_LIMIT = 64 * 1024 * 1024
+PACK_LIMIT = 192 * 1024 * 1024
+CHECKOUT_LIMIT = 1280 * 1024 * 1024
 
 
 class PdfPage(NamedTuple):
@@ -116,7 +118,8 @@ def checked_extracts(results, count):
     return results
 
 
-def read_import_object(request):
+@contextmanager
+def open_import_object(request):
     # This directory has an operator-owned parent. Never pass its worker-owned
     # filenames to Docker, which would resolve them with daemon privileges.
     directory, limit = (CLONE_PACKS, PACK_LIMIT) if isinstance(request, RepoClone) else (IMPORT_OBJECTS, IMPORT_LIMIT)
@@ -127,17 +130,48 @@ def read_import_object(request):
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
                 raise BadRequest(f"The staged import must be a single regular file of at most {limit // 1048576} MiB.")
-            with os.fdopen(fd, "rb", closefd=False) as source:
-                data = source.read(limit + 1)
-        finally:
+        except BaseException:
             os.close(fd)
-        if len(data) > limit or len(data) != info.st_size:
+            raise
+    except OSError as exc:
+        raise BadRequest("The verified input file is unavailable for delivery. Retry the import.") from exc
+    with os.fdopen(fd, "rb") as source:
+        yield source, info.st_size
+
+
+def read_import_object(request):
+    with open_import_object(request) as (source, size):
+        data = source.read(size + 1)
+        if len(data) != size:
             raise BadRequest("The staged file changed size before delivery. Retry the import.")
         if hashlib.sha256(data).hexdigest() != request.sha256:
             raise BadRequest("The staged file no longer matches its approved SHA-256.")
         return data
-    except OSError as exc:
-        raise BadRequest("The verified input file is unavailable for delivery. Retry the import.") from exc
+
+
+def pack_chunks(source, size):
+    while size:
+        block = source.read(min(size, 65536))
+        if not block:
+            raise BadRequest("The staged pack was truncated. Retry the clone.")
+        size -= len(block)
+        yield block
+    if source.read(1):
+        raise BadRequest("The staged pack grew during delivery. Retry the clone.")
+
+
+@contextmanager
+def verified_pack(request):
+    # Pin a single file descriptor for both passes. The offline receiver
+    # independently checks the exact bytes delivered before invoking Git.
+    with open_import_object(request) as (source, size):
+        checksum = hashlib.sha256()
+        for chunk in pack_chunks(source, size):
+            checksum.update(chunk)
+        if checksum.hexdigest() != request.sha256:
+            raise BadRequest("The staged pack no longer matches its approved SHA-256.")
+        source.seek(0)
+        yield pack_chunks(source, size)
 
 
 def pdf_request(path, page):
@@ -218,7 +252,7 @@ def read_command(conn):
         raise BadRequest("Expected one UTF-8 shell command of at most 16 KiB.") from exc
 
 
-def container_args(image, name, label):
+def container_args(image, name, label, *, memory_mib=256):
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise RuntimeError("Invalid operator image pin")
     return [
@@ -226,7 +260,7 @@ def container_args(image, name, label):
         "--rm", "--interactive", "--network=none", "--ipc=private",
         "--read-only", "--user=65532:65532", "--cap-drop=ALL",
         "--security-opt=no-new-privileges=true", "--pids-limit=64",
-        "--cpus=0.5", "--memory=256m", "--memory-swap=256m",
+        "--cpus=0.5", f"--memory={memory_mib}m", f"--memory-swap={memory_mib}m",
         "--ulimit=nofile=256:256", "--ulimit=core=0:0", "--shm-size=8m",
         "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777",
         "--log-driver=none",
@@ -234,7 +268,7 @@ def container_args(image, name, label):
 
 
 def create_args(image, request=None):
-    args = container_args(image, NAME, LABEL)
+    args = container_args(image, NAME, LABEL, memory_mib=512 if isinstance(request, RepoClone) else 256)
     if isinstance(request, VerifyExtracts):
         return [*args, "--volume", f"{VOLUME}/files:/work:ro,z", "--workdir=/",
                 f"--ulimit=fsize={IMPORT_LIMIT}:{IMPORT_LIMIT}", "--env=HOME=/tmp",
@@ -297,7 +331,10 @@ def stream_command(conn, proc, command, limit=OUTPUT_LIMIT, *, append_newline=Tr
     """Multiplex stdin, output and disconnects without buffering unbounded data."""
     deadline = time.monotonic() + seconds
     output = bytearray()
-    pending = memoryview(command + b"\n" if append_newline else command)
+    if append_newline:
+        command = command + b"\n"
+    chunks = iter((command,)) if isinstance(command, bytes) else iter(command)
+    pending = memoryview(next(chunks, b""))
     timed_out = truncated = False
     code = None
     conn.setblocking(False)
@@ -321,6 +358,8 @@ def stream_command(conn, proc, command, limit=OUTPUT_LIMIT, *, append_newline=Tr
                     try:
                         written = os.write(key.fd, pending)
                         pending = pending[written:]
+                        if not pending:
+                            pending = memoryview(next(chunks, b""))
                     except BrokenPipeError:
                         pending = b""
                     if not pending:
@@ -353,9 +392,15 @@ def result(output, code, timed_out, truncated):
 def execute(conn, command, image):
     if not VOLUME.is_mount():
         raise RuntimeError("Coding storage is not mounted")
+    if isinstance(command, RepoClone):
+        with verified_pack(command) as chunks:
+            return _execute(conn, command, image, chunks)
+    data = read_import_object(command) if isinstance(command, FileImport) else None
+    return _execute(conn, command, image, data)
+
+
+def _execute(conn, command, image, import_data):
     pdf = command if isinstance(command, PdfPage) else None
-    importing = isinstance(command, (FileImport, RepoClone))
-    import_data = read_import_object(command) if importing else None
     if pdf and pdf.path == PDF_HERITAGE and not Path(HERITAGE_COPY).is_file():
         raise RuntimeError("Private PDF has not been provisioned")
     args = create_args(image, command)
@@ -373,8 +418,10 @@ def execute(conn, command, image):
                     if result["timed_out"] or result["truncated"] or result["exit_code"] != 0:
                         return {"error": "PDF text verification was interrupted."}
                     return {"checks": checked_extracts(json.loads(result["output"]), len(command.sources))}
-                if importing:
-                    result = stream_command(conn, proc, import_data, limit=1024, append_newline=False)
+                if import_data is not None:
+                    seconds = CLONE_SECONDS if isinstance(command, RepoClone) else HELPER_SECONDS
+                    result = stream_command(conn, proc, import_data, limit=1024,
+                                            append_newline=False, seconds=seconds)
                     if result["timed_out"] or result["truncated"]:
                         return {"error": "Import delivery was interrupted. It is safe to retry."}
                     # The fixed helper signals the outcome by exit code. No source
@@ -386,7 +433,8 @@ def execute(conn, command, image):
                                     "status": "cloned" if code == 0 else "already_present"}
                         if code in (11, 12):
                             return {"error": ("The destination is occupied and has been preserved." if code == 11
-                                              else "The pack, commit or tree failed checkout validation or its limits."),
+                                              else "The pack, commit or tree failed validation or exceeded "
+                                                   "1,280 MiB of file content or 131,072 tree entries."),
                                     "definitive": True}
                         return {"error": "The offline checkout was interrupted or ran out of space. Retry the same grant."}
                     if code in (0, 10):

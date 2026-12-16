@@ -14,15 +14,15 @@ def deliver_import(socket_path, filename, sha256):
                     "/work/imports/" + filename, "imported")
 
 
-def _exchange(socket_path, fields):
+def _exchange(socket_path, fields, *, seconds=DEADLINE_SECONDS):
     if not hasattr(socket, "AF_UNIX"):
         return {"error": "This platform cannot reach the coding workspace."}
     frame = json.dumps(fields).encode("ascii") + b"\n"
-    deadline = time.monotonic() + DEADLINE_SECONDS
+    deadline = time.monotonic() + seconds
     data = bytearray()
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-            peer.settimeout(DEADLINE_SECONDS)
+            peer.settimeout(seconds)
             peer.connect(str(socket_path))
             peer.sendall(frame)
             while b"\n" not in data and len(data) < 2048:
@@ -51,8 +51,8 @@ def verify_extracts(socket_path, sources):
     return checked_extracts(body["checks"], len(sources))
 
 
-def _deliver(socket_path, fields, path, success):
-    body = _exchange(socket_path, fields)
+def _deliver(socket_path, fields, path, success, *, seconds=DEADLINE_SECONDS):
+    body = _exchange(socket_path, fields, seconds=seconds)
     if (set(body) == {"path", "status"} and body["path"] == path
             and body["status"] in (success, "already_present")):
         return body

@@ -15,11 +15,12 @@ from urllib.parse import quote
 from .page_fetch import _PublicConnection, PageFetchError
 
 
-MAX_PACK_BYTES = 48 * 1024 * 1024
-MAX_ENTRIES = 8192
-MAX_CHECKOUT_BYTES = 64 * 1024 * 1024  # Enforced in the offline receiver.
-MAX_WIRE_BYTES = MAX_PACK_BYTES + 256 * 1024
-DEADLINE_SECONDS = 75
+MAX_PACK_BYTES = 192 * 1024 * 1024
+MAX_ENTRIES = 131072
+MAX_CHECKOUT_BYTES = 1280 * 1024 * 1024  # Enforced in the offline receiver.
+MAX_WIRE_BYTES = MAX_PACK_BYTES + 1024 * 1024  # Allow bounded Git sideband framing.
+DEADLINE_SECONDS = 180
+LOOKUP_DEADLINE_SECONDS = 75
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _OWNER = r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?"
 _REPO = r"[a-z0-9_][a-z0-9_.-]{0,99}"
@@ -61,7 +62,8 @@ def _identity(value):
 def _response(host, method, path, *, headers, body=None):
     headers = {"User-Agent": "Lantern-Research-Clone/1", "Connection": "close",
                "Accept-Encoding": "identity", **headers}
-    with closing(_PublicConnection(host, port=443, timeout=8)) as connection:
+    # Upload-pack may need time to prepare a large revision before the first byte.
+    with closing(_PublicConnection(host, port=443, timeout=30 if method == "POST" else 8)) as connection:
         connection.request(method, path, body=body, headers=headers)
         with connection.getresponse() as response:
             if response.status != 200:
@@ -174,8 +176,10 @@ def _pack_response(response, output, commit):
     if (length < 32 or header[:4] != b"PACK" or trailer != pack_hash.digest()):
         raise CloneFetchError("The Git pack was incomplete or its checksum did not match.")
     version, count = struct.unpack(">II", header[4:])
-    if version not in (2, 3) or not 2 <= count <= MAX_ENTRIES + 2:
-        raise CloneFetchError("The Git pack format or object count exceeds the workspace limits.")
+    if version not in (2, 3) or count < 2:
+        raise CloneFetchError("The Git pack has an invalid version or object count.")
+    if count > MAX_ENTRIES + 2:  # Include the root tree and the approved commit.
+        raise CloneFetchError(f"The Git pack object count is {count:,}. The limit is {MAX_ENTRIES + 2:,}.")
     return {"size_bytes": length, "sha256": digest.hexdigest()}
 
 
@@ -217,13 +221,14 @@ def _run(args, output):
     env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
     runner = ("import sys; sys.path.insert(0, sys.argv[1]); "
               "from lantern.clone_fetch import _child; _child()")
+    seconds = DEADLINE_SECONDS if args["op"] == "fetch" else LOOKUP_DEADLINE_SECONDS
     try:
         done = subprocess.run([sys.executable, "-I", "-c", runner, str(Path(__file__).resolve().parent.parent)],
                               input=json.dumps(args).encode("ascii"), stdout=output, stderr=subprocess.PIPE,
-                              env=env, timeout=DEADLINE_SECONDS, check=True)
+                              env=env, timeout=seconds, check=True)
         result = json.loads(done.stderr)
     except subprocess.TimeoutExpired:
-        raise CloneFetchError("The public GitHub request exceeded its time limit.") from None
+        raise CloneFetchError(f"The public GitHub request exceeded its {seconds}-second time limit.") from None
     except (OSError, ValueError, subprocess.SubprocessError):
         raise CloneFetchError("The public GitHub request could not be completed.") from None
     if not isinstance(result, dict):

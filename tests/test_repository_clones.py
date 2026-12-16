@@ -2,8 +2,10 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from lantern import coding_broker, file_imports, import_client, repository_clones
+from lantern.clone_client import deliver_clone
 from lantern.clone_grants import CloneGrants, checkout_path
 from lantern.repository_clones import clone_tool
 
@@ -56,6 +58,31 @@ class RepositoryApprovalTests(unittest.TestCase):
             self.grants.evidence({"grant_id": first["id"], "target_commit": THIRD}, "trial")
         self.assertIn("error", clone_tool(self.grants, None, "allow_once", {"id": first["id"]}, "trial"))
         self.fetch.assert_not_called()
+
+    def test_clone_reservation_separate_from_file_imports(self):
+        mib = 1024 * 1024
+        self.assertEqual(repository_clones.SPOOL_LIMIT, 256 * mib)
+        self.assertEqual(file_imports.SPOOL_LIMIT, 64 * mib)
+        scope = {"repository": "example/project", "repository_id": 17}
+        with self.assertRaisesRegex(ValueError, "Clone staging is full"):
+            repository_clones._stage(scope, FIRST, self.spool, 64 * mib + 1)
+        self.fetch.assert_not_called()
+        pack = repository_clones._stage(scope, FIRST, self.spool, 64 * mib)
+        self.assertTrue((self.spool / pack["sha256"]).is_file())
+        self.fetch.assert_called_once()
+
+    def test_only_clone_delivery_gets_extended_deadline(self):
+        peer = MagicMock()
+        peer.__enter__.return_value = peer
+        peer.recv.return_value = b'{"error":"test"}\n'
+        with patch.object(import_client.socket, "AF_UNIX", 1, create=True), \
+                patch.object(import_client.socket, "socket", return_value=peer):
+            self.assertEqual(deliver_clone("sock", "example/project", FIRST, "a"*64), {"error": "test"})
+            self.assertEqual(peer.settimeout.call_args_list[0].args[0], coding_broker.CLONE_SECONDS + 30)
+            self.assertGreater(peer.settimeout.call_args.args[0], coding_broker.CLONE_SECONDS)
+            peer.reset_mock()
+            self.assertEqual(import_client.deliver_import("sock", "example.csv", "b"*64), {"error": "test"})
+            self.assertEqual(peer.settimeout.call_args_list[0].args[0], 55)
 
     def test_omitted_and_empty_branch_propose_the_same_resolved_revision(self):
         repo = "astronomy-team/geometry"

@@ -23,8 +23,8 @@ def packet(data):
     return f"{len(data) + 4:04x}".encode() + data
 
 
-def fake_pack():
-    header = b"PACK" + struct.pack(">II", 2, 2) + b"transport fixture"
+def fake_pack(count=2):
+    header = b"PACK" + struct.pack(">II", 2, count) + b"transport fixture"
     return header + hashlib.sha1(header).digest()
 
 
@@ -135,8 +135,29 @@ class PublicGitTransfer(unittest.TestCase):
             clone._pack_response(Response(wire), BytesIO(), sha)
         with patch.object(clone, "MAX_WIRE_BYTES", 10), self.assertRaisesRegex(clone.CloneFetchError, "framing"):
             clone._pack_response(Response(wire), BytesIO(), sha)
-        with patch.object(clone, "MAX_ENTRIES", -1), self.assertRaisesRegex(clone.CloneFetchError, "object count"):
-            clone._pack_response(Response(wire), BytesIO(), sha)
+
+    def test_pack_object_budget_includes_commit_and_root_tree(self):
+        def transfer(count):
+            pack = fake_pack(count)
+            wire = packet(b"packfile\n") + packet(b"\x01" + pack[:9]) + packet(b"\x01" + pack[9:]) + b"0000"
+            return clone._pack_response(Response(wire), BytesIO(), "7" * 40)
+        self.assertEqual(transfer(131074)["size_bytes"], len(fake_pack()))
+        with self.assertRaisesRegex(clone.CloneFetchError, "131,075.*131,074"):
+            transfer(131075)
+        with self.assertRaisesRegex(clone.CloneFetchError, "invalid version or object count"):
+            transfer(1)
+
+    def test_extended_timeout_is_for_the_pack_only(self):
+        with TemporaryDirectory() as folder, patch.object(
+                subprocess, "run", side_effect=subprocess.TimeoutExpired("child", 1)) as child:
+            with self.assertRaisesRegex(clone.CloneFetchError, "75-second"):
+                clone.resolve_branch("science/fixture")
+            self.assertEqual(child.call_args.kwargs["timeout"], 75)
+            path = Path(folder, "scratch.pack")
+            with self.assertRaisesRegex(clone.CloneFetchError, "180-second"):
+                clone.fetch_pack("science/fixture", "a"*40, path)
+            self.assertEqual(child.call_args.kwargs["timeout"], 180)
+            self.assertEqual(path.read_bytes(), b"")
 
     def test_reassigned_repository_blocks_even_when_same_commit_exists(self):
         sha = "7" * 40

@@ -6,12 +6,13 @@ import sqlite3
 import tempfile
 
 from .clone_client import deliver_clone
-from .clone_fetch import MAX_CHECKOUT_BYTES, MAX_PACK_BYTES, fetch_pack
+from .clone_fetch import MAX_CHECKOUT_BYTES, MAX_ENTRIES, MAX_PACK_BYTES, fetch_pack
 from .clone_grants import _commit, _now, checkout_path
-from .file_imports import SPOOL_LIMIT, _prune_spool, _remove_object, _tool, _transfer_slot
+from .file_imports import _prune_spool, _remove_object, _tool, _transfer_slot
 
 
 PACKS = Path("/var/lib/lantern-imports/clone-packs")
+SPOOL_LIMIT = 256 * 1024 * 1024  # Separate from approved file-import staging.
 _ID = {"type": "integer", "minimum": 1}
 CLONE_TOOLS = (
     _tool("request_repository_clone",
@@ -28,8 +29,8 @@ CLONE_TOOLS = (
           {"request_id": _ID}, []),
     _tool("clone_repository", "Bring an approved shallow Git checkout into your offline workspace. "
           "Use the numeric grant ID. With standing permission, repeat to get updates to the same branch. "
-          f"The download limit is {MAX_PACK_BYTES // (1024 * 1024)} MiB and the checkout limit is "
-          f"{MAX_CHECKOUT_BYTES // (1024 * 1024)} MiB. "
+          f"Limits are {MAX_PACK_BYTES // (1024 * 1024)} MiB downloaded, "
+          f"{MAX_CHECKOUT_BYTES // (1024 * 1024)} MiB expanded, and {MAX_ENTRIES:,} files and directories combined. "
           "Each new revision gets its own directory so earlier edits survive.",
           {"grant_id": _ID}, ["grant_id"]),
 )
@@ -38,7 +39,7 @@ CLONE_TOOL_NAMES = {t["name"] for t in CLONE_TOOLS}
 
 def _stage(scope, tip, spool, used):
     if used + MAX_PACK_BYTES > SPOOL_LIMIT:
-        raise ValueError("Clone staging is full. Complete an interrupted clone or revoke its grant.")
+        raise ValueError("Clone staging is full. Retry the interrupted grant first or ask Mike to revoke it.")
     fd, name = tempfile.mkstemp(dir=spool, prefix=".fetch-")
     os.close(fd)
     temp = Path(name)

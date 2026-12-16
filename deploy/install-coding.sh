@@ -82,7 +82,7 @@ fi
 
 if [[ ! -f $base/work.ext4 ]]; then
     [[ ! -e $base/seeded && ! -L $base/work.ext4 ]]
-    fallocate --length 256M "$temp/new.ext4"
+    fallocate --length 10G "$temp/new.ext4"
     mkfs.ext4 -q -F -m 1 -L lanterncode "$temp/new.ext4"
     mv -T "$temp/new.ext4" "$base/work.ext4"
 fi

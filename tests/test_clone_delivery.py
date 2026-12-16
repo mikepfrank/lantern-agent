@@ -21,8 +21,10 @@ DIGEST = "2" * 64
 
 class CloneBrokerTests(TestCase):
     def test_clone_size_limits_agree_across_fetch_and_checkout(self):
-        pack_limit = 48 * 1024 * 1024
-        checkout_limit = 64 * 1024 * 1024
+        pack_limit = 192 * 1024 * 1024
+        checkout_limit = 1280 * 1024 * 1024
+        self.assertEqual(clone_fetch.MAX_ENTRIES, 131072)
+        self.assertEqual(receiver.ENTRY_LIMIT, clone_fetch.MAX_ENTRIES)
         self.assertEqual(clone_fetch.MAX_PACK_BYTES, pack_limit)
         self.assertEqual(clone_fetch.MAX_CHECKOUT_BYTES, checkout_limit)
         self.assertGreater(clone_fetch.MAX_WIRE_BYTES, pack_limit)
@@ -31,6 +33,35 @@ class CloneBrokerTests(TestCase):
         self.assertEqual(receiver.TREE_LIMIT, checkout_limit)
         args = broker.create_args("sha256:" + DIGEST, broker.clone_request(REPO, COMMIT, DIGEST))
         self.assertIn(f"--ulimit=fsize={checkout_limit}:{checkout_limit}", args)
+        self.assertIn("--memory=512m", args)
+        self.assertIn("--memory-swap=512m", args)
+        self.assertIn("--memory=256m", broker.create_args("sha256:" + DIGEST))
+        self.assertEqual(broker.CLONE_SECONDS, 240)
+
+    @skipUnless(sys.platform == "linux", "The coding broker runs on Linux")
+    def test_verified_pack_uses_bounded_chunks_and_pins_the_original_descriptor(self):
+        data = bytes(range(256)) * 977
+        digest = hashlib.sha256(data).hexdigest()
+        request = broker.clone_request(REPO, COMMIT, digest)
+        with TemporaryDirectory() as tmp, patch.object(broker, "CLONE_PACKS", Path(tmp)):
+            path = Path(tmp, digest)
+            path.write_bytes(data)
+            with broker.verified_pack(request) as chunks:
+                path.unlink()
+                path.write_bytes(b"changed")
+                blocks = list(chunks)
+                self.assertLessEqual(max(map(len, blocks)), 65536)
+                self.assertEqual(b"".join(blocks), data)
+            with self.assertRaisesRegex(broker.BadRequest, "SHA-256"), broker.verified_pack(request):
+                self.fail("Unverified bytes reached the receiver")
+            with patch.object(broker, "PACK_LIMIT", 6), self.assertRaisesRegex(
+                    broker.BadRequest, "at most"), broker.verified_pack(request):
+                self.fail("Pack exceeded the cap")
+
+    def test_stream_rejects_changed_length(self):
+        for data in (b"short", b"too long"):
+            with self.assertRaises(broker.BadRequest):
+                list(broker.pack_chunks(BytesIO(data), 6))
 
     def test_fixed_protocol_container_and_paths(self):
         frame = {"clone_repo": REPO, "commit": COMMIT, "sha256": DIGEST}

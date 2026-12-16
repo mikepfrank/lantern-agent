@@ -1,6 +1,6 @@
 """Validate a shallow Git pack and publish an editable checkout inside the offline container."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import ctypes
 import errno
 import hashlib
@@ -15,12 +15,15 @@ import subprocess
 import sys
 
 
-PACK_LIMIT = 48 * 1024 * 1024
-TREE_LIMIT = 64 * 1024 * 1024
-ENTRY_LIMIT = 8192
+PACK_LIMIT = 192 * 1024 * 1024
+TREE_LIMIT = 1280 * 1024 * 1024
+ENTRY_LIMIT = 131072
+# A Git tree entry uses up to 255 bytes of name plus mode, separators and ID.
+OBJECT_OVERHEAD = ENTRY_LIMIT * 284 + 4 * 1024 * 1024
 CLONED, ALREADY_PRESENT, OCCUPIED, BAD_PACK, STORAGE_ERROR = 0, 10, 11, 12, 13
 GIT = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.protectNTFS=true",
-       "-c", "core.protectHFS=true", "-c", "pack.threads=1", "-c", "core.deltaBaseCacheLimit=8m"]
+       "-c", "core.protectHFS=true", "-c", "pack.threads=1", "-c", "core.deltaBaseCacheLimit=8m",
+       "-c", "core.bigFileThreshold=16m"]
 ENV = {"HOME": "/nonexistent", "PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "",
        "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
@@ -66,7 +69,7 @@ def git_pipe(cwd, *args, input_pipe=False):
 
 
 def tree_entries(stage, commit):
-    entries = []
+    count = 0
     expanded = 0
     pending = b""
     with git_pipe(stage, "ls-tree", "-trlz", "--full-tree", commit) as proc:
@@ -77,7 +80,8 @@ def tree_entries(stage, commit):
                 raise BadPack
             for record in records:
                 header, sep, name = record.partition(b"\t")
-                if not sep or not 0 < len(name) <= 1024 or len(entries) >= ENTRY_LIMIT:
+                count += 1
+                if not sep or not 0 < len(name) <= 1024 or count > ENTRY_LIMIT:
                     raise BadPack
                 parts = name.split(b"/")
                 if (len(parts) > 64 or any(len(p) > 255 or p.lower() in (b"", b".", b"..", b".git")
@@ -95,10 +99,9 @@ def tree_entries(stage, commit):
                         raise BadPack
                 else:
                     raise BadPack
-                entries.append((os.fsdecode(name), mode, oid, size))
+                yield os.fsdecode(name), mode, oid, size
         if pending:
             raise BadPack
-    return entries
 
 
 def write_tree(stage, entries):
@@ -137,40 +140,52 @@ def checkout(stage, pack, commit, count, pack_id):
     git(stage, "index-pack", "--threads=1", str(pack_path))
     if git(stage, "cat-file", "-t", commit) != b"commit\n":
         raise BadPack
-    objects = git(stage, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectsize)").splitlines()
-    if len(objects) != count:
-        raise BadPack
+    seen = 0
     object_bytes = 0
-    for line in objects:
-        kind, size = line.split()
-        if kind not in (b"commit", b"tree", b"blob") or not size.isdigit():
-            raise BadPack
-        object_bytes += int(size)
-    # Allow bounded commit and tree metadata in addition to expanded files.
-    if object_bytes > TREE_LIMIT + 4 * 1024 * 1024:
+    with git_pipe(stage, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectsize)") as proc:
+        for line in proc.stdout:
+            seen += 1
+            kind, size = line.split()
+            if kind not in (b"commit", b"tree", b"blob") or not size.isdigit():
+                raise BadPack
+            object_bytes += int(size)
+            if seen > count or object_bytes > TREE_LIMIT + OBJECT_OVERHEAD:
+                raise BadPack
+    if seen != count:
         raise BadPack
     git(stage, "fsck", "--strict", "--full", "--no-dangling", "--no-reflogs", commit)
-    if len(git(stage, "rev-list", "--objects", "--no-object-names", commit).splitlines()) != count:
-        raise BadPack  # The payload must contain only objects reachable from this shallow revision.
-    entries = tree_entries(stage, commit)
+    with git_pipe(stage, "rev-list", "--objects", "--no-object-names", commit) as proc:
+        if sum(1 for _ in proc.stdout) != count:
+            raise BadPack  # Only objects reachable from the approved shallow revision.
+    # Check every expanded path before building the index or writing any blobs.
+    # Replay the immutable tree rather than retaining 131,072 decoded paths.
+    for _ in tree_entries(stage, commit):
+        pass
     git(stage, "config", "core.symlinks", "false")
     git(stage, "update-ref", "refs/heads/study", commit)
     git(stage, "read-tree", commit)
-    write_tree(stage, entries)
+    with closing(tree_entries(stage, commit)) as entries:
+        write_tree(stage, entries)
+
+
+def hash_pack(stream, destination=None):
+    checksum = hashlib.sha256()
+    total = 0
+    while chunk := stream.read(65536):
+        total += len(chunk)
+        if total > PACK_LIMIT:
+            raise BadPack
+        checksum.update(chunk)
+        if destination is not None:
+            destination.write(chunk)
+    return total, checksum.hexdigest()
 
 
 def save_pack(stream, staging, digest):
     with (staging / "incoming.pack").open("xb") as file:
-        checksum = hashlib.sha256()
-        total = 0
-        while chunk := stream.read(65536):
-            total += len(chunk)
-            if total > PACK_LIMIT:
-                raise BadPack
-            checksum.update(chunk)
-            file.write(chunk)
+        total, checksum = hash_pack(stream, file)
     pack = staging / "incoming.pack"
-    if total < 32 or checksum.hexdigest() != digest:
+    if total < 32 or checksum != digest:
         raise BadPack
     with pack.open("rb") as file:
         signature, version, count = struct.unpack(">4sII", file.read(12))
@@ -181,14 +196,15 @@ def save_pack(stream, staging, digest):
     return pack, count, pack_id
 
 
-def read_existing(parent, name, limit):
+@contextmanager
+def existing_file(parent, name, limit):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
-            return None
+            raise BadPack
         with os.fdopen(fd, "rb", closefd=False) as file:
-            return file.read(limit + 1)
+            yield file
     finally:
         os.close(fd)
 
@@ -211,12 +227,14 @@ def existing(parent, repo, commit, receipt):
             if origin["inode"] != info.st_ino or info.st_dev != receipt.stat().st_dev:
                 return None
             dotgit = stack.enter_context(directory(".git", parent=dest))
-            if read_existing(dotgit, "lantern-origin", 512) != marker:
-                return None
+            with existing_file(dotgit, "lantern-origin", 512) as file:
+                if file.read(513) != marker:
+                    return None
             objects = stack.enter_context(directory("objects", parent=dotgit))
             packs = stack.enter_context(directory("pack", parent=objects))
-            data = read_existing(packs, "pack-" + pack_id + ".pack", PACK_LIMIT)
-            if data is not None and hashlib.sha256(data).hexdigest() == digest:
+            with existing_file(packs, "pack-" + pack_id + ".pack", PACK_LIMIT) as file:
+                _, checksum = hash_pack(file)
+            if checksum == digest:
                 return digest
     except (OSError, ValueError, KeyError, TypeError):
         pass
