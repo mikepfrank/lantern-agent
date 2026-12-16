@@ -2,7 +2,9 @@
 
 ## Current state
 
-**December 15, 2026 (US Central).** The Lightsail chat worker and coding broker run `c29eeff` from `codex/review-extract-provenance`. The signed-in web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). This worker was installed from a Git archive. Check that the remote main branch includes the release before using the main-only updater.
+**December 15, 2026 (US Central).** The Lightsail chat worker and coding broker run `fb6d265` from `codex/large-repository-clones`, including the review evidence changes in `c29eeff`. The signed-in web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). This worker was installed from a Git archive. Check that the remote main branch includes the release before using the main-only updater.
+
+**Larger approved clones.** The persistent coding workspace grew from 2 to 10 GiB. The worker and offline receiver now allow a 192 MiB shallow pack, 1,280 MiB of expanded files and 131,072 tree entries per revision. Isolated Lightsail checkouts of 46,184 and 100,564 files took 51 and 83 seconds respectively. Both matched the approved revisions and expected byte totals. Retrying each returned `already_present`. The [deployment guide](deploy/README.md#approved-repository-clones) lists staging capacity and time limits.
 
 **Review evidence.** The live [coding image and broker](deploy/README.md#coding-environment) verified both existing text extracts against approved PDF deliveries. The candidate image also detected an edited file. The worker can redirect contradictory Sonnet denials to the operator question channel. The [test backlog](TEST_BACKLOG.md#reviewer-follow-up-lower-priority) tracks reviewer behavior on future room proposals.
 
