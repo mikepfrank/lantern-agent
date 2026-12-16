@@ -1,4 +1,4 @@
-"""Validate a shallow Git pack and publish an editable checkout inside the offline container."""
+"""Validate and publish a shallow Git checkout or a selection of raw repository files offline."""
 
 from contextlib import ExitStack, closing, contextmanager
 import ctypes
@@ -18,6 +18,10 @@ import sys
 PACK_LIMIT = 192 * 1024 * 1024
 TREE_LIMIT = 1280 * 1024 * 1024
 ENTRY_LIMIT = 131072
+HEADER_LIMIT = 256 * 1024
+SELECTION_LIMIT = 64 * 1024 * 1024
+FILE_LIMIT = 16 * 1024 * 1024
+FILE_COUNT = 64
 # A Git tree entry uses up to 255 bytes of name plus mode, separators and ID.
 OBJECT_OVERHEAD = ENTRY_LIMIT * 284 + 4 * 1024 * 1024
 CLONED, ALREADY_PRESENT, OCCUPIED, BAD_PACK, STORAGE_ERROR = 0, 10, 11, 12, 13
@@ -253,7 +257,127 @@ def publish(stage, parent, commit):
     return True
 
 
-def receive(stream, volume, repo, commit, digest):
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise BadPack
+    return fields
+
+
+def selection_manifest(header, repo, commit, digest):
+    if len(header) > HEADER_LIMIT or not header.endswith(b"\n"):
+        raise BadPack
+    try:
+        value = json.loads(header.decode("utf-8"), object_pairs_hook=unique_fields)
+    except RecursionError as exc:
+        raise BadPack from exc
+    if (not isinstance(value, dict) or set(value) != {"repository", "commit", "files"}
+            or value["repository"] != repo or value["commit"] != commit):
+        raise BadPack
+    files = value["files"]
+    if not isinstance(files, list) or not 1 <= len(files) <= FILE_COUNT:
+        raise BadPack
+    prefix = f"/work/selections/{repo}/{commit}/{digest}/"
+    seen = set()
+    previous = ""
+    total = 0
+    for item in files:
+        if not isinstance(item, dict) or set(item) != {"path", "size_bytes", "sha"}:
+            raise BadPack
+        name, size, sha = item["path"], item["size_bytes"], item["sha"]
+        if (not isinstance(name, str) or name <= previous or not name.isprintable()
+                or "\\" in name or len(name.encode()) > 384 or len(prefix + name) > 512
+                or type(size) is not int or not 0 <= size <= FILE_LIMIT
+                or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)):
+            raise BadPack
+        parts = name.split("/")
+        # Reject absolute paths, empty components, traversal, Git metadata,
+        # and a second file attempting to use an earlier file as a directory.
+        if (len(parts) > 24 or any(p.casefold() in ("", ".", "..", ".git")
+                                   or len(p.encode()) > 255 for p in parts)
+                or any(parent in seen for parent in Path(name).parents)):
+            raise BadPack
+        previous = name
+        seen.add(Path(name))
+        total += size
+        if total > SELECTION_LIMIT:
+            raise BadPack
+    return files
+
+
+def write_selection(stream, stage, repo, commit, digest):
+    header = stream.readline(HEADER_LIMIT + 1)
+    files = selection_manifest(header, repo, commit, digest)
+    checksum = hashlib.sha256(header)
+    # Only the fixed receiver has access to this fresh private staging tree.
+    # There are no archive members, links, executable modes or Git operations.
+    for item in files:
+        target = stage / item["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        remaining = item["size_bytes"]
+        blob = hashlib.sha1(f"blob {remaining}\0".encode("ascii"))
+        with target.open("xb") as file:
+            while remaining:
+                block = stream.read(min(remaining, 65536))
+                if not block:
+                    raise BadPack
+                checksum.update(block)
+                blob.update(block)
+                file.write(block)
+                remaining -= len(block)
+            if blob.hexdigest() != item["sha"]:
+                raise BadPack
+            file.flush()
+            os.fsync(file.fileno())
+    if stream.read(1) or checksum.hexdigest() != digest:
+        raise BadPack
+
+
+def same_selection(stage, dest):
+    # For retries, check the exact staged bytes and the full directory shape.
+    # Open all existing entries relative to pinned parents, without following links.
+    expected = {p.name: p for p in stage.iterdir()}
+    with os.scandir(dest) as entries:
+        for entry in entries:
+            source = expected.pop(entry.name, None)
+            if source is None:
+                return False
+            if source.is_dir():
+                with directory(entry.name, parent=dest) as child:
+                    if not same_selection(source, child):
+                        return False
+            else:
+                with existing_file(dest, entry.name, FILE_LIMIT) as actual, source.open("rb") as original:
+                    if os.fstat(actual.fileno()).st_mode & 0o111:
+                        return False
+                    while block := original.read(65536):
+                        if block != actual.read(len(block)):
+                            return False
+                    if actual.read(1):
+                        return False
+    return not expected
+
+
+def publish_selection(stage, volume, repo, commit, digest):
+    with ExitStack() as stack:
+        parent = stack.enter_context(directory(volume / "files"))
+        try:
+            for part in ("selections", *repo.split("/"), commit):
+                parent = stack.enter_context(directory(part, parent=parent, create=True))
+        except (FileExistsError, NotADirectoryError):
+            return OCCUPIED
+        if publish(stage, parent, digest):
+            return CLONED
+        try:
+            with directory(digest, parent=parent) as dest:
+                if same_selection(stage, dest):
+                    return ALREADY_PRESENT
+        except (OSError, ValueError):
+            pass
+        return OCCUPIED
+
+
+def receive(stream, volume, repo, commit, digest, *, selection=False):
     import fcntl
     if (repo.endswith((".", ".git")) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?/[a-z0-9_][a-z0-9._-]{0,99}", repo)
             or not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
@@ -272,6 +396,9 @@ def receive(stream, volume, repo, commit, digest):
         stack.callback(shutil.rmtree, stage, True)
         stack.callback(pack.unlink, missing_ok=True)
         try:
+            if selection:
+                write_selection(stream, stage, repo, commit, digest)
+                return publish_selection(stage, volume, repo, commit, digest)
             pack, count, pack_id = save_pack(stream, staging, digest)
             parent = stack.enter_context(directory(volume / "files"))
             try:
@@ -319,7 +446,9 @@ def receive(stream, volume, repo, commit, digest):
 
 if __name__ == "__main__":
     try:
-        outcome = receive(sys.stdin.buffer, Path("/volume"), *sys.argv[1:])
+        selection = sys.argv[1:2] == ["--selection"]
+        args = sys.argv[2:] if selection else sys.argv[1:]
+        outcome = receive(sys.stdin.buffer, Path("/volume"), *args, selection=selection)
     except OSError:
         outcome = STORAGE_ERROR
     sys.exit(outcome)

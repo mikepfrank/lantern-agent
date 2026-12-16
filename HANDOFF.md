@@ -1,5 +1,11 @@
 # Lantern project handoff
 
+## Ready for review · repository browsing and selective import
+
+Local branch `codex/repository-browse-import` adds `browse_repository` and `import_repository_files`. Mike requested review before deployment. The live services and existing approvals are unchanged. A future rollout needs the matching coding image, broker, room and worker. [Usage and limits](deploy/README.md#browsing-and-selecting-repository-files)
+
+In a temporary Linux workspace, the public `openai/math` snapshot at `d8a83e95f2784780115951f4e26343f0de305676` returned 16,282 entries under `preprints`. The December 11 path filter selected 12 PDFs totaling 13,528,914 bytes. The local receiver verified and published the selection and recognized an identical retry. The live acceptance test remains open. Use the existing standing grant to find a paper, import it by number, verify its receipt and read a page.
+
 ## Current state
 
 **December 15, 2026 (US Central).** The Lightsail chat worker and coding broker run `fb6d265` from `codex/large-repository-clones`, including the review evidence changes in `c29eeff`. The signed-in web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). This worker was installed from a Git archive. Check that the remote main branch includes the release before using the main-only updater.

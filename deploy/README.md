@@ -355,6 +355,24 @@ The worker allows up to 180 seconds for the transfer. The offline checkout helpe
 
 For an acceptance check, let Lantern request a repository he wants to study. The example `lsernau/grh-lean` needs no special configuration. Inspect the reason, branch and displayed commit in the room, choose one-time approval, then have Lantern use the grant ID. Compare the receipt's commit to `git rev-parse HEAD` in the delivered directory and ask him to identify one tracked file he can read there.
 
+### Browsing and selecting repository files
+
+Install the matching coding image, broker, signed-in room and worker together. The same repository grant governs both tools. Browsing consumes no delivery. A one-time grant permits one selection or full checkout at the displayed commit. A standing grant lets Lantern start at the current branch tip even if the original full clone exceeded its size limit. For the original commit, start with `approved_revision=true`. Every listing and its descendants stay on the same resolved commit, even if the branch moves. Start again with just the grant ID to refresh.
+
+For a public repository with a `preprints` folder, the following example uses illustrative IDs. Supply the usual rationale for each call.
+
+1. Call `browse_repository` with `{"grant_id":9}`. Find the entry number for `preprints` in `untrusted_entries`.
+2. If the root listing is 41 and the folder is entry 9, call `browse_repository` with `{"grant_id":9,"listing_id":41,"directory":9,"recursive":true,"query":"December-11-2026/paper.pdf"}`. Inspect the paths, sizes and commit. The query is a case-insensitive substring of each repository-relative path. Only that directory's metadata is fetched. Filtering happens locally.
+3. To page through a saved listing, repeat its **new** listing ID, the grant ID and the same query with `next_offset` as `offset`. Each page shows up to 24 entries. Entry numbers remain stable across searches and pages of the same listing.
+4. If the new listing is 42, use `import_repository_files` with `{"grant_id":9,"listing_id":42,"entries":[7,35]}` for two chosen file numbers. To select every file below a directory, select its number in a recursive listing, or open that directory recursively and supply `"whole_directory":true` in place of `entries`. **Directory selection includes all descendants**, even those hidden by a query or pagination.
+5. Check the receipt's commit, file count, sizes and SHA-256 values. Append a file's repository-relative path to the returned root to use `view_pdf_page` or supervised `coding_run`. The receipt establishes what was delivered. The separate PDF text-extract comparison applies only to ordinary file imports in `/work/imports`.
+
+The host rejects truncated trees and listings over 25,000 entries or 8 MiB of metadata. Browse a narrower directory in that case. The room keeps its latest 16 listings plus any needed for unconfirmed deliveries. If a listing expires, browse again and recheck the commit and numbers.
+
+Each selection permits up to 64 regular files, 16 MiB per file and 64 MiB total. Symlinks and submodules cannot be selected. There is no Git checkout, build step or Git LFS expansion. Downloads must match each listed Git blob ID and size. The offline helper verifies the transfer again and publishes all files together under `/work/selections/<owner>/<repo>/<commit>/<bundle-sha256>/`, preserving relative paths. It never replaces an existing directory. Selections share clone staging and the existing offline workspace quota.
+
+If a delivery reply is lost, use `repository_clone_status` with the grant number as `request_id`. Repeat the operation and arguments in `unconfirmed_deliveries` with a fresh rationale. A pending delivery reserves the one-time permission. Review an occupied or edited destination before considering a new approval.
+
 ## GitHub sync and draft pull requests
 
 From the reviewed source archive on Lightsail, run `sudo bash deploy/install-github.sh FULL_GIT_REVISION` after provisioning the coding environment. Then activate the matching chat worker with `sudo bash deploy/install.sh --worker-only FULL_GIT_REVISION`. This enables the tools on the shared conversation, including after resume and compaction.

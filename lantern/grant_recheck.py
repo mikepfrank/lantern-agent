@@ -16,7 +16,7 @@ _GAP = re.compile(
     r"\b(?:grant|authorization|permission|approval|receipt|attestation)\b|"
     r"\b(?:grant|authorization|permission|approval|receipt)\b[^.\n]{0,75}"
     r"\b(?:missing|unverified|unconfirmed|absent|unavailable)\b", re.I)
-_RESOURCE = re.compile(r"\b(?:repositor(?:y|ies)|clone|checkout|dataset|import(?:ed)?)\b|/work/(?:repos|imports)/", re.I)
+_RESOURCE = re.compile(r"\b(?:repositor(?:y|ies)|clone|checkout|dataset|import(?:ed)?)\b|/work/(?:repos|imports|selections)/", re.I)
 
 
 def _delivered(lookup):

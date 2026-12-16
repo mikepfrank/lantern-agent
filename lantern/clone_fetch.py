@@ -62,8 +62,9 @@ def _identity(value):
 def _response(host, method, path, *, headers, body=None):
     headers = {"User-Agent": "Lantern-Research-Clone/1", "Connection": "close",
                "Accept-Encoding": "identity", **headers}
-    # Upload-pack may need time to prepare a large revision before the first byte.
-    with closing(_PublicConnection(host, port=443, timeout=30 if method == "POST" else 8)) as connection:
+    # Git packs and raw files can take longer than small metadata calls.
+    timeout = 30 if method == "POST" or host == "raw.githubusercontent.com" else 8
+    with closing(_PublicConnection(host, port=443, timeout=timeout)) as connection:
         connection.request(method, path, body=body, headers=headers)
         with connection.getresponse() as response:
             if response.status != 200:

@@ -629,9 +629,9 @@ function renderCloneGrant(card, item) {
   importText(card, "p", "Branch · " + item.branch);
   importText(card, "code", "Requested commit · " + item.commit);
   importText(card, "p", "Lantern’s purpose · " + item.purpose);
-  const scope = item.status === "pending" ? "Approve the displayed commit once, or allow future commits from this branch."
+  const scope = item.status === "pending" ? "Allow browsing and one file selection or clone at this commit, or allow repeated selections and clones from this branch."
     : item.status === "denied" ? "Denied." : item.status === "revoked" ? "Revoked."
-    : item.mode === "standing" ? "Updates approved for this branch." : "Only this commit is approved.";
+    : item.mode === "standing" ? "Browsing, selections and clones approved for this branch." : "Browse this commit and import one selection or clone.";
   importText(card, "p", scope).className = "import-scope";
 }
 
@@ -701,8 +701,13 @@ function renderGrants(panel, page) {
       importText(record, "strong", name + " · " + receipt.size_bytes.toLocaleString() + " bytes");
       importText(record, "p", receipt.path);
       if (panel === clones) {
-        if (receipt.previous_commit) importText(record, "p", "Previous commit · " + receipt.previous_commit);
-        importText(record, "code", "Delivered commit · " + receipt.commit);
+        if (receipt.delivery_kind === "selected_files") {
+          importText(record, "p", "Selected files · " + receipt.file_count);
+          importText(record, "code", "Source commit · " + receipt.commit);
+        } else {
+          if (receipt.previous_commit) importText(record, "p", "Previous commit · " + receipt.previous_commit);
+          importText(record, "code", "Delivered commit · " + receipt.commit);
+        }
       } else {
         importText(record, "p", receipt.url);
         if (receipt.final_url !== receipt.url) importText(record, "p", "Final URL · " + receipt.final_url);

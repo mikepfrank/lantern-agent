@@ -17,7 +17,7 @@ _ERROR_FIELDS = {"error", "error_code", "judgment", "review_id", "question"}
 # Revisit this list when adding a tool; an unknown tool only gets a reference.
 _ORDINARY = frozenset("""
     chess_analyze budget_status provider_stats set_provider_route web_search read_web_page
-    import_file clone_repository file_import_status repository_clone_status github_sync
+    import_file clone_repository browse_repository import_repository_files file_import_status repository_clone_status github_sync
     github_open_draft request_file_import request_repository_clone heartbeat schedule_status
     cancel_alarm workspace_list x_read_post x_search_recent x_user_posts x_related_posts x_view_image
 """.split())

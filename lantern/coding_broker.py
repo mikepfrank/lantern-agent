@@ -38,6 +38,7 @@ IMPORT_LIMIT = 16 * 1024 * 1024
 CLONE_PACKS = Path("/var/lib/lantern-imports/clone-packs")
 PACK_LIMIT = 192 * 1024 * 1024
 CHECKOUT_LIMIT = 1280 * 1024 * 1024
+SELECTION_LIMIT = 64 * 1024 * 1024 + 256 * 1024  # Blob bytes plus the manifest line.
 
 
 class PdfPage(NamedTuple):
@@ -69,7 +70,12 @@ class RepoClone(NamedTuple):
     sha256: str
 
 
-def clone_request(repo, commit, sha256):
+class RepoSelection(RepoClone):
+    """An import of selected blobs, using the clone spool and isolated receiver."""
+    __slots__ = ()
+
+
+def clone_request(repo, commit, sha256, *, selection=False):
     if (not isinstance(repo, str) or repo.endswith((".", ".git")) or not re.fullmatch(
             r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?/[a-z0-9_][a-z0-9._-]{0,99}", repo)):
         raise BadRequest("Use the canonical GitHub owner/repository from the grant.")
@@ -77,7 +83,7 @@ def clone_request(repo, commit, sha256):
         raise BadRequest("The host must supply the full approved commit.")
     if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
         raise BadRequest("The host must supply the full verified pack digest.")
-    return RepoClone(repo, commit, sha256)
+    return (RepoSelection if selection else RepoClone)(repo, commit, sha256)
 
 
 def import_request(filename, sha256):
@@ -123,6 +129,8 @@ def open_import_object(request):
     # This directory has an operator-owned parent. Never pass its worker-owned
     # filenames to Docker, which would resolve them with daemon privileges.
     directory, limit = (CLONE_PACKS, PACK_LIMIT) if isinstance(request, RepoClone) else (IMPORT_OBJECTS, IMPORT_LIMIT)
+    if isinstance(request, RepoSelection):
+        limit = SELECTION_LIMIT
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
     try:
         fd = os.open(directory / request.sha256, flags)
@@ -237,6 +245,8 @@ def read_command(conn):
             return import_request(body["import_filename"], body["sha256"])
         if type(body) is dict and set(body) == {"clone_repo", "commit", "sha256"}:
             return clone_request(body["clone_repo"], body["commit"], body["sha256"])
+        if type(body) is dict and set(body) == {"selection_repo", "commit", "sha256"}:
+            return clone_request(body["selection_repo"], body["commit"], body["sha256"], selection=True)
         if type(body) is not dict or set(body) != {"command"}:
             raise ValueError
         command = body["command"]
@@ -282,10 +292,13 @@ def create_args(image, request=None):
     if isinstance(request, RepoClone):
         # One filesystem mount lets the helper publish a whole checkout atomically.
         # Its private staging sibling is absent from ordinary coding containers.
+        selection = isinstance(request, RepoSelection)
+        limit = IMPORT_LIMIT if selection else CHECKOUT_LIMIT
         return [*args, "--volume", f"{VOLUME}:/volume:rw,z", "--workdir=/",
-                f"--ulimit=fsize={CHECKOUT_LIMIT}:{CHECKOUT_LIMIT}", "--env=HOME=/tmp",
+                f"--ulimit=fsize={limit}:{limit}", "--env=HOME=/tmp",
                 "--entrypoint=/usr/local/bin/python3", image, "-I",
-                "/opt/lantern/receive_clone.py", request.repo, request.commit, request.sha256]
+                "/opt/lantern/receive_clone.py", *(["--selection"] if selection else []),
+                request.repo, request.commit, request.sha256]
     if isinstance(request, FileImport):
         return [*args, "--volume", f"{VOLUME}/files:/work:rw,z", "--workdir=/",
                 f"--ulimit=fsize={IMPORT_LIMIT}:{IMPORT_LIMIT}", "--env=HOME=/tmp",
@@ -427,6 +440,15 @@ def _execute(conn, command, image, import_data):
                     # The fixed helper signals the outcome by exit code. No source
                     # bytes, workspace text or process output become a receipt.
                     code = result["exit_code"]
+                    if isinstance(command, RepoSelection):
+                        if code in (0, 10):
+                            return {"path": f"/work/selections/{command.repo}/{command.commit}/{command.sha256}",
+                                    "status": "imported" if code == 0 else "already_present"}
+                        if code in (11, 12):
+                            return {"error": ("The selection destination is occupied and has been preserved."
+                                              if code == 11 else "The selection failed path, size or hash validation."),
+                                    "definitive": True}
+                        return {"error": "Selection delivery was interrupted or ran out of space. Retry the same selection."}
                     if isinstance(command, RepoClone):
                         if code in (0, 10):
                             return {"path": f"/work/repos/{command.repo}/{command.commit}",

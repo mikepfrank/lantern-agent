@@ -689,13 +689,15 @@ class Supervisor:
                 resource_facts["file_import_grant"] = self.import_evidence(args)
             except ValueError as exc:
                 resolution_error = str(exc)
-        if name == "clone_repository":
+        if name in ("clone_repository", "browse_repository", "import_repository_files"):
             try:
                 if self.clone_evidence is None:
                     raise ValueError("Repository grants are unavailable in this room.")
-                grant = self.clone_evidence(args, self.thread + "/" + call_id)
+                grant = self.clone_evidence(args, self.thread + "/" + call_id, tool=name)
                 resource_facts["repository_grant"] = grant
                 args = {**args, "target_commit": grant["target_commit"]}
+                if name == "import_repository_files":
+                    args["selection_digest"] = grant["selection_digest"]
             except ValueError as exc:
                 resolution_error = str(exc)
             except (sqlite3.Error, OSError):

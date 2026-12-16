@@ -35,6 +35,19 @@ def checkout_path(repository, commit):
     return f"/work/repos/{repository}/{commit}"
 
 
+def selection_path(repository, commit, digest):
+    return f"/work/selections/{repository}/{commit}/{digest}"
+
+
+def selection_receipt(row, scope, *, details=False):
+    files = json.loads(row["files"])
+    return {"grant_id": scope["id"], "repository": scope["repository"], "branch": scope["branch"],
+            "delivery_kind": "selected_files", "commit": row["tip"], "file_count": len(files),
+            "size_bytes": row["size_bytes"], "sha256": row["sha256"], "delivered_at": row["delivered_at"],
+            "path": selection_path(scope["repository"], row["tip"], row["sha256"]),
+            **({"files": files} if details else {})}
+
+
 class CloneGrants:
     def __init__(self, state):
         self.path = state / "repository-clones.sqlite"
@@ -53,6 +66,16 @@ class CloneGrants:
                 CREATE INDEX IF NOT EXISTS clone_deliveries ON deliveries(grant_id,id);
                 CREATE TABLE IF NOT EXISTS calls (
                     key TEXT PRIMARY KEY, delivery_id INTEGER NOT NULL REFERENCES deliveries(id));
+                CREATE TABLE IF NOT EXISTS repository_listings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, grant_id INTEGER NOT NULL REFERENCES grants(id),
+                    tip TEXT NOT NULL, directory TEXT NOT NULL, recursive INTEGER NOT NULL,
+                    entries BLOB NOT NULL, UNIQUE(grant_id,tip,directory,recursive));
+                CREATE TABLE IF NOT EXISTS selections (
+                    id INTEGER PRIMARY KEY, grant_id INTEGER NOT NULL REFERENCES grants(id),
+                    tip TEXT NOT NULL, manifest TEXT NOT NULL, listing_id INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL, files TEXT NOT NULL, retry TEXT,
+                    size_bytes INTEGER NOT NULL, status TEXT NOT NULL, delivered_at TEXT,
+                    UNIQUE(grant_id,tip,manifest));
             """)
 
     @contextmanager
@@ -88,7 +111,9 @@ class CloneGrants:
             if not reopen:
                 known = db.execute("""SELECT * FROM grants WHERE repository_id=? AND repository=? AND branch=?
                     AND tip=? ORDER BY id DESC LIMIT 1""", (*scope, tip)).fetchone()
-                if known:
+                # After one selection, another delivery needs a new decision.
+                if known and not (known["status"] == "fulfilled" and db.execute(
+                        "SELECT 1 FROM selections WHERE grant_id=? AND status='delivered'", (known["id"],)).fetchone()):
                     return _entry(known)
             if db.execute("SELECT count(*) FROM grants WHERE status='pending'").fetchone()[0] >= 16:
                 raise ValueError("The room has 16 pending repository requests. Resolve one before adding another.")
@@ -120,7 +145,9 @@ class CloneGrants:
                     branch = json.dumps(row["branch"], ensure_ascii=False)
                     scope = "this commit only" if mode == "once" else "standing permission for future updates on this branch"
                     text = (f"The operator approved repository clone grant #{request_id} for {row['repository']} "
-                            f"on branch {branch} at {row['tip']} ({scope}). Use clone_repository with grant_id {request_id}.")
+                            f"on branch {branch} at {row['tip']} ({scope}). Use clone_repository with grant_id {request_id}. "
+                            "Alternatively, browse_repository can list files before import_repository_files. "
+                            "One-time permission covers one selection or one full clone.")
                     room.record_import_approval(db, "repository", request_id, mode, text)
             elif (row["status"], row["mode"]) != (status, mode):
                 raise ValueError("This request already has a decision. Refresh the room.")
@@ -145,8 +172,14 @@ class CloneGrants:
         rows = db.execute("""SELECT d.*,g.repository,g.branch FROM deliveries d JOIN grants g ON g.id=d.grant_id
             WHERE d.status='delivered' AND (? IS NULL OR d.grant_id=?) ORDER BY d.id DESC LIMIT 25""",
                           (grant_id, grant_id))
-        return [self.receipt(r, {"id": r["grant_id"], "repository": r["repository"], "branch": r["branch"]})
-                for r in rows]
+        receipts = [self.receipt(r, {"id": r["grant_id"], "repository": r["repository"], "branch": r["branch"]})
+                    for r in rows]
+        selections = db.execute("""SELECT s.*,g.repository,g.branch FROM selections s JOIN grants g ON g.id=s.grant_id
+            WHERE s.status='delivered' AND (? IS NULL OR s.grant_id=?) ORDER BY s.id DESC LIMIT 25""",
+                                (grant_id, grant_id))
+        receipts.extend(selection_receipt(r, {"id": r["grant_id"], "repository": r["repository"],
+                                              "branch": r["branch"]}) for r in selections)
+        return sorted(receipts, key=lambda r: r["delivered_at"], reverse=True)[:25]
 
     def overview(self):
         with self.connect() as db:
@@ -163,7 +196,19 @@ class CloneGrants:
             row = db.execute("SELECT * FROM grants WHERE id=?", (_id(request_id),)).fetchone()
             if row is None:
                 raise ValueError("Unknown repository request.")
-            return {**_entry(row), "receipts": self._receipts(db, request_id)}
+            result = {**_entry(row), "receipts": self._receipts(db, request_id)}
+            if row["status"] == "approved":
+                # A lost reply can leave a reservation even after the original
+                # call has scrolled away. Offer only the exact pinned retry.
+                pending = [{"commit": r["tip"], "tool": "clone_repository", "arguments": {"grant_id": request_id}}
+                           for r in db.execute("""SELECT tip FROM deliveries WHERE grant_id=?
+                                                   AND status='prepared' ORDER BY id DESC LIMIT 1""", (request_id,))]
+                pending.extend({"commit": r["tip"], "tool": "import_repository_files", "arguments": json.loads(r["retry"])}
+                               for r in db.execute("""SELECT tip,retry FROM selections WHERE grant_id=?
+                                   AND status='prepared' AND retry IS NOT NULL ORDER BY id DESC LIMIT 5""", (request_id,)))
+                if pending:
+                    result["unconfirmed_deliveries"] = pending
+            return result
 
     @staticmethod
     def scope(db, grant_id):
@@ -184,11 +229,15 @@ class CloneGrants:
             AND (status='prepared' OR (status='delivered' AND ?='once')) ORDER BY id DESC LIMIT 1""",
                           (scope["id"], scope["mode"])).fetchone()
 
-    def evidence(self, args, call_key):
+    def evidence(self, args, call_key, *, tool="clone_repository"):
+        if tool in ("browse_repository", "import_repository_files"):
+            from .repository_selection import selection_evidence
+            return selection_evidence(self, tool, args)
         if set(args) != {"grant_id"}:
             raise ValueError("Supply only the numeric clone grant_id.")
         with self.connect() as db:
             grant = self.scope(db, args["grant_id"])
+            self.check_clone_available(db, grant)
             prior = self.prior(db, grant, call_key)
             previous = db.execute("""SELECT tip FROM deliveries WHERE grant_id=? AND status='delivered'
                 ORDER BY id DESC LIMIT 1""", (grant["id"],)).fetchone()
@@ -206,7 +255,16 @@ class CloneGrants:
                 "previous_commit": previous["tip"] if previous else None,
                 "destination": checkout_path(grant["repository"], target)}
 
+    @staticmethod
+    def check_clone_available(db, grant):
+        if grant["mode"] == "once" and db.execute(
+                "SELECT 1 FROM selections WHERE grant_id=? AND status IN ('prepared','delivered')",
+                (grant["id"],)).fetchone():
+            raise ValueError("This one-time grant is reserved for a file selection. Check repository_clone_status.")
+
     def pending_objects(self):
         with self.connect() as db:
             return {r[0] for r in db.execute("""SELECT DISTINCT d.sha256 FROM deliveries d JOIN grants g
-                ON d.grant_id=g.id WHERE d.status='prepared' AND g.status='approved'""")}
+                ON d.grant_id=g.id WHERE d.status='prepared' AND g.status='approved'
+                UNION SELECT s.sha256 FROM selections s JOIN grants g ON g.id=s.grant_id
+                WHERE s.status='prepared' AND g.status='approved'""")}

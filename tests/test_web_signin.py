@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from hashlib import sha256
+from hashlib import sha1, sha256
+from io import BytesIO
 from http.client import HTTPConnection
 import json
 from pathlib import Path
@@ -10,7 +11,10 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from lantern import file_imports
+from deploy.coding.receive_clone import write_selection
+from lantern import file_imports, repository_clones, repository_fetch
+from lantern.clone_grants import selection_path
+from lantern.coding_broker import pdf_request
 from lantern.attachments import parse_image
 from lantern.pdf_tool import view_pdf_page
 from lantern.web import RoomServer, SESSION_COOKIE, canonical_origin
@@ -266,9 +270,57 @@ class WebSignInTests(unittest.TestCase):
                                             (last, again["id"], "this commit only")):
                 self.assertEqual("system", event["role"])
                 for expected in (f"#{grant_id}", "example/science", "research", remote["commit"], scope,
-                                 "clone_repository"):
+                                 "clone_repository", "browse_repository", "import_repository_files"):
                     self.assertIn(expected, event["text"])
             self.assertEqual(2, server.store.status()["queued"])
+
+    def test_selection_in_signed_in_room_produces_a_viewable_pdf_path(self):
+        document = two_page_pdf()
+        entry = {"path": "papers/study.pdf", "type": "blob", "mode": "100644", "size": len(document),
+                 "sha": sha1(f"blob {len(document)}\0".encode() + document).hexdigest()}
+        spool = self.state / "packs"
+        spool.mkdir()
+        def stage(repo, identity, tip, files, dest):
+            with dest.open("wb") as stream, patch.object(repository_fetch, "_repository", return_value={"id": identity}), \
+                    patch.object(repository_fetch, "_response", return_value=BytesIO(document)):
+                return repository_fetch._download(repo, identity, tip, files, stream)
+
+        def deliver(sock, repo, tip, digest):
+            with (spool / digest).open("rb") as stream:
+                write_selection(stream, self.state, repo, tip, digest)
+            self.assertEqual((self.state / entry["path"]).read_bytes(), document)
+            return {"status": "imported", "path": selection_path(repo, tip, digest)}
+
+        with listening(self.state) as server, patch.object(repository_clones, "PACKS", spool), \
+                patch("lantern.repository_selection.list_tree", return_value=[entry]), \
+                patch("lantern.repository_selection.fetch_selection", side_effect=stage), \
+                patch("lantern.repository_selection.deliver_selection", side_effect=deliver):
+            server.auth.set_password(PASSWORD)
+            cookie = self.sign_in(server)
+            grants = server.clone_grants
+            number = grants._request("example/research", 24, "main", "a" * 40, "Read preprints.")["id"]
+            route = "/api/repository-clones"
+            self.assertEqual(200, request(server, "POST", f"{route}/{number}/decide",
+                                          body={"decision": "allow_once"}, headers=cookie)[0])
+            def call(name, **args):
+                args["grant_id"] = number
+                facts = grants.evidence(args, name, tool=name)
+                args.update({k: facts[k] for k in ("target_commit", "selection_digest") if k in facts})
+                return repository_clones.clone_tool(grants, "test", name, args, name)
+            listing = call("browse_repository", recursive=True)
+            receipt = call("import_repository_files", listing_id=listing["listing_id"], entries=[1])
+            overview = request(server, "GET", route, headers=cookie)[2]
+            self.assertEqual(overview["grants"], [])
+            [shown] = overview["receipts"]
+            self.assertEqual((shown["path"], shown["file_count"]), (receipt["path"], 1))
+            self.assertNotIn("files", shown)
+            path = pdf_request(receipt["path"] + "/" + receipt["files"][0]["path"], 1).path
+            image = parse_image(upload(png()))
+            with patch("lantern.pdf_client.render_pdf_page", return_value=(image, 2)) as render:
+                page = view_pdf_page({"path": path, "page": 1}, socket_path="test", heritage_enabled=False,
+                                     store=server.store, thread_id="room", call_id="study")
+            render.assert_called_once_with("test", path, 1)
+            self.assertEqual(page["page_count"], 2)
 
     def test_failed_notice_rolls_back_the_grant_and_retry_survives_restart(self):
         with listening(self.state) as server:

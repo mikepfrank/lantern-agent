@@ -162,6 +162,16 @@ class RepositoryApprovalTests(unittest.TestCase):
         self.assertEqual(self.fetch.call_count, 2)
         self.assertEqual(list(self.spool.iterdir()), [])
 
+    def test_uncertain_one_time_clone_stays_reserved_after_occupied_retry(self):
+        number = self.request()["id"]
+        self.grants.decide(number, "allow_once")
+        self.client.side_effect = [{"error": "lost reply"}, {"error": "occupied", "definitive": True}]
+        self.assertIn("error", self.clone(number, "uncertain"))
+        self.assertIn("error", self.clone(number, "retry"))
+        self.assertEqual(len(self.grants.pending_objects()), 1)
+        with self.assertRaisesRegex(ValueError, "full checkout"):
+            self.grants.evidence({"grant_id": number}, "browse", tool="browse_repository")
+
     def test_revocation_during_fetch_and_definitive_failure(self):
         number = self.request()["id"]
         self.grants.decide(number, "allow_once")

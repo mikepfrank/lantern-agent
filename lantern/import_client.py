@@ -56,7 +56,7 @@ def _deliver(socket_path, fields, path, success, *, seconds=DEADLINE_SECONDS):
     if (set(body) == {"path", "status"} and body["path"] == path
             and body["status"] in (success, "already_present")):
         return body
-    definite = (success == "cloned" and set(body) == {"error", "definitive"}
+    definite = (("clone_repo" in fields or "selection_repo" in fields) and set(body) == {"error", "definitive"}
                 and body["definitive"] is True)
     if (set(body) == {"error"} or definite) and isinstance(body["error"], str) and 0 < len(body["error"]) <= 250:
         return body
