@@ -1,12 +1,14 @@
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from lantern.__main__ import qwen_limit
 from lantern.budget import Budget, BudgetUnavailable, units
 from lantern.independent_tools import BUDGET_TOOL, RESEARCH_TOOL, budget_status, can_start_request, web_search
 from lantern.local_time import central_time
@@ -64,6 +66,36 @@ class IndependentToolsTests(unittest.TestCase):
             ledger.settle(request, Decimal("0.002"))
             self.assertTrue(can_start_request(ledger, vendors))
             self.assertFalse(can_start_request(ledger, ReviewerVendors(state, Decimal("0"))))
+
+    def test_higher_room_limit_keeps_todays_charges_holds_and_separate_trial_limits(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LANTERN_QWEN_DAILY_USD="15"):
+            state = Path(folder)
+            vendors = ReviewerVendors(state, Decimal("5"))
+            path = state / "usage.sqlite"
+            old = Budget(path, Decimal("1"))
+            with closing(sqlite3.connect(path)) as db, db:
+                day = datetime.now(timezone.utc).date().isoformat()
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("spent", day, units(Decimal("9")), units(Decimal("9"))))
+            old.reserve({})
+            self.assertFalse(can_start_request(old, vendors))
+            raised = Budget(path, Decimal("1"), daily_usd=qwen_limit())
+            status = budget_status({}, raised, vendors)
+            self.assertEqual(status["openrouter"]["limit_usd"], "15")
+            self.assertEqual(status["openrouter"]["available_usd"], "5")
+            self.assertEqual(status["supervisors"]["limit_usd"], "5")
+            self.assertEqual(Budget(state / "trial.sqlite", Decimal("1")).daily_usd, Decimal("10"))
+            for _ in range(5):
+                self.assertTrue(can_start_request(raised, vendors))
+                raised.reserve({})
+            self.assertFalse(can_start_request(raised, vendors))
+            with self.assertRaises(BudgetUnavailable):
+                raised.reserve({})
+
+    def test_invalid_qwen_limit_is_rejected(self):
+        for value in ("bad", "NaN", "-1", "Infinity", "1000001"):
+            with self.subTest(value=value), patch.dict(os.environ, LANTERN_QWEN_DAILY_USD=value), \
+                    tempfile.TemporaryDirectory() as folder, self.assertRaises(ValueError):
+                Budget(Path(folder) / "usage.sqlite", Decimal("1"), daily_usd=qwen_limit())
 
     def test_general_search_limits_hits_returns_untrusted_text_and_never_follows_links(self):
         rows = [{"title": "public result", "content": "Text" * 200, "url": f"https://example.org/{i}"}

@@ -50,7 +50,7 @@ Both rolling policies show the room’s compaction notices alongside the origina
 
 Throughout parallel operation, the native thread retains the compaction policy’s checkpoints. When a rolling policy speaks, its counterpart can use a checkpoint to generate a hidden reply, and the rolling policy can still retrieve the original history. The native checkpoint scheduler can wait up to 30 seconds for the hidden compaction call’s input and output counts. Missing measurements can change subsequent checkpoint timing. The provider’s original charges and token counts remain assigned to each actual call.
 
-The default comparison records up to 32 matched tool-enabled steps per trial, with up to two hidden Qwen replies per step. Native checkpoint summaries are additional calls. A slow observer can fill the two-step queue. Skipped steps and local rejections remain in the comparison records. Restarts do not repeat an already claimed step. Visible calls across all speaker choices share the usual $10 UTC-day room allowance. Each policy’s hidden requests have a separate $10 UTC-day allowance within that trial directory. Hidden native summaries use the compaction policy’s private allowance. Starting a fresh trial creates separate private ledgers. Provider billing includes actual charges across all directories and any paid supervisory reviews.
+The default comparison records up to 32 matched tool-enabled steps per trial, with up to two hidden Qwen replies per step. Native checkpoint summaries are additional calls. A slow observer can fill the two-step queue. Skipped steps and local rejections remain in the comparison records. Restarts do not repeat an already claimed step. Visible calls across all speaker choices share the configured UTC-day room allowance. Each policy’s hidden requests have a separate $10 UTC-day allowance within that trial directory. Hidden native summaries use the compaction policy’s private allowance. Starting a fresh trial creates separate private ledgers. Provider billing includes actual charges across all directories and any paid supervisory reviews.
 
 On Lightsail, private trial results live under `~/.local/state/lantern/rolling-trials/SCOPE/`. Substitute the directory for the trial you want to inspect:
 
@@ -251,6 +251,12 @@ lantern.example.net {
 ```
 
 On the shared Lightsail host, use the existing Caddy configuration lock and validation/reload procedure. Verify certificate trust, a signed-out visit, and access to the existing room after signing in. Restart the administrator service after changing its configured origin. A normal restart preserves sessions. The operator can recover access by setting a fresh password over SSH.
+
+## Qwen room allowance
+
+The worker reads `LANTERN_QWEN_DAILY_USD` at startup. It defaults to $10 per UTC day. The [example drop-in](lantern-qwen-budget.conf) sets $15. Install it in `/etc/systemd/system/lantern-chat.service.d/`, reload systemd and restart the worker at an idle boundary. Set the same value for any separate foreground runs using that ledger. Hidden comparison ledgers, reviewer requests, X and image generation keep their own allowances.
+
+Changing the limit preserves accrued charges and outstanding reservations. Check `budget_status` for the limit, remaining balance and required reservation. A scheduler hold already in effect remains until the recorded reset unless the operator verifies both allowances and releases the hold separately.
 
 ## Chat
 

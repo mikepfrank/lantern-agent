@@ -19,7 +19,7 @@ import sys
 from threading import Thread
 from weakref import WeakSet
 
-from .budget import Budget, BudgetUnavailable, MODEL_CONTEXT_TOKENS
+from .budget import Budget, BudgetUnavailable, DAILY_USD, MODEL_CONTEXT_TOKENS
 from .chess_tool import CHESS_TOOL, analyze_position
 from .codex_session import CodexError, needs_native_restore, run_turn
 from .chat_store import ChatStore
@@ -76,6 +76,13 @@ def adjudicator():
     if vendor not in REVIEWER_NAMES:
         raise ValueError("LANTERN_ADJUDICATOR must be sonnet or opus")
     return vendor
+
+
+def qwen_limit():
+    try:
+        return Decimal(os.environ.get("LANTERN_QWEN_DAILY_USD", str(DAILY_USD)))
+    except InvalidOperation as exc:
+        raise ValueError("LANTERN_QWEN_DAILY_USD must be a dollar amount") from exc
 
 
 def supervisor_limit():
@@ -381,7 +388,9 @@ async def main(args):
         return
     reservation = Decimal(MODEL_CONTEXT_TOKENS * MAX_PROMPT_PRICE +
                           MAX_OUTPUT_TOKENS * MAX_COMPLETION_PRICE) / 1_000_000
-    ledger = Budget(state / "usage.sqlite", reservation)
+    # Only the visible room ledger uses the operator override. Each hidden
+    # comparison ledger keeps its own default allowance.
+    ledger = Budget(state / "usage.sqlite", reservation, daily_usd=qwen_limit())
     vendors = ReviewerVendors(state, supervisor_limit())
     if args.command == "usage":
         print(json.dumps({**ledger.today(), "supervisors": vendors.today(),

@@ -5,7 +5,7 @@ from decimal import Decimal
 import http.client
 import math
 
-from .budget import Budget, DAILY_USD, UNITS_PER_DOLLAR
+from .budget import Budget, UNITS_PER_DOLLAR
 from .local_time import central_time
 from .opus import QueryRejected, public_search
 from .review_vendors import ReviewerVendors
@@ -87,7 +87,7 @@ def budget_status(arguments: dict, ledger: Budget, vendors: ReviewerVendors, *, 
     reset = datetime.combine(now.date() + timedelta(days=1), time.min, tzinfo=timezone.utc)
     charges = ledger.today(day=day)
     reviews = vendors.today(day=day)
-    qwen_available = DAILY_USD - Decimal(charges["spent_usd"]) - Decimal(charges["reserved_usd"])
+    qwen_available = ledger.daily_usd - Decimal(charges["spent_usd"]) - Decimal(charges["reserved_usd"])
     reserve = Decimal(ledger.reservation) / UNITS_PER_DOLLAR
     review_available = (Decimal(reviews["limit_usd"]) - Decimal(reviews["estimated_spend_usd"])
                         - Decimal(reviews["reserved_usd"]))
@@ -99,7 +99,7 @@ def budget_status(arguments: dict, ledger: Budget, vendors: ReviewerVendors, *, 
         "seconds_until_reset": math.ceil((reset - now).total_seconds()),
         "openrouter": {
             **({"route": route, "sort": ROUTES[route]} if route is not None else {}),
-            "limit_usd": str(DAILY_USD), "spent_usd": charges["spent_usd"],
+            "limit_usd": str(ledger.daily_usd), "spent_usd": charges["spent_usd"],
             "reserved_usd": charges["reserved_usd"], "available_usd": str(max(0, qwen_available)),
             "reservation_per_request_usd": str(reserve),
             "can_reserve_next_request": qwen_available >= reserve,

@@ -83,7 +83,10 @@ def units(amount: Decimal) -> int:
 
 
 class Budget:
-    def __init__(self, path: Path, reservation_usd: Decimal):
+    def __init__(self, path: Path, reservation_usd: Decimal, *, daily_usd: Decimal = DAILY_USD):
+        if not daily_usd.is_finite() or not 0 <= daily_usd <= 1_000_000:
+            raise ValueError("The daily Qwen allowance must be between 0 and 1000000 USD.")
+        self.daily_usd = daily_usd
         self.path = path
         self.reservation = units(reservation_usd)
         if self.reservation <= 0:
@@ -275,7 +278,7 @@ class Budget:
                 "SELECT COALESCE(SUM(COALESCE(actual, reserved)), 0) FROM requests WHERE day=?",
                 (day,),
             ).fetchone()
-            if used + self.reservation > units(DAILY_USD):
+            if used + self.reservation > units(self.daily_usd):
                 raise BudgetUnavailable(day)
             request_id = uuid4().hex
             if shared_cursor and refill:
