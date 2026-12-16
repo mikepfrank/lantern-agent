@@ -1,14 +1,12 @@
 # Lantern project handoff
 
-## Ready for review · repository browsing and selective import
-
-Local branch `codex/repository-browse-import` adds `browse_repository` and `import_repository_files`. Mike requested review before deployment. The live services and existing approvals are unchanged. A future rollout needs the matching coding image, broker, room and worker. [Usage and limits](deploy/README.md#browsing-and-selecting-repository-files)
-
-In a temporary Linux workspace, the public `openai/math` snapshot at `d8a83e95f2784780115951f4e26343f0de305676` returned 16,282 entries under `preprints`. The December 11 path filter selected 12 PDFs totaling 13,528,914 bytes. The local receiver verified and published the selection and recognized an identical retry. The live acceptance test remains open. Use the existing standing grant to find a paper, import it by number, verify its receipt and read a page.
-
 ## Current state
 
-**December 15, 2026 (US Central).** The Lightsail chat worker and coding broker run `fb6d265` from `codex/large-repository-clones`, including the review evidence changes in `c29eeff`. The signed-in web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). This worker was installed from a Git archive. Check that the remote main branch includes the release before using the main-only updater.
+**December 16, 2026 (US Central).** The Lightsail chat worker, signed-in room, coding broker and offline image were updated from the reviewed Git archive at `c9c7da5` on `codex/repository-browse-import`. The optional SSH-link web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). Check that the remote main branch includes the release before using the main-only updater.
+
+**Repository browsing and selective import.** With an existing standing repository grant, Lantern can use `browse_repository` to list and filter the current branch, then `import_repository_files` to retrieve numbered entries from the pinned listing. No full clone is required. [Usage and limits](deploy/README.md#browsing-and-selecting-repository-files)
+
+Amazon Linux ran 905 tests with 897 passes and eight skips. The public `openai/math` snapshot at `d8a83e95f2784780115951f4e26343f0de305676` returned 16,282 entries under `preprints`. A local trial imported the 12 December 11 PDFs totaling 13,528,914 bytes and recognized a duplicate delivery. On Lightsail, a temporary grant ledger and an isolated instance of the installed coding image verified the 145-page Dedekind zeta paper's digest and rendered page one. The signed-in room serves the matching script. The restart preserved the queued event during the budget pause. Lantern's own room trial remains pending after the reset.
 
 **Larger approved clones.** The persistent coding workspace grew from 2 to 10 GiB. The worker and offline receiver now allow a 192 MiB shallow pack, 1,280 MiB of expanded files and 131,072 tree entries per revision. Isolated Lightsail checkouts of 46,184 and 100,564 files took 51 and 83 seconds respectively. Both matched the approved revisions and expected byte totals. Retrying each returned `already_present`. The [deployment guide](deploy/README.md#approved-repository-clones) lists staging capacity and time limits.
 
