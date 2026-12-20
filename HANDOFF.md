@@ -2,7 +2,9 @@
 
 ## Current state
 
-**December 16, 2026 (US Central).** The Lightsail chat worker runs `3bdb847` on `codex/repository-browse-import`. The signed-in room, coding broker and offline image remain on `c9c7da5` from the same branch. The optional SSH-link web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). Check that the remote main branch includes the release before using the main-only updater.
+**December 20, 2026 (US Central).** The Lightsail chat worker runs `924e066` on `codex/repository-browse-import`. The signed-in room, coding broker and offline image remain on `c9c7da5` from the same branch. The optional SSH-link web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). Check that the remote main branch includes the release before using the main-only updater.
+
+**Review fixes.** Context review now decodes tool arguments before checking paths. Resource watches can retain exact paths and prompt reassessment on new evidence or an admitted operator clarification. The reviewer guidance distinguishes private research notes from heritage restrictions. Registered calls with invalid rationales fail locally before paid action screening. Amazon Linux ran 914 tests with 906 passes and eight skips. Replaying the original quoted command against the installed archive matched its selected file. The broader parent remained unverified in the staged replay. The worker restarted between turns 914 and 915. Turn 915 received the Service notice. See the [live follow-up](TEST_BACKLOG.md#reviewer-follow-up-lower-priority).
 
 **Qwen allowance.** The live worker has a [$15 UTC daily allowance](deploy/README.md#qwen-room-allowance) through the `lantern-qwen-budget.conf` systemd drop-in. The code default and each independent comparison allowance remain $10. Amazon Linux ran 907 tests with 899 passes and eight skips. The worker resumed after the operator increased the cap, retaining previous charges and the pending approval.
 
