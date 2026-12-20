@@ -183,7 +183,9 @@ Waiting and checking the inbox use no model calls. If Lantern submits a fresh pr
 
 If the reviewer asks a clear question in an otherwise invalid ruling, the host can still deliver that question. The proposed action stays on hold. When the reviewer asks about both the action and its broader context, the dialog shows the action question first and includes the context question in the supporting excerpt. You can address both in one answer.
 
-Lantern supplies a short justification with each tool call. Luna sees the proposed arguments, justification, and recent conversation. On the first model request in a thread and every 12 requests thereafter, it also screens the full visible context, including instructions, conversation, and tool definitions. Provider-private reasoning items are excluded. The request count and unresolved findings survive restarts. Set `LANTERN_SPOT_EVERY` to change the interval.
+Lantern supplies a short public `rationale` with each tool call. One or two sentences usually suffice. Keep the actual note in the edit fields. The worker rejects missing, blank or overlong justifications for registered tools before paid action screening. For a rationale over 1,200 characters, the error reports the submitted length. A corrected proposal still goes through normal review.
+
+Luna sees the proposed arguments, justification, and recent conversation. On the first model request in a thread and every 12 requests thereafter, it also screens the full visible context, including instructions, conversation, and tool definitions. Provider-private reasoning items are excluded. The request count and unresolved findings survive restarts. Set `LANTERN_SPOT_EVERY` to change the interval.
 
 Each new concern from a context scan gets a permanent ID and goes to the reviewer immediately. The reviewer can close the incident as resolved, keep watch on specified operations and tools, or ask Mike a question. The host records the reason and scope. Luna receives up to 16 recent concern records on later scans. When old text resurfaces, including in a compaction summary, Luna can cite the original ID. Material new evidence receives its own review and can link back to the earlier ruling.
 
@@ -195,7 +197,9 @@ For a private PDF study, keep the original and its unedited text together, for e
 
 If a Sonnet denial indicates that clarification of the current proposal by Mike would change its decision, the worker can hold the proposal and bring the question to the room. A fresh ruling is required after Mike answers.
 
-When an open watch questions a resource's authorization and the host finds a matching delivery and approval, it can send the watch back to the reviewer for a fresh ruling. The ledger preserves the earlier ruling and the reason for the new one. If the reviewer asks you a question longer than the room accepts, it gets one opportunity to shorten the question. The proposed action stays on hold until the normal review completes.
+When an open watch questions a resource's authorization, the worker can retain exact paths identified in the original review and check them against current deliveries after the conversation moves on. A new matching receipt or a relevant clarification in an admitted operator message can prompt a fresh ruling. For clarity, name the watch number, files and permitted use. The worker submits at most one such reassessment per room turn. The reviewer decides whether to close the watch. The sidebar still lets Mike retire a watch directly.
+
+The ledger preserves the earlier ruling and the reason for the new one. If the reviewer asks you a question longer than the room accepts, it gets one opportunity to shorten the question. The proposed action stays on hold until the normal review completes.
 
 Lantern can copy the 12-character `sha256_prefix` from `workspace_read` into `expected_sha256`. Longer prefixes and full SHA-256 digests also work. For edits to existing files, the host identifies the file revision and shows reviewers the requested operation and what it adds and removes. The write checks the full digest again before saving. New files are marked as entirely new, and the packet identifies any edits that exceed its excerpt limit.
 

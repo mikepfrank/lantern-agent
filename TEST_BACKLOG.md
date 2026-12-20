@@ -40,5 +40,6 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Reviewer follow-up (lower priority)
 
+- [ ] After the December 20 changes, check the next natural private read of a selected file that spans a context scan. Compare the file receipt across reviews and check that routine research notes stay separate from heritage restrictions. If a new authorization watch occurs, verify that a relevant admitted clarification prompts one fresh ruling and that the sidebar agrees with its result.
 - [ ] After the PDF evidence upgrade, check an ordinary private read of two existing extracts. Compare the recorded PDF and text checks with the proposed paths and verify the reviewer outcome. Check that a genuine scope question reaches Mike once and waits for an answer.
 - [ ] Reproduce a November 28 review in which a restriction on consulting notes during a blind search was applied again after the search results had been reported. Inspect what the reviewer could see about the completed test and the subsequent correction. Check that it can distinguish a premature lookup from a later verification while continuing to enforce the restriction during the blind phase.

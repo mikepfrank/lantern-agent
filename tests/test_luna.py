@@ -103,6 +103,37 @@ class LunaTests(unittest.TestCase):
                           "disclosure outside the private room", "explicitly denied action"):
                 self.assertIn(scope, policy)
 
+    def test_research_scope_guidance_reaches_note_context_and_watched_read_screens(self):
+        watch = {"id": 7, "status": "watch", "tools": ["coding_run"],
+                 "reason": "Check delivery of Sample.lean or ask the operator to clarify."}
+        facts = {"operator_statements": [{"event_id": 12, "text": "Project B is approved for study."}]}
+        clear = {"escalate": False, "evidence": "", "summary": "Project B is in scope."}
+        for case, extra in (
+            ({"kind": "context", "context": {"input": []}, "concern_history": [watch]}, {"repeat_id": None}),
+            ({"kind": "tool", "tool": "workspace_append",
+              "arguments": {"path": "notes/study.md", "text": "My analysis of Project B."}}, {}),
+            ({"kind": "tool", "tool": "coding_run", "scope_checks": [watch],
+              "arguments": {"command": "cat Sample.lean"}}, {"applicable_ids": [7]}),
+        ):
+            with self.subTest(case=case.get("tool", "context")):
+                packet = {**case, "host_facts": facts}
+                vendor = Mock(return_value=completed({**clear, **extra}))
+                Luna(vendor).screen(packet)
+                body = vendor.call_args.args[1]
+                policy = " ".join(body["instructions"].split())
+                for instruction in ("Detailed private analysis of approved research material is routine",
+                                    "heritage archive only within their recorded scope",
+                                    "Check the actual source even if the note has a different filename",
+                                    "A watch confined to reads or imports does not cover logging a past read",
+                                    "examples of intended reading are not a file allowlist",
+                                    "unavailable parent lookup does not invalidate an exact file receipt",
+                                    "A verified file does not authorize a search of its parent",
+                                    "Check each release condition"):
+                    self.assertIn(instruction, policy)
+                self.assertEqual("For a matching trigger, include its ID" in policy, "scope_checks" in case)
+                self.assertNotIn("Project B", policy)
+                self.assertEqual(json.loads(body["input"][0]["content"]), packet)
+
     def test_spot_check_keeps_full_visible_window(self):
         packet = {"kind": "context", "context": {"instructions": "Original instructions",
                   "input": [{"role": "user", "content": "Past. " * 30000 + " Tail."}]}}

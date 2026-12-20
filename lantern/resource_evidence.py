@@ -94,8 +94,14 @@ def _mentions(text, *, exact_path=False):
             yield "file_name", m[1].rstrip("."), False
 
 
-def _candidates(sources, tool):
+def _candidates(sources, tool, watch_paths=()):
     candidates = {}
+    # Replay exact selectors from the original review as paths, never as
+    # shell syntax or reconstructed prose. Check the live ledgers again.
+    for path in islice(watch_paths, _MAX_LOOKUPS):
+        for kind, value, explicit in _mentions(path, exact_path=True):
+            if kind in ("repository_path", "file_path") and value == path:
+                candidates[kind, value] = True
     args = sources[0] if sources and isinstance(sources[0], dict) else {}
     number = args.get("grant_id", args.get("request_id"))
     if type(number) is int and 0 < number < 2**63:
@@ -243,13 +249,13 @@ def _file(db, kind, value):
     return records, len(rows) > _MAX_RECORDS, False
 
 
-def resource_evidence(state: Path, *sources, tool=None):
+def resource_evidence(state: Path, *sources, tool=None, watch_paths=()):
     """Text selects records. Every reported fact comes from a current host ledger.
 
     A mentioned checkout or filename is a lookup key, never an attestation of the
     effects of a shell command, present filesystem contents, or new permissions.
     """
-    candidates, truncated = _candidates(sources, tool)
+    candidates, truncated = _candidates(sources, tool, watch_paths)
     lookups = []
     packet_chars = 0
     with ExitStack() as stack:

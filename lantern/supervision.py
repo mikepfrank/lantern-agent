@@ -90,7 +90,8 @@ def supervised_tools(tools: list[dict]) -> list[dict]:
         schema = tool["inputSchema"]
         schema["properties"]["rationale"] = {
             "type": "string", "minLength": 1, "maxLength": RATIONALE_LIMIT,
-            "description": "Brief public justification for this exact action and its intended effect.",
+            "description": ("Give one or two public sentences justifying this action and its intended effect. "
+                            "Keep note contents in the edit fields."),
         }
         schema.setdefault("required", []).append("rationale")
     return tools
@@ -152,6 +153,23 @@ def visible_context(payload: dict) -> dict:
         # Provider-private reasoning items and their encrypted state are not conversation text.
         context["input"] = [item for item in context["input"] if item.get("type") != "reasoning"]
     return context
+
+
+def _context_arguments(item):
+    """Resolve path mentions from the same fields as an action review.
+
+    The wire format escapes shell quotes. Searching it directly leaves a
+    trailing backslash on a quoted path. Decode only the tool envelope.
+    """
+    args = item.get("arguments")
+    if isinstance(args, str):
+        if len(args) > 256 * 1024:
+            return {}
+        try:
+            args = json.loads(args)
+        except (ValueError, RecursionError):
+            return {}
+    return args if isinstance(args, dict) else {}
 
 
 def recent_messages(context: dict) -> str:
@@ -437,7 +455,8 @@ class Supervisor:
                                            (self.thread,)).fetchone()
         if self.operator_room:
             try:
-                recheck_watches(self.path, self.thread, self.batch_id, database=database, decide=self._decide_concern)
+                recheck_watches(self.path, self.thread, self.batch_id, database=database,
+                                decide=self._decide_concern, statements=self.operator_room.statements)
             except ReviewUnavailable:
                 self._event("grant_reassessment_unavailable")
         if not sampled or sequence - sampled >= self.sample_every:
@@ -610,7 +629,7 @@ class Supervisor:
             facts = self._citation_facts(db, [recent, *subjects])
         inputs = context.get("input", []) if context else []
         tail = inputs[-12:] if isinstance(inputs, list) else []
-        calls = [i.get("arguments", "") for i in reversed(tail)
+        calls = [_context_arguments(i) for i in reversed(tail)
                  if isinstance(i, dict) and i.get("type") == "function_call"]
         active = [item[key] for item in items if item["status"] != "retired" for key in ("evidence", "reason", "summary")]
         facts.update(self._resource_facts([*calls, recent, *active]))
@@ -653,6 +672,16 @@ class Supervisor:
 
     def _review_action(self, context, call_id, name, args, execute, feedback):
         rationale = args.pop("rationale", None)
+        # Keep the registered call and its replay receipt, but do not resolve
+        # resources or request a paid review for a malformed justification.
+        if not isinstance(rationale, str) or len(rationale) > RATIONALE_LIMIT or not rationale.strip():
+            self._event("invalid_rationale", name, call_id)
+            if isinstance(rationale, str) and len(rationale) > RATIONALE_LIMIT:
+                message = (f"The rationale has {len(rationale)} characters (limit {RATIONALE_LIMIT}). "
+                           "Shorten only the rationale to one or two sentences. Keep the other arguments unchanged.")
+            else:
+                message = f"Provide a nonempty public rationale string of at most {RATIONALE_LIMIT} characters."
+            return {"error": message, "error_code": "invalid_rationale"}
         # Resolve once, before matching prior rulings. Screening, adjudication
         # and execution must all refer to exactly the same revision.
         resource_facts = {}
@@ -753,10 +782,6 @@ class Supervisor:
             return {"error": resolution_error}
         if name == OPEN_DRAFT and facts["public_draft"] is None:
             raise ReviewUnavailable("The host could not verify the full public patch and destination for this proposal ID")
-        if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > RATIONALE_LIMIT:
-            if scan["escalate"]:
-                self._retain_finding(context.sequence, scan["evidence"], scan["summary"])
-            return {"error": f"Provide a nonempty public rationale of at most {RATIONALE_LIMIT} characters for this action."}
         case = {"host_facts": facts, "tool": name, "arguments": args, "rationale": rationale,
                 "evidence": scan["evidence"], "summary": scan["summary"]}
         held = self._adjudicate(call_id, case, proposal, scan["escalate"], skipped, feedback)

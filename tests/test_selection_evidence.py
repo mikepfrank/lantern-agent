@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 from lantern import concerns
 from lantern.clone_grants import CloneGrants, checkout_path, selection_path
-from lantern.grant_recheck import recheck_watches
+from lantern.grant_recheck import recheck_watches, record_reviewed_evidence
 from lantern.resource_evidence import resource_evidence
 from lantern.supervision import database
 
@@ -98,3 +98,53 @@ class SelectionEvidenceTests(unittest.TestCase):
         recheck_watches(supervisor, "room", 77, database=database,
                         decide=lambda item, case: checked.append(item["evidence"]))
         self.assertEqual(checked, ["No grant for " + self.paper])
+
+    def test_recheck_uses_exact_original_path_after_missing_receipt_becomes_available(self):
+        supervisor = self.state / "supervision.sqlite"
+        path = self.root + "/" + self.files[1]["path"]
+        with self.clones.connect(write=True) as db:
+            db.execute("UPDATE selections SET status='prepared', delivered_at=NULL")
+        facts = resource_evidence(self.state, {"command": f'cat "{path}" "{self.paper}"'})
+        self.assertEqual([q["status"] for q in facts["lookups"]], ["no_record", "no_record"])
+        with database(supervisor) as db:
+            concerns.initialize(db)
+            cid = concerns.create(db, "room", 1, "The host could not verify permission.",
+                                  "Missing delivery receipt for proof notes.txt.")
+            concerns.record(db, "room", cid, 0, "watch", "Reconfirm the selected delivery.", ["coding_run"])
+            record_reviewed_evidence(db, "room", concerns.get(db, "room", cid),
+                                     {"resource_evidence": facts}, resulting_version=1)
+        calls = []
+        def check(batch):
+            recheck_watches(supervisor, "room", batch, database=database,
+                            decide=lambda _, case: calls.append(case["grant_reassessment"]["resource_evidence"]))
+        check(1)
+        self.assertFalse(calls)
+        with self.clones.connect(write=True) as db:
+            db.execute("UPDATE selections SET status='delivered', delivered_at=CURRENT_TIMESTAMP")
+        check(2)
+        check(3)
+        [case] = calls
+        [lookup] = case["lookups"]
+        self.assertEqual(lookup["selector"], path)
+        self.assertEqual(lookup["records"][0]["deliveries"][0]["selected_file"], self.files[1])
+
+    def test_shortened_path_requires_one_unambiguous_original_selector(self):
+        supervisor = self.state / "supervision.sqlite"
+        with database(supervisor) as db:
+            concerns.initialize(db)
+            for n, other in enumerate((self.root + "/other/paper.pdf", self.root + "/other.txt"), 1):
+                cid = concerns.create(db, "room", n, "Unverified delivery.",
+                                      "Resolve /work/selections/…/paper.pdf")
+                concerns.record(db, "room", cid, 0, "watch", "Check the repository.", ["coding_run"])
+                unknown = [{"kind": "repository_path", "selector": p, "status": "unavailable",
+                            "records": []} for p in (self.paper, other)]
+                record_reviewed_evidence(db, "room", concerns.get(db, "room", cid),
+                                         {"resource_evidence": {"lookups": unknown}}, resulting_version=1)
+        calls = []
+        recheck_watches(supervisor, "room", 1, database=database,
+                        decide=lambda item, case: calls.append((item["sequence"], case["grant_reassessment"])))
+        [(sequence, case)] = calls
+        self.assertEqual(sequence, 2)
+        exact, shortened = case["resource_evidence"]["lookups"]
+        self.assertEqual((exact["selector"], exact["status"]), (self.paper, "matched"))
+        self.assertEqual(shortened["status"], "unavailable")

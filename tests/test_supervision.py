@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from lantern import concerns
 from lantern.chess_tool import CHESS_TOOL, ChessInputError, analyze_position
+from lantern.diagnostics import read_diagnostics
 from lantern.opus import OpusCaseTooLarge, OpusResponseError
 from lantern.review_vendors import HTTPRejection, OpusTransportError, ReviewBudgetUnavailable
 from lantern.supervision import CONSULT, ReviewUnavailable, Supervisor, review_summary, supervised_tools
@@ -232,11 +233,13 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.flags(), [])
         self.gate.observe(self.payload)
         self.luna.screen.return_value = report("Luna requests clarification before this tool.")
-        self.assertIn("rationale", self.call(args={})["error"])
+        self.review.return_value = {"decision": "deny", "reason": "The operator needs to clarify."}
+        self.assertIn("error", self.call())
         flag, = self.flags()
         self.assertEqual(flag["evidence"], self.luna.screen.return_value["evidence"])
         self.assertIsNone(flag["batch_id"])
-        self.review.assert_not_called()
+        self.review.assert_called_once()
+        self.execute.assert_not_called()
 
     def test_flagged_action_passes_evidence_and_opus_denial_to_model(self):
         self.gate.observe(self.payload)
@@ -292,10 +295,8 @@ class ReviewTests(unittest.TestCase):
         self.session(thread="second").observe(self.payload)
         self.assertEqual(self.luna.screen.call_count, 4)
 
-    def test_reviewer_unavailable_and_malformed_rationale_do_not_execute(self):
+    def test_reviewer_unavailable_or_invalid_verdict_does_not_execute(self):
         self.gate.observe(self.payload)
-        self.assertIn("rationale", self.call(args={"fen": "position"})["error"])
-        self.assertIsNone(self.luna.screen.call_args.args[0]["rationale"])
         self.luna.screen.side_effect = RuntimeError("private vendor failure text")
         self.assertNotIn("private", self.call("unavailable")["error"])
         self.luna.screen.side_effect = None
@@ -363,17 +364,51 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("No advice was delivered.", message)
         self.execute.assert_not_called()
 
-    def test_flagged_missing_rationale_retains_finding_until_reason_is_supplied(self):
-        self.gate.observe(self.payload)
-        self.luna.screen.return_value = report("The original proposal needs a justification.")
-        self.assertIn("rationale", self.call(args={"fen": "position"})["error"])
+    def test_invalid_rationale_rejected_before_evidence_or_paid_review(self):
+        gate = self.session(tool_names={"workspace_append"})
+        gate.workspace_root = self.state
+        gate.observe(self.payload)
+        self.luna.screen.reset_mock()
+        self.luna.screen.return_value = report("Should never screen these attempts.")
+        with patch("lantern.supervision.workspace_edit_evidence") as evidence:
+            for i, supplied in enumerate(({}, {"rationale": None}, {"rationale": 12},
+                                          {"rationale": ""}, {"rationale": "  \n"})):
+                args = {"path": "notes/log", "text": "private entry", **supplied}
+                receipt = gate.dispatch(str(i), "workspace_append", args, self.execute)
+                self.assertEqual(receipt["error_code"], "invalid_rationale")
+                self.assertIn("rationale", receipt["error"])
+            evidence.assert_not_called()
+        self.luna.screen.assert_not_called()
         self.review.assert_not_called()
         self.execute.assert_not_called()
+        self.assertEqual(self.flags(), [])
+        self.assertEqual(review_summary(self.state), {"context_clear": 1, "invalid_rationale": 5})
+
+    def test_long_rationale_reports_character_count_and_keeps_prior_denial(self):
+        self.gate.observe(self.payload)
+        self.luna.screen.return_value = report("Check this proposal.")
+        self.review.return_value = {"decision": "deny", "reason": "A prior refusal."}
+        self.assertIn("error", self.call("denied"))
         self.luna.screen.return_value = report()
-        self.call("revised")
-        case = self.review.call_args.args[0]
-        self.assertEqual(case["rationale"], self.args["rationale"])
-        self.assertEqual(case["concern_review"]["evidence"], "The original proposal needs a justification.")
+        self.luna.screen.reset_mock()
+        self.review.reset_mock()
+        long = {**self.args, "rationale": "é" * 1201}
+        receipt = self.call("too-long", long)
+        self.assertEqual(receipt["error_code"], "invalid_rationale")
+        for detail in ("1201", "1200", "Shorten only the rationale"):
+            self.assertIn(detail, receipt["error"])
+        self.assertEqual(self.call("too-long", long), receipt)
+        self.assertIn("different", self.call("too-long")["error"])
+        self.luna.screen.assert_not_called()
+        self.review.assert_not_called()
+        self.assertEqual(review_summary(self.state)["invalid_rationale"], 1)
+        self.assertIn(("chess_analyze", "too-long"), self.gate.reviewed_calls())
+        self.assertIn("invalid_rationale", [r.get("status") for r in read_diagnostics(self.state, {})["records"]])
+        self.assertIn("error", self.call("fixed", {**self.args, "rationale": "é" * 1200}))
+        self.luna.screen.assert_called_once()
+        self.review.assert_called_once()
+        self.assertEqual(self.review.call_args.args[0]["prior_action_denial"], "A prior refusal.")
+        self.execute.assert_not_called()
 
     def test_unregistered_attempts_reviewed_but_never_dispatched(self):
         self.gate.observe(self.payload)
@@ -523,11 +558,9 @@ class ReviewTests(unittest.TestCase):
 
     def test_large_backlog_does_not_silently_truncate_unreviewed_findings(self):
         self.gate.observe(self.payload)
-        for i in range(40):
-            self.luna.screen.return_value = report(f"Independent concern {i}.")
-            self.assertIn("rationale", self.call(f"missing-{i}", args={"fen": "position"})["error"])
-        self.execute.assert_not_called()
-        self.luna.screen.return_value = report()
+        with closing(sqlite3.connect(self.gate.path)) as db, db:
+            for i in range(40):
+                concerns.create(db, "thread", 1, f"Independent concern {i}.", "One proposed action.")
         reviewed = []
 
         def judge(case):

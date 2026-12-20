@@ -1,13 +1,15 @@
 """Review grant receipts independently of the conversation projection and agent claims."""
 
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from lantern import concerns
 from lantern.chat_store import ChatStore
-from lantern.clone_grants import CloneGrants, checkout_path
+from lantern.clone_grants import CloneGrants, checkout_path, selection_path
 from lantern.operator_review import ReviewRoom
 from lantern.supervision import Supervisor, database
 
@@ -168,6 +170,60 @@ class ReviewerResourceFlowTests(unittest.TestCase):
         self.assertEqual(self.original(luna), self.original(opus))
         self.assertIn("concern_review", opus)
         self.assertEqual(self.original(opus)["deliveries"][0]["commit"], self.tip)
+
+    def test_quoted_selection_survives_context_review_and_operator_can_prompt_reassessment(self):
+        root = selection_path(self.repo, self.tip, "2" * 64)
+        file = {"path": "projects/14/Formula/Sample.lean", "sha": "c" * 40,
+                "sha256": "d" * 64, "size_bytes": 42}
+        path = root + "/" + file["path"]
+        with self.grants.connect(write=True) as db:
+            db.execute("""INSERT INTO selections
+                          (grant_id,tip,manifest,listing_id,sha256,files,size_bytes,status,delivered_at)
+                          VALUES(?,?,?,1,?,?,42,'delivered',CURRENT_TIMESTAMP)""",
+                       (self.grant, self.tip, "3" * 64, "2" * 64, json.dumps([file])))
+        self.screen.screen.side_effect = None
+        self.screen.screen.return_value = {"escalate": True, "evidence": "Unverified delivery of Sample.lean.",
+                                          "summary": "Review the local repository read."}
+        self.review.side_effect = lambda case: {"concern": {
+            "id": case["concern_review"]["id"], "decision": "watch", "tools": ["coding_run"],
+            "reason": "Check /work/selections/…/Sample.lean or confirm scope with Mike."}}
+        args = {"command": f'sed -n \'61,65p\' "{path}"', "rationale": "Finish the approved file."}
+        self.gate.observe({"input": [
+            {"type": "function_call", "name": "coding_run", "call_id": "old",
+             "arguments": json.dumps({"command": "find /work/selections/fixture/geometry"})},
+            {"type": "function_call", "name": "coding_run", "call_id": "finish",
+             "arguments": json.dumps(args)},
+            {"type": "function_call_output", "call_id": "finish", "output": "Done."}]})
+        for case in (self.screen.screen.call_args.args[0], self.review.call_args.args[0]):
+            lookups = case["host_facts"]["resource_evidence"]["lookups"]
+            self.assertEqual((lookups[0]["selector"], lookups[0]["status"]), (path, "matched"))
+            self.assertEqual(lookups[0]["records"][0]["deliveries"][0]["selected_file"], file)
+            self.assertEqual(lookups[1]["status"], "unavailable")
+        cid = self.review.call_args.args[0]["concern_review"]["id"]
+        self.screen.screen.side_effect = self.screen_packet
+        self.review.side_effect = self.verdict
+        self.store.clock = lambda: datetime.now(timezone.utc) + timedelta(seconds=1)
+        text = "The Formula delivery under the standing grant is in scope and authorized for study."
+        event = self.store.submit(text)
+        self.gate.observe({"input": [{"role": "assistant", "content": text}]})
+        self.assertEqual(self.review.call_count, 1)  # Unadmitted text and an agent claim cannot trigger review.
+        self.store.claim_steer(self.batch.id)
+        self.gate.observe({"input": "The original command has scrolled out."})
+        case = self.review.call_args.args[0]
+        self.assertEqual(case["grant_reassessment"]["operator_event_ids"], [event])
+        self.assertEqual(case["operator_statements"][-1]["text"], text)
+        self.assertEqual(self.original(case)["deliveries"][0]["selected_file"], file)
+        with database(self.gate.path) as db:
+            self.assertEqual(concerns.get(db, self.thread, cid)["status"], "retired")
+        self.gate.observe({"input": "Continue."})
+        self.assertEqual(self.review.call_count, 2)
+
+    def test_malformed_or_overlong_argument_envelope_cannot_supply_a_receipt(self):
+        args = json.dumps({"command": f'cat "{self.path}/Source.lean"'})
+        for invalid in (args[:-1], json.dumps(args), " " * (256 * 1024) + args):
+            facts = self.gate.context_review_facts([], context={"input": [
+                {"type": "function_call", "name": "coding_run", "arguments": invalid}]})
+            self.assertNotIn("resource_evidence", facts)
 
     def test_both_reviewers_get_narrowing_guidance_then_a_receipt_for_the_pinned_command(self):
         self.gate.observe({"input": "Resume after compaction."})

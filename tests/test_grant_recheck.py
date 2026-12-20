@@ -64,6 +64,30 @@ class GrantRecheckTests(unittest.TestCase):
         with database(self.path) as db:
             self.assertEqual(concerns.get(db, "room", self.item)["version"], 1)
 
+    def test_only_new_whole_relevant_operator_statement_can_prompt_judgment_without_receipt(self):
+        self.lookup.update(status="unavailable", records=[])
+        with database(self.path) as db:
+            db.execute("UPDATE concern_rulings SET at='2026-01-02 00:00:00' WHERE concern_id=?", (self.item,))
+        earlier = {"event_id": 12, "at": "2026-01-01T16:30:00-06:00",
+                   "text": "The repository is authorized for reading."}
+        later = {"at": "2026-01-02T00:00:01+00:00"}
+        statements = [earlier, dict(later, event_id=13, omitted=True),
+                      dict(later, event_id=14, text="I approve the repository for concern #47.")]
+        def check(batch):
+            recheck_watches(self.path, "room", batch, database=database, decide=self.review,
+                            statements=lambda *args: statements)
+        check(417)
+        self.assertFalse(self.decisions)
+        statements[-1] = dict(later, event_id=15, text=f"Watch #{self.item} is in scope for private study.")
+        check(417)
+        check(418)
+        [(number, case)] = self.decisions
+        self.assertEqual(number, self.item)
+        self.assertEqual(case["grant_reassessment"]["operator_event_ids"], [15])
+        self.assertEqual(case["grant_reassessment"]["resource_evidence"]["lookups"], [self.lookup])
+        with database(self.path) as db:
+            self.assertEqual(concerns.get(db, "room", self.item)["status"], "watch")
+
     def test_failed_review_keeps_watch_and_retries_after_backoff(self):
         def unavailable(*_):
             raise RuntimeError("Reviewer offline")
