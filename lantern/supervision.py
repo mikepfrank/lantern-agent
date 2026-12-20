@@ -12,7 +12,7 @@ from threading import Condition, local
 from traceback import extract_tb
 from typing import NamedTuple
 
-from . import concerns
+from . import concerns, repository_reviews
 from .chess_tool import ChessEngineError, ChessInputError
 from .extract_evidence import check_extracts, deliveries_current
 from .grant_recheck import recheck_watches, record_reviewed_evidence
@@ -340,6 +340,8 @@ class Supervisor:
                 CREATE TABLE IF NOT EXISTS actions(
                     thread TEXT, call_id TEXT, digest TEXT NOT NULL, result TEXT,
                     PRIMARY KEY(thread, call_id));
+                CREATE TABLE IF NOT EXISTS repository_call_scopes(
+                    thread TEXT, call_id TEXT, receipt TEXT NOT NULL, PRIMARY KEY(thread,call_id));
                 CREATE TABLE IF NOT EXISTS pdf_extract_checks(
                     thread TEXT, call_id TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP, checks TEXT NOT NULL,
                     PRIMARY KEY(thread, call_id));
@@ -629,8 +631,24 @@ class Supervisor:
             facts = self._citation_facts(db, [recent, *subjects])
         inputs = context.get("input", []) if context else []
         tail = inputs[-12:] if isinstance(inputs, list) else []
-        calls = [_context_arguments(i) for i in reversed(tail)
-                 if isinstance(i, dict) and i.get("type") == "function_call"]
+        calls, identities = [], []
+        for item in reversed(tail):
+            if not isinstance(item, dict) or item.get("type") != "function_call":
+                continue
+            args = _context_arguments(item)
+            calls.append(args)
+            if args and isinstance(item.get("call_id"), str) and isinstance(item.get("name"), str):
+                try:
+                    identities.append((item["call_id"], _fingerprint([item["name"], args])))
+                except (TypeError, ValueError, RecursionError):
+                    continue
+        if identities:
+            with database(self.path) as db:
+                receipts = repository_reviews.recent_calls(db, self.thread, identities)
+            if receipts:
+                facts["recent_repository_calls"] = receipts
+                grant = repository_reviews.context_grant(self.path.parent, facts)
+                repository_reviews.add_clarifications(facts, self.operator_room, self.thread, self.batch_id, grant)
         active = [item[key] for item in items if item["status"] != "retired" for key in ("evidence", "reason", "summary")]
         facts.update(self._resource_facts([*calls, recent, *active]))
         if self.operator_room:
@@ -757,6 +775,8 @@ class Supervisor:
                              if room and name in ("read_heritage", "view_pdf_page") else None)
         facts.update(ruling_facts)
         facts.update(resource_facts)
+        grant = repository_reviews.action_grant(facts, name, args)
+        repository_reviews.add_clarifications(facts, room, self.thread, self.batch_id, grant)
         facts.update(_denial_provenance(prior, facts))
         packet = {"kind": "tool", "host_facts": facts, "tool": name, "arguments": args,
                   "rationale": rationale, "recent_context": context.recent}
@@ -776,6 +796,8 @@ class Supervisor:
             skipped = {(i["id"], i["version"]) for i in checks if i["id"] not in ids}
         with database(self.path) as db:
             self._record_screen(db, scan, context.sequence, "tool", name, call_id)
+            if grant:
+                repository_reviews.record_call(db, self.thread, call_id, name, grant)
         if pdf_checks and not deliveries_current(self.path.parent, args["command"], pdf_checks):
             return {"error": "PDF delivery evidence changed during screening. Check file_import_status before retrying."}
         if resolution_error is not None:
@@ -887,9 +909,10 @@ class Supervisor:
             if ruling["decision"] == "watch" and host_facts:
                 record_reviewed_evidence(db, self.thread, item, host_facts, resulting_version=item["version"] + 1)
         if ruling["decision"] == "ask_operator":
-            self._concern_question(item, ruling["reason"])
+            grant = repository_reviews.context_grant(self.path.parent, host_facts or {}, ruling["tools"])
+            self._concern_question(item, ruling["reason"], grant)
 
-    def _concern_question(self, item, question):
+    def _concern_question(self, item, question, grant=None):
         scope = f"context-concern:{item['id']}"
         row = self.operator_room.case(self.thread, scope)
         if row is None:
@@ -901,11 +924,11 @@ class Supervisor:
                 code, question = recovered
                 excerpt = recovered_excerpt(OpusResponseError(code), excerpt, self.reviewer.title())
             self.operator_room.open(self.thread, scope, "context_concern", "host:" + scope,
-                                    f"Context concern #{item['id']}", excerpt, question)
+                                    f"Context concern #{item['id']}", excerpt, question, repository_grant=grant)
             row = self.operator_room.case(self.thread, scope)
         return row
 
-    def _recover_concern_question(self, item, error):
+    def _recover_concern_question(self, item, error, grant=None):
         # Move the existing host scope into a waiting state. The new question is
         # evidence for Mike, never a replacement for the previous watch criteria.
         with database(self.path) as db:
@@ -915,7 +938,7 @@ class Supervisor:
             version = item["version"] + 1
             db.execute("INSERT INTO recovered_concern_questions VALUES (?,?,?,?)",
                        (item["id"], version, error.code, error.concern_question))
-        return self._concern_question({**item, "version": version}, error.concern_question)
+        return self._concern_question({**item, "version": version}, error.concern_question, grant)
 
     def _decide_concern(self, item, action=None, *, context=None):
         case = self._case_with_concerns([item], action, context=context)
@@ -924,7 +947,8 @@ class Supervisor:
         except ReviewUnreadable as exc:
             error = exc.__cause__
             if case.get("concern_question_available") and error.concern_question:
-                self._recover_concern_question(item, error)
+                grant = repository_reviews.context_grant(self.path.parent, case.get("host_facts", {}), item["tools"])
+                self._recover_concern_question(item, error, grant)
             raise
         self._record_ruling(item, verdict["concern"], case.get("host_facts"))
         return verdict
@@ -1001,6 +1025,11 @@ class Supervisor:
             releases = case["host_facts"]["concern_releases"]
             if releases:
                 fingerprint_parts.append([r["receipt_event_id"] for r in releases])
+            answers = case["host_facts"].get("repository_clarifications", {}).get("operator_answers", [])
+            newer = [a["review_id"] for a in answers if a["review_id"] != prior["id"]
+                     and a["answered_at"] >= prior["answered_at"]]
+            if newer:
+                fingerprint_parts.append({"repository_reviews": newer})
             # A grant can be approved or revoked via the sidebar without an admitted
             # human message. Only the host-resolved records can change this key.
             evidence = case["host_facts"].get("resource_evidence", {})
@@ -1088,9 +1117,10 @@ class Supervisor:
         if needs_final:
             room.finish_final(prior["id"], fingerprint, verdict["decision"], verdict["reason"])
         concern_hold = None
+        grant = repository_reviews.action_grant(batch["host_facts"], name, args)
         for item, ruling in zip(findings, rulings, strict=True):
             if ruling["decision"] == "ask_operator":
-                question = self._concern_question(item, ruling["reason"])
+                question = self._concern_question(item, ruling["reason"], grant if name in ruling["tools"] else None)
                 if concerns.scope_matches(name, ruling["tools"]):
                     concern_hold = self._concern_hold(question)
         if verdict["decision"] == "deny":
@@ -1098,7 +1128,7 @@ class Supervisor:
             return {"error": f"{self.reviewer_name} denied this action.", "judgment": verdict["reason"]}
         if verdict["decision"] == "ask_operator":
             question_id = room.open(self.thread, scope, name, call_id, describe_action(name, args),
-                                    _review_excerpt(batch), verdict["reason"])
+                                    _review_excerpt(batch), verdict["reason"], repository_grant=grant)
             self._event(f"{self.reviewer}_asked_operator", name, call_id)
             return self._waiting(question_id, verdict["reason"])
         if concern_hold:
@@ -1117,12 +1147,14 @@ class Supervisor:
             db.execute("INSERT OR REPLACE INTO incomplete_action_reviews VALUES(?,?,?,?,?)",
                        (self.thread, proposal, call_id, error.code, None if action_question else item["id"]))
         self._event("tool_review_unreadable", name, call_id)
+        grant = repository_reviews.action_grant(batch["host_facts"], name, batch["arguments"])
         if action_question:
             self.operator_room.open(self.thread, scope, name, call_id, describe_action(name, batch["arguments"]),
-                                    recovered_excerpt(error, _review_excerpt(batch), self.reviewer.title()), action_question)
+                                    recovered_excerpt(error, _review_excerpt(batch), self.reviewer.title()), action_question,
+                                    repository_grant=grant)
             row = self.operator_room.case(self.thread, scope)
         else:
-            row = self._recover_concern_question(item, error)
+            row = self._recover_concern_question(item, error, grant if name in item["tools"] else None)
         held = self._concern_hold(row)
         if error.code == "indirect_operator_request":
             held["error"] = f"The host redirected {self.reviewer.title()}'s clarification to Mike. " + held["error"]

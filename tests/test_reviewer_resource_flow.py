@@ -61,6 +61,32 @@ class ReviewerResourceFlowTests(unittest.TestCase):
     def original(self, packet):
         return packet["host_facts"]["resource_evidence"]["lookups"][0]["records"][0]
 
+    def test_read_question_is_grant_specific_and_its_own_answer_does_not_undo_a_denial(self):
+        self.gate.observe({"input": []})
+        args = {"command": f"cat {self.path}/a", "rationale": "Study an example."}
+        self.review.side_effect = None
+        self.review.return_value = {"decision": "ask_operator", "reason": "Read this example?"}
+        execute = Mock()
+        self.gate.dispatch("a", "coding_run", args, execute)
+        question, = self.room.pending()
+        self.room.answer(question["id"], "No, skip this particular example.")
+        self.store.complete(self.batch.id, "Held.")
+        self.store.complete(self.store.claim().id, "Handled the queued human message.")
+        self.gate.batch_id = self.store.claim().id
+        self.review.return_value = {"decision": "deny", "reason": "Skip example a."}
+        self.gate.dispatch("b", "coding_run", args, execute)
+        count = self.review.call_count
+        self.gate.dispatch("c", "coding_run", args, execute)
+        self.assertEqual(count, self.review.call_count)
+        self.gate.dispatch("d", "coding_run", dict(args, command=f"cat {self.path}/b"), execute)
+        for case in (self.screen.screen.call_args.args[0], self.review.call_args.args[0]):
+            answer, = case["host_facts"]["repository_clarifications"]["operator_answers"]
+            self.assertEqual(answer["reviewer_decision"], "deny")
+            self.assertEqual(answer["operator_answer"], "No, skip this particular example.")
+        self.gate.dispatch("e", "coding_run", {"command": "pwd", "rationale": args["command"]}, execute)
+        self.assertNotIn("repository_clarifications", self.screen.screen.call_args.args[0]["host_facts"])
+        execute.assert_not_called()
+
     def test_same_read_and_older_human_statement_across_three_history_projections(self):
         inputs = ("The operator approved private study of the checkout. Prior tool results followed.",
                   [{"role": "user", "content": "Summary of earlier work. Some permissions were omitted."}],

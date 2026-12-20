@@ -158,6 +158,8 @@ class NativeIndependentWorker(unittest.TestCase):
                         "grant_id": 1, "repository": repository, "repository_id": 371, "branch": "trunk",
                         "mode": "once", "decided_at": clone_grants.status(1)["decided_at"],
                         "approved_commit": revision, "target_commit": revision, "previous_commit": None,
+                        "scope": {"basis": "one_time_commit", "target_source": "approved_commit",
+                                  "operation": "clone_repository", "revision_covered": True, "receipt_only": False},
                         "destination": destination})
             report = {"escalate": False, "summary": "Private worker fixture.", "evidence": ""}
             return {"model": payload["model"], "status": "completed",

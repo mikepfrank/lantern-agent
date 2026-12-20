@@ -39,6 +39,18 @@ def selection_path(repository, commit, digest):
     return f"/work/selections/{repository}/{commit}/{digest}"
 
 
+def _review_scope(grant, operation, target, source, *, receipt_only=False):
+    """Describe the host's grant check for this pinned operation only."""
+    _commit(target)
+    if grant["mode"] == "once" and target != grant["commit"]:
+        raise ValueError("The reviewed commit differs from the one-time approval.")
+    if grant["status"] != "approved" and not receipt_only:
+        raise ValueError("This one-time grant has already been used. Check repository_clone_status.")
+    return {"basis": "standing_branch" if grant["mode"] == "standing" else "one_time_commit",
+            "target_source": source, "revision_covered": True, "operation": operation,
+            "receipt_only": receipt_only}
+
+
 def selection_receipt(row, scope, *, details=False):
     files = json.loads(row["files"])
     return {"grant_id": scope["id"], "repository": scope["repository"], "branch": scope["branch"],
@@ -213,7 +225,8 @@ class CloneGrants:
     @staticmethod
     def scope(db, grant_id):
         row = db.execute("SELECT * FROM grants WHERE id=?", (_id(grant_id),)).fetchone()
-        if row is None or row["status"] not in ("approved", "fulfilled"):
+        if (row is None or row["status"] not in ("approved", "fulfilled")
+                or row["mode"] not in ("once", "standing") or row["revoked_at"] is not None):
             raise ValueError("This clone requires an approved repository grant. Check repository_clone_status.")
         return _entry(row)
 
@@ -233,7 +246,7 @@ class CloneGrants:
         if tool in ("browse_repository", "import_repository_files"):
             from .repository_selection import selection_evidence
             return selection_evidence(self, tool, args)
-        if set(args) != {"grant_id"}:
+        if tool != "clone_repository" or set(args) != {"grant_id"}:
             raise ValueError("Supply only the numeric clone grant_id.")
         with self.connect() as db:
             grant = self.scope(db, args["grant_id"])
@@ -241,7 +254,10 @@ class CloneGrants:
             prior = self.prior(db, grant, call_key)
             previous = db.execute("""SELECT tip FROM deliveries WHERE grant_id=? AND status='delivered'
                 ORDER BY id DESC LIMIT 1""", (grant["id"],)).fetchone()
+        if prior and prior["status"] == "failed":
+            raise ValueError("This attempt failed before checkout. Start a fresh tool call.")
         target = prior["tip"] if prior else grant["commit"]
+        source = "prior_checkout" if prior else "approved_commit"
         # The first checkout uses the revision shown to the operator. Later
         # standing updates resolve the original branch, then freeze it for review.
         if grant["mode"] == "standing" and previous and not prior:
@@ -249,9 +265,14 @@ class CloneGrants:
             if remote["repository_id"] != grant["repository_id"] or remote["branch"] != grant["branch"]:
                 raise ValueError("This repository identity or branch changed. Request a fresh grant.")
             target = _commit(remote["commit"])
+            source = "resolved_branch_tip"
+            with self.connect() as db:
+                self.scope(db, grant["id"])  # Revocation can race the remote lookup.
+        receipt_only = prior["status"] == "delivered" if prior else bool(previous and previous["tip"] == target)
         return {"grant_id": grant["id"], "repository": grant["repository"], "repository_id": grant["repository_id"],
                 "branch": grant["branch"], "mode": grant["mode"], "decided_at": grant["decided_at"],
                 "approved_commit": grant["commit"], "target_commit": target,
+                "scope": _review_scope(grant, tool, target, source, receipt_only=receipt_only),
                 "previous_commit": previous["tip"] if previous else None,
                 "destination": checkout_path(grant["repository"], target)}
 

@@ -1,13 +1,16 @@
 """Grant, review, browse and delivery workflow, without contacting GitHub or the coding service."""
 
 import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 from lantern import repository_clones as api, repository_selection as select
+from lantern.chat_store import ChatStore
 from lantern.clone_grants import CloneGrants, selection_path
+from lantern.operator_review import ReviewRoom
 from lantern.supervision import Supervisor
 
 
@@ -101,6 +104,77 @@ class SelectionTests(unittest.TestCase):
         again = self.grants._request(REPO, 17, "main", FIRST, "Request another selection.")
         self.assertEqual((again["id"], again["status"]), (2, "pending"))
         self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_standing_grant_covers_whole_pinned_selection_on_both_revisions(self):
+        self.tree.return_value = [file(f"Formula/Lemma{i}.lean") for i in range(51)]
+        self.grants.decide(1, "allow_standing")
+        initial = self.run_tool(BROWSE, approved_revision=True, recursive=True)["listing_id"]
+        original = self.run_tool(IMPORT, listing_id=initial, entries=list(range(1, 17)))
+        self.assertEqual(original["file_count"], 16)
+        current = self.run_tool(BROWSE, recursive=True, query="Lemma2")
+        self.assertLess(len(current["untrusted_entries"]), 51)
+        self.resolve.return_value["commit"] = "d" * 40
+        for listing_id, tip in ((current["listing_id"], SECOND), (initial, FIRST)):
+            args = {"grant_id": 1, "listing_id": listing_id, "whole_directory": True}
+            facts = self.grants.evidence(args, "read", tool=IMPORT)
+            self.assertEqual((facts["approved_commit"], facts["target_commit"]), (FIRST, tip))
+            self.assertEqual(facts["scope"], {
+                "operation": IMPORT, "basis": "standing_branch", "target_source": "pinned_listing",
+                "revision_covered": True, "receipt_only": False, "listing_id": listing_id,
+                "entire_selection_covered": True, "prior_deliveries_limit_selection": False})
+            self.assertEqual(facts["file_count"], 51)
+            self.assertEqual(facts["untrusted_paths"], sorted(e["path"] for e in self.tree.return_value))
+            self.assertEqual(self.run_tool(IMPORT, **args)["status"], "imported")
+            self.assertTrue(self.grants.evidence(args, "retry", tool=IMPORT)["scope"]["receipt_only"])
+        self.resolve.assert_called_once()
+        self.assertEqual(self.download.call_count, 3)
+
+    def test_one_time_scope_requires_exact_revision_and_identical_replay(self):
+        listing = self.start()
+        args = {"grant_id": 1, "listing_id": listing, "entries": [2]}
+        facts = self.grants.evidence(args, "first", tool=IMPORT)
+        self.assertEqual(facts["scope"]["basis"], "one_time_commit")
+        self.assertTrue(facts["scope"]["prior_deliveries_limit_selection"])
+        self.assertFalse(facts["scope"]["receipt_only"])
+        with self.grants.connect(write=True) as db:
+            db.execute("UPDATE repository_listings SET tip=? WHERE id=?", (SECOND, listing))
+        for name, fields in ((IMPORT, args), (BROWSE, {"grant_id": 1, "listing_id": listing})):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "one-time approval"):
+                self.grants.evidence(fields, "wrong", tool=name)
+        with self.grants.connect(write=True) as db:
+            db.execute("UPDATE repository_listings SET tip=? WHERE id=?", (FIRST, listing))
+        self.run_tool(IMPORT, **args)
+        self.assertTrue(self.grants.evidence(args, "repeat", tool=IMPORT)["scope"]["receipt_only"])
+        with self.assertRaisesRegex(ValueError, "different selection"):
+            self.grants.evidence({**args, "entries": [3]}, "expand", tool=IMPORT)
+        self.download.assert_called_once()
+
+    def test_first_checkout_stays_pinned_and_later_checkout_can_follow_branch(self):
+        self.start("allow_standing")
+        first = self.grants.evidence({"grant_id": 1}, "initial")
+        self.assertEqual(first["target_commit"], FIRST)
+        self.assertEqual(first["scope"]["target_source"], "approved_commit")
+        with self.grants.connect(write=True) as db:
+            db.execute("""INSERT INTO deliveries(grant_id,tip,size_bytes,sha256,status,delivered_at)
+                          VALUES(?,?,12,?,'delivered',CURRENT_TIMESTAMP)""", (1, FIRST, "a" * 64))
+        with patch("lantern.clone_grants.resolve_branch") as remote:
+            remote.return_value = {"repository_id": 17, "branch": "main", "commit": SECOND}
+            update = self.grants.evidence({"grant_id": 1}, "update")
+            self.assertEqual(update["target_commit"], SECOND)
+            self.assertEqual(update["scope"], {"operation": "clone_repository", "basis": "standing_branch",
+                             "target_source": "resolved_branch_tip", "revision_covered": True, "receipt_only": False})
+            remote.return_value["commit"] = FIRST
+            self.assertTrue(self.grants.evidence({"grant_id": 1}, "unchanged")["scope"]["receipt_only"])
+
+    def test_revoked_during_branch_resolution_does_not_attest_coverage(self):
+        self.grants.decide(1, "allow_standing")
+        def revoked(*args):
+            self.grants.revoke(1)
+            return {"repository_id": 17, "branch": "main", "commit": SECOND}
+        self.resolve.side_effect = revoked
+        with self.assertRaisesRegex(ValueError, "approved"):
+            self.prepare(BROWSE)
+        self.tree.assert_not_called()
 
     def test_unapproved_wrong_identity_and_cross_grant_handles(self):
         with self.assertRaisesRegex(ValueError, "approved"):
@@ -223,11 +297,72 @@ class SelectionTests(unittest.TestCase):
             self.prepare(IMPORT, listing_id=root, entries=[2])
         self.assertEqual(self.grants.status(1)["unconfirmed_deliveries"][0]["tool"], "clone_repository")
 
+    def test_review_answer_follows_the_grant_across_revisions_and_context_checks(self):
+        self.tree.return_value = [file(f"item{i}.md") for i in range(51)]
+        original = self.start("allow_standing", approved_revision=True, recursive=True)
+        later = self.run_tool(BROWSE, recursive=True)["listing_id"]
+        store = ChatStore(self.state)
+        room = ReviewRoom(store)
+        store.submit("Read the first directory.")
+        batch = store.claim()
+        store.bind_thread(batch.id, "thread")
+        luna, review = Mock(), Mock()
+        luna.screen.return_value = {"escalate": False, "summary": "Starting.", "evidence": ""}
+
+        def worker():
+            gate = Supervisor(self.state, luna, review, Mock(), clone_evidence=self.grants.evidence,
+                              tool_names=api.CLONE_TOOL_NAMES, operator_room=room, batch_id=batch.id, sample_every=1)
+            gate.bind("thread")
+            return gate
+
+        gate = worker()
+        gate.observe({"input": []})
+        args = {"grant_id": 1, "listing_id": original, "whole_directory": True, "rationale": "Study these files."}
+        execute = Mock(return_value={"status": "imported"})
+        self.assertEqual("imported", gate.dispatch("first", IMPORT, args, execute)["status"])
+        call = {"type": "function_call", "call_id": "first", "name": IMPORT, "arguments": json.dumps(args)}
+        luna.screen.return_value = {"escalate": True, "summary": "Check grant.", "evidence": "Directory imported."}
+        review.return_value = {"concern": {"id": 1, "tools": [IMPORT], "decision": "ask_operator",
+                                          "reason": "Did you permit all files?"}}
+        gate.observe({"input": [call]})
+        question, = room.pending()
+        room.answer(question["id"], "Yes, for private reading only.")
+        store.complete(batch.id, "Waiting.")
+        batch = store.claim()
+        gate = worker()
+        luna.screen.return_value = {"escalate": False, "summary": "Resumed.", "evidence": ""}
+        review.return_value = {"concern": {"id": 1, "tools": [], "decision": "retire",
+                                          "reason": "The scope is clear."}}
+        gate.observe({"input": []})
+        luna.screen.return_value = {"escalate": True, "summary": "Verify.", "evidence": "New selection."}
+        review.return_value = {"decision": "deny", "reason": "Check an independent issue."}
+        args["listing_id"] = later
+        self.assertIn("error", gate.dispatch("next", IMPORT, args, execute))
+        self.assertEqual(execute.call_count, 1)
+        for packet in (luna.screen.call_args.args[0], review.call_args.args[0]):
+            facts = packet["host_facts"]
+            answer, = facts["repository_clarifications"]["operator_answers"]
+            self.assertEqual(answer["operator_answer"], "Yes, for private reading only.")
+            self.assertEqual(facts["repository_grant"]["target_commit"], SECOND)
+            self.assertEqual(facts["repository_grant"]["file_count"], 51)
+        call = dict(call, call_id="next", arguments=json.dumps(args))
+        facts = gate.context_review_facts([], context={"input": [call]})
+        self.assertEqual(facts["repository_clarifications"]["operator_answers"], [answer])
+        receipt, = facts["recent_repository_calls"]
+        self.assertTrue(receipt["returned_error"])
+        self.assertTrue(receipt["scope"]["entire_selection_covered"])
+        self.assertNotIn("untrusted_paths", receipt)
+        for bad in (dict(call, call_id="unknown"), dict(call, name=BROWSE), dict(call, arguments="{}")):
+            self.assertNotIn("recent_repository_calls", gate.context_review_facts([], context={"input": [bad]}))
+        self.grants.revoke(1)
+        self.assertNotIn("repository_clarifications", gate.context_review_facts([], context={"input": [call]}))
+
     def test_supervisor_pins_before_review_and_attaches_exact_paths(self):
         self.grants.decide(1, "allow_standing")
         luna = Mock()
         luna.screen.return_value = {"escalate": False, "summary": "One proposed action.", "evidence": ""}
-        gate = Supervisor(self.state, luna, Mock(), Mock(), clone_evidence=self.grants.evidence,
+        review = Mock(return_value={"decision": "allow", "reason": "Within the standing grant."})
+        gate = Supervisor(self.state, luna, review, Mock(), clone_evidence=self.grants.evidence,
                           tool_names=api.CLONE_TOOL_NAMES)
         gate.bind("thread")
         gate.observe({"instructions": "study", "input": [{"role": "user", "content": "Read the paper"}]})
@@ -238,9 +373,18 @@ class SelectionTests(unittest.TestCase):
             return gate.dispatch(call_id, name, {"grant_id": 1, "rationale": "Read the paper.", **args}, execute)
         listing = call("browse", BROWSE)
         self.assertEqual(listing["commit"], SECOND)
+        browse_scope = luna.screen.call_args.args[0]["host_facts"]["repository_grant"]["scope"]
+        self.assertEqual(browse_scope, {"basis": "standing_branch", "operation": BROWSE,
+                                        "target_source": "resolved_branch_tip", "revision_covered": True,
+                                        "receipt_only": False})
+        luna.screen.return_value = {"escalate": True, "summary": "Read the paper.", "evidence": "Verify scope."}
         result = call("import", IMPORT, listing_id=listing["listing_id"], entries=[2])
         facts = luna.screen.call_args.args[0]["host_facts"]["repository_grant"]
+        self.assertEqual(review.call_args.args[0]["host_facts"]["repository_grant"], facts)
         self.assertEqual((facts["target_commit"], facts["untrusted_paths"]), (SECOND, ["README"]))
+        self.assertTrue(facts["scope"]["entire_selection_covered"])
+        self.assertEqual(facts["scope"]["listing_id"], listing["listing_id"])
+        self.assertNotIn("scope", luna.screen.call_args.args[0]["arguments"])
         self.assertEqual(result["commit"], SECOND)
         self.assertIn("error", call("spoof", BROWSE, target_commit=FIRST))
         self.resolve.assert_called_once()

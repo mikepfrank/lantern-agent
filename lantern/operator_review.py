@@ -20,6 +20,19 @@ def _text(value, limit, label, *, empty=False):
     return value
 
 
+def repository_key(grant):
+    """Stable for one approval across listings and branch updates. Never key by slug alone."""
+    if (not isinstance(grant, dict) or grant.get("status", "approved") not in ("approved", "fulfilled")
+            or grant.get("revoked_at") or grant.get("mode") not in ("standing", "once")
+            or any(type(grant.get(k)) is not int or grant[k] <= 0 for k in ("grant_id", "repository_id"))
+            or any(not isinstance(grant.get(k), str) or not grant[k]
+                   for k in ("repository", "branch", "approved_commit", "decided_at"))
+            or not re.fullmatch("[0-9a-f]{40}", grant["approved_commit"])):
+        return None
+    return json.dumps([grant[k] for k in ("grant_id", "repository_id", "repository", "branch", "mode",
+                                          "approved_commit", "decided_at")], separators=(",", ":"))
+
+
 class ReviewRoom:
     def __init__(self, store: ChatStore, *, reviewer="opus"):
         if reviewer not in ("opus", "sonnet"):
@@ -50,6 +63,37 @@ class ReviewRoom:
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS pending_operator_scope
                        ON operator_reviews(thread,scope) WHERE status='pending'""")
             db.execute("CREATE INDEX IF NOT EXISTS operator_review_history ON operator_reviews(thread,scope,id)")
+            db.execute("""CREATE TABLE IF NOT EXISTS repository_review_links (
+                review_id INTEGER PRIMARY KEY REFERENCES operator_reviews(id), grant_key TEXT NOT NULL)""")
+
+    @staticmethod
+    def link_repository(db, thread, review_id, grant):
+        """Link a host-verified review. Never replace another grant's association."""
+        key = repository_key(grant)
+        if not key:
+            raise ValueError("Missing verified repository approval")
+        db.execute("""INSERT OR IGNORE INTO repository_review_links(review_id,grant_key)
+            SELECT q.id,? FROM operator_reviews q JOIN room r ON r.thread_id=q.thread
+            WHERE q.thread=? AND q.id=?""", (key, thread, review_id))
+        if not db.execute("""SELECT 1 FROM repository_review_links l JOIN operator_reviews q ON q.id=l.review_id
+            JOIN room r ON r.thread_id=q.thread WHERE q.thread=? AND q.id=? AND l.grant_key=?""",
+                          (thread, review_id, key)).fetchone():
+            raise ValueError("Review outside the room or already linked to another grant")
+
+    def repository_clarifications(self, thread, batch_id, grant):
+        """Whole, admitted question/answer pairs for this exact grant. Evidence only."""
+        key = repository_key(grant)
+        if not key or batch_id is None:
+            return []
+        with self.store._connect() as db:
+            rows = db.execute("""SELECT q.id AS review_id,q.tool,q.question AS reviewer_question,
+                q.answer AS operator_answer,q.answered_at,q.final_decision AS reviewer_decision
+                FROM repository_review_links l JOIN operator_reviews q ON q.id=l.review_id
+                JOIN room r ON r.thread_id=q.thread JOIN inbox i ON i.event_id=q.wake_id
+                WHERE q.thread=? AND l.grant_key=? AND i.batch_id<=? AND EXISTS(SELECT 1 FROM batches WHERE id=?)
+                AND q.status='answered' AND q.final_decision IN ('allow','deny','retire','watch')
+                ORDER BY q.wake_id DESC LIMIT 4""", (thread, key, batch_id, batch_id)).fetchall()
+        return [dict(row) for row in reversed(rows)]
 
     def pending(self):
         """Return only fields for displaying questions in the current room."""
@@ -59,7 +103,7 @@ class ReviewRoom:
                 WHERE q.status='pending' ORDER BY q.id""")
             return [dict(row) for row in rows]
 
-    def open(self, thread, scope, tool, call_id, action, excerpt, question, source=None):
+    def open(self, thread, scope, tool, call_id, action, excerpt, question, source=None, *, repository_grant=None):
         """Create one question for this scope, even across concurrent calls or restarts."""
         _text(thread, 256, "room thread")
         _text(scope, 4096, "review scope")
@@ -86,10 +130,13 @@ class ReviewRoom:
                 WHERE thread=? AND scope=? AND status='pending'""", (thread, scope)).fetchone()
             if pending is not None:
                 return pending["id"]
-            return db.execute("""INSERT INTO operator_reviews
+            review_id = db.execute("""INSERT INTO operator_reviews
                 (thread,scope,tool,call_id,action,excerpt,question,source,asked_at)
                 VALUES(?,?,?,?,?,?,?,?,?)""", (thread, scope, tool, call_id, action, excerpt,
                                                question, source, self.store.clock().isoformat())).lastrowid
+            if repository_grant is not None:
+                self.link_repository(db, thread, review_id, repository_grant)
+            return review_id
 
     def case(self, thread, scope):
         with self.store._connect() as db:
@@ -192,11 +239,14 @@ class ReviewRoom:
                 return latest["id"]
             if latest["id"] != review_id:
                 raise ValueError("A newer review exists for this concern")
-            return db.execute("""INSERT INTO operator_reviews
+            new_id = db.execute("""INSERT INTO operator_reviews
                 (thread,scope,tool,call_id,action,excerpt,question,source,asked_at)
                 VALUES(?,?,?,?,?,?,?,?,?)""", (row["thread"], row["scope"], row["tool"], call_id,
                     row["action"], row["excerpt"], row["question"], row["source"],
                     self.store.clock().isoformat())).lastrowid
+            db.execute("""INSERT INTO repository_review_links(review_id,grant_key)
+                SELECT ?,grant_key FROM repository_review_links WHERE review_id=?""", (new_id, review_id))
+            return new_id
 
     def answer(self, review_id, text):
         """Save the operator's exact words and queue one wake in the same transaction."""

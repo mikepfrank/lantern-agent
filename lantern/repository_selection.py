@@ -9,7 +9,7 @@ import zlib
 
 from .clone_client import deliver_selection
 from .clone_fetch import resolve_branch
-from .clone_grants import _commit, _id, _now, selection_path, selection_receipt
+from .clone_grants import _commit, _id, _now, _review_scope, selection_path, selection_receipt
 from .file_imports import _prune_spool, _remove_object, _transfer_slot
 from .repository_fetch import (
     MAX_FILES, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_TOTAL_BYTES,
@@ -41,22 +41,28 @@ def _entry(listing, number):
 
 
 def _browse_args(args):
+    if "next_offset" in args:
+        raise ValueError("Pass the returned next_offset as offset. A null next_offset means the listing is complete.")
     if not set(args) <= {"grant_id", "listing_id", "directory", "recursive", "query", "offset", "approved_revision"}:
         raise ValueError("Browse by grant and listing number. The host resolves the revision.")
     if any(type(args.get(k, False)) is not bool for k in ("recursive", "approved_revision")):
         raise ValueError("Use booleans for recursive and approved_revision.")
+    offset = args.get("offset", 0)
+    if type(offset) is not int or not 0 <= offset <= 25000:
+        raise ValueError("Use an integer offset from 0 to 25000. Stop when next_offset is null.")
+    if offset and ("listing_id" not in args or {"directory", "recursive", "approved_revision"} & args.keys()):
+        raise ValueError("To continue, use the returned next_page_args with a fresh rationale. Keep grant_id, "
+                         "the returned listing_id, the same query if used, and next_offset as offset. "
+                         "Omit directory, recursive and approved_revision. A directory entry opens a new listing.")
     if "directory" in args and "listing_id" not in args:
         raise ValueError("Opening a directory requires its parent listing_id.")
-    if "listing_id" in args and ("approved_revision" in args or
-                                 ("directory" not in args and "recursive" in args)):
-        raise ValueError("A saved listing already pins its revision and depth. Use listing_id, query and offset.")
-    offset = args.get("offset", 0)
+    if "listing_id" in args and "approved_revision" in args:
+        raise ValueError("Omit approved_revision when using listing_id. The saved listing pins the revision.")
+    if "listing_id" in args and "directory" not in args and "recursive" in args:
+        raise ValueError("Omit recursive when paging a saved listing. Choose depth when opening a directory or root.")
     query = args.get("query", "")
     if not isinstance(query, str) or len(query) > 160 or not query.isprintable():
         raise ValueError("Use a printable path substring of up to 160 characters.")
-    if type(offset) is not int or offset < 0 or offset > 25000 or (
-            offset and ("listing_id" not in args or "directory" in args)):
-        raise ValueError("Continue a listing with its listing_id, the same query and next_offset as offset.")
 
 
 def _directory(listing, number):
@@ -129,18 +135,20 @@ def selection_evidence(grants, tool, args):
         grant = _permitted(db, grants, number)
         listing = _listing(db, grant, args.get("listing_id")) if not browse or "listing_id" in args else None
         extra = {}
+        receipt_only = False
         if not browse:
             files = _files(listing, args, grant["repository"])
             key = _manifest(files)
             _permitted(db, grants, number, key)
+            receipt_only = db.execute("""SELECT 1 FROM selections WHERE grant_id=? AND tip=?
+                AND manifest=? AND status='delivered'""", (number, listing["tip"], key)).fetchone() is not None
             extra = {"selection_digest": key, "file_count": len(files),
                      "size_bytes": sum(f["size_bytes"] for f in files),
                      "untrusted_paths": [f["path"] for f in files]}
         elif "directory" in args:
             extra["untrusted_directory"] = _directory(listing, args["directory"])["path"]
-        if grant["status"] != "approved" and browse:
-            raise ValueError("This one-time grant has already been used. Check repository_clone_status.")
     tip = listing["tip"] if listing else grant["commit"]
+    source = "pinned_listing" if listing else "approved_commit"
     # A branch grant covers future tips even if the initial full pack never fit.
     # The full clone's original first-delivery rule remains independent.
     if not listing and grant["mode"] == "standing" and not args.get("approved_revision"):
@@ -148,9 +156,17 @@ def selection_evidence(grants, tool, args):
         if resolved["repository_id"] != grant["repository_id"] or resolved["branch"] != grant["branch"]:
             raise ValueError("GitHub repository identity or branch changed. Request a new grant.")
         tip = _commit(resolved["commit"])
+        source = "resolved_branch_tip"
+        with grants.connect() as db:
+            grants.scope(db, number)  # Revocation can race the remote lookup.
+    scope = _review_scope(grant, tool, tip, source, receipt_only=receipt_only)
+    if not browse:
+        # _files resolves the entire saved listing, including off-page files.
+        scope.update(listing_id=listing["id"], entire_selection_covered=True,
+                     prior_deliveries_limit_selection=grant["mode"] == "once")
     return {"grant_id": number, "repository": grant["repository"], "repository_id": grant["repository_id"],
             "mode": grant["mode"], "branch": grant["branch"], "approved_commit": grant["commit"],
-            "target_commit": tip, "decided_at": grant["decided_at"], "operation": tool, **extra}
+            "target_commit": tip, "decided_at": grant["decided_at"], "operation": tool, "scope": scope, **extra}
 
 
 def _page(listing, grant, args):
@@ -158,13 +174,20 @@ def _page(listing, grant, args):
     offset = args.get("offset", 0)
     rows = [(i, item) for i, item in enumerate(listing["entries"], 1) if query in item["path"].casefold()]
     if offset > len(rows):
-        raise ValueError("Offset exceeds this listing's matches. Check the query and next_offset.")
+        raise ValueError(f"Offset {offset} exceeds the {len(rows)} matches for this query. "
+                         "Use the previous page's next_page_args or restart this listing at offset 0.")
     page = [{"entry": i, "path": r["path"], "kind": _KIND[r["mode"]], "size_bytes": r.get("size")}
             for i, r in rows[offset:offset + PAGE]]
-    return {"repository": grant["repository"], "grant_id": grant["id"], "commit": listing["tip"],
-            "listing_id": listing["id"], "directory": listing["directory"], "recursive": bool(listing["recursive"]),
-            "total_entries": len(listing["entries"]), "matches": len(rows),
-            "next_offset": offset + PAGE if offset + PAGE < len(rows) else None, "untrusted_entries": page}
+    next_offset = offset + PAGE if offset + PAGE < len(rows) else None
+    result = {"repository": grant["repository"], "grant_id": grant["id"], "commit": listing["tip"],
+              "listing_id": listing["id"], "directory": listing["directory"], "recursive": bool(listing["recursive"]),
+              "total_entries": len(listing["entries"]), "matches": len(rows),
+              "next_offset": next_offset, "untrusted_entries": page}
+    if next_offset is not None:
+        result["next_page_args"] = {"grant_id": grant["id"], "listing_id": listing["id"], "offset": next_offset}
+        if query:
+            result["next_page_args"]["query"] = args["query"]
+    return result
 
 
 def browse_repository(grants, args, tip):
