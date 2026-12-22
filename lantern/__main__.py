@@ -163,6 +163,8 @@ def arguments():
     pilot = commands.add_parser("reviewer-pilot", help="Operate the private Sonnet comparison")
     pilot.add_argument("operation", choices=("start", "extend", "stop", "status", "results", "collect"))
     pilot.add_argument("--until", help="Required for extend. Supply the cutoff timestamp with its timezone.")
+    from .recall_pilot import add_commands as add_recall_commands
+    add_recall_commands(commands.add_parser("recall", help="Replay private automatic recall without displaying it"))
     history_pilot = commands.add_parser("history-pilot", help="Operate the private embedding comparison")
     commands.add_parser("history-embedding-service", help="Serve the local history encoder on a systemd socket")
     history_actions = history_pilot.add_subparsers(dest="operation", required=True)
@@ -251,6 +253,10 @@ async def main(args):
         serve_encoder([])
         return
     state = args.state.resolve()
+    if args.command == "recall":
+        from .recall_pilot import run
+        print(json.dumps(run(state, args), indent=2))
+        return
     if args.command == "context-costs":
         from .context_cost_report import context_cost_report
         end = args.end_day or datetime.now(timezone.utc).date().isoformat()

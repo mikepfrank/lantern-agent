@@ -116,6 +116,10 @@ The reader checks the public destination at each redirect, omits scripts and com
 
 When something fails, Lantern can call `harness_logs` for recent operational records, optionally filtered by batch ID. Mike can inspect the same view with `lantern logs --limit 20` or `lantern logs --batch N`. The view reads existing ledgers and reports provider and review outcomes using a fixed set of fields. Mike can inspect the original provider responses separately in the private archive.
 
+### Private recall evaluation
+
+The operator can use [`lantern recall`](RECALL.md) to replay completed turns and evaluate possible reminders silently with the local encoder. It is separate from the manual search tools. Starting a trial leaves the room transcript and Lantern's input unchanged.
+
 ### Read public posts on X
 
 The optional private-room tools let Lantern explore one post or one page at a time. For example, ask Lantern to open a reply, identify what its author said, and check whether a sibling reply takes a different view.

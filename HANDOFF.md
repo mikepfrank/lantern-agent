@@ -1,5 +1,9 @@
 # Lantern project handoff
 
+## Development branch · automatic recall
+
+The [private observer](RECALL.md) runs separately against completed room turns. Its local index, replay, research plans and bounded collection are for evaluation. No reminders enter Qwen requests. Full-history replay and a [silent production check](TEST_BACKLOG.md#automatic-recall) are pending. This branch does not change the installed release.
+
 ## Current state
 
 **December 20, 2026 (US Central).** The Lightsail chat worker runs `af3a20f` on `codex/repository-browse-import`. The signed-in room, coding broker and offline image remain on `c9c7da5` from the same branch. The optional SSH-link web room remains on the [December 8 image-sharing release](https://github.com/mikepfrank/lantern-agent/tree/x-browsing-room-images-2026-12-08). Check that the remote main branch includes the release before using the main-only updater.

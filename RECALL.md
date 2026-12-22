@@ -1,0 +1,51 @@
+# Automatic recall trial
+
+This branch adds a private operator command for answering two questions. Would the harness have found an earlier discovery in time to help Lantern? Would it have stayed quiet when he already had enough context?
+
+The observer reads **completed** turns after the fact. It never inserts text, starts a turn, sends a Service event, changes notes, updates approvals, or calls a hosted model. The worker's request assembly, manual history tools, review and billing paths are unchanged. A recorded reminder is a possibility. Only a later visible trial can tell us whether Lantern found it helpful.
+
+## Run against a private room
+
+Run the candidate package as the room owner with access to the same state and the local embedding service. Use a separate checkout during the trial. Keep the installed worker running its existing release. Use `python -m lantern --state PATH recall ...` for a nondefault state directory. Standalone commands do not inherit worker service settings. For example, in the Lightsail operator shell as the room owner, from the candidate package directory, with the worker's Python environment:
+
+    export LANTERN_HISTORY_EMBEDDING_SOCKET=/run/lantern-history-embedding.sock
+    python -m lantern recall index
+    python -m lantern recall replay --turn 42
+    python -m lantern recall replay --turn 42 --show-text
+
+Replace 42 with a completed room turn. A local directory supplied through `LANTERN_HISTORY_EMBEDDING_MODEL` also works if the socket variable is unset. The first index pass scans the complete available history, embeds eligible text in small batches, then publishes a private source manifest. Use a quiet period for this pass. Repeating the command reuses unchanged vectors and prunes obsolete ones. Check the source counts, warnings, elapsed time and that `mode` is `local`. An unavailable local encoder yields `lexical_fallback`. A missing native log stops the run because the private archive exclusions depend on it.
+
+Compare a replay with `--lexical-only` for an identifier and word overlap baseline, or `--focus` to suppress later reminders. Neither mode enrolls the room in any external comparison. Previews may include untrusted historical text. Keep them in the private terminal. The records are leads for verification with `history_open`. A remembered approval has no authority.
+
+## Bounded silent observation
+
+    python -m lantern recall start --turns 20 --hours 48
+    python -m lantern recall collect --limit 2
+    python -m lantern recall report --results
+    python -m lantern recall stop
+
+Start records the next eligible turn number and deadline. Repeating start during an open trial preserves its limits. It installs no worker hook or timer. Run collect periodically from the candidate checkout. The command skips active and failed turns and can resume after a restart. Each completed turn contributes at most one receipt. A concurrent stop prevents an in-flight result from being recorded. Collection ends at the first of the turn limit, expiry, or stop. The bounds are 1–100 completed turns, 1–168 hours and 1–20 new turns per collection. A later explicit start opens a new window. Read older windows with `report --trial ID --results`.
+
+Receipts include source IDs, versions, request IDs, timing, retrieval mode, selection and suppression reasons, and an estimated size. They contain no passage or query text. The independent replay command shows previews without the trial's three-turn cooldown. Use the saved receipt as the record of what the observer selected. Distinguish candidates at verified request boundaries from approximations when counting successes. Check the original text and timing for every proposed lead before judging it.
+
+## What the observer can infer
+
+- Sources include admitted operator messages, completed final reports, eligible marked text, successful account timeline lookups, repository operations and first-page web metadata. An observed handle must come from a successful paired call and result. A unique uppercase abbreviation can suggest a handle with a digit or underscore boundary. It is always marked as tentative. Observed times describe the read. They do not date a publication or prove a change.
+- Raw tool bodies, private archive turns, PDF contents, hidden reasoning and workspace files are outside the automatic text index. The web extractor can retain a short, untrusted first line. Local text screening also excludes recognizable secrets and private archive mentions. Prose can still paraphrase private information. Treat the entire state directory as private.
+- Replays rebuild eligible candidates as of the opening, even after a full backfill. The first usable request's admission time bounds earlier evidence. Future reports, later marks and recovery searches in that turn cannot supply an opening reminder. A room turn boundary is an estimate of visibility at turn granularity. Missing receipts, ambiguous anchors and compaction windows carry an explicit warning. Unlinked tool observations cannot produce a reminder.
+- Direct identifiers, supported links across sources, word overlap and local semantic matches can qualify at the opening. A recent, clearly labeled next step in the preceding report can supply an identifier on a related question or heartbeat. A mid-turn lead requires a strong identifier and another usable request after the result. No credit for preventing an earlier action. Pagination and repeated encounters stay quiet. Alarms and other Service wakes receive no digest.
+- Up to two opening leads and one later lead share an estimated 250-token allowance. Matching visible turns, duplicate sources and recently suggested unchanged steps are suppressed. A fresh operator question can revisit an older answer. The silent observer cannot verify actual display, measure real prompt cost, or infer the agent's attention from a receipt.
+
+## Explicit research plans
+
+The optional operator command `recall record` accepts one JSON object on standard input. For example, a new plan could contain
+
+    {"topic":"Transit catalog","action":"open","owner":"lantern","next_step":"Compare the two charts","ref":"room:12"}
+
+Use a real eligible source. `recall threads` lists private plan state and revision numbers. Further records must specify `expected_revision`. Supported actions include `seen`, `attempt`, `advance`, `complete_step`, `amend`, `wait`, `block`, `pause`, `reopen` and `close`. Use owner `mike` for a waiting decision and `lantern` for opening or reopening work. Set `dependency` for a block. Optional `review_at` and `due_at` take timestamps with a time zone. Priority ranges from 0 to 5.
+
+Only a relevant waiting decision can accompany an operator question. At most one actionable Lantern step can appear on a heartbeat after a day without progress or at its deadline. A new attempt does not count as progress. Completing a step leaves the parent project open. Changed or missing plan evidence suppresses the proposal. Enter only research tasks. Approval state still belongs to the live grant ledgers.
+
+The room's existing exact history lookup can refresh its private call index. The observer stores derived vectors, fingerprints, the manifest, explicitly entered plans and silent trial records under `recall/pilot-v1.sqlite`. Preserve that database if the plans or observations matter. Stopping collection leaves manual history, notes and all records intact.
+
+Still to evaluate before showing reminders are precise task boundaries, human steering, source reconciliation, grant revalidation and the costs of adding a reminder to an actual request. Workspace note extraction, an agent-facing plan tool, correction proposals and any model-assisted ranking are separate work.

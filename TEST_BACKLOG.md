@@ -2,6 +2,12 @@
 
 Keep this list with the release. When a test runs, record the date, revision, outcome and a reproducible check. Keep evidence from the private room in the private evaluation notes.
 
+## Automatic recall
+
+- [ ] **Private replay.** After authorization, build the local index across the complete available history. Check source coverage, resource use and incremental reuse. Compare lexical and local semantic retrieval before each known rediscovery. Include the successful handle, alternate spellings, related sources, separate projects, a changed decision and a case that needed no reminder. Keep later corrections out of earlier inputs.
+- [ ] **Silent observation.** Follow the [trial guide](RECALL.md). Inspect the first 20 completed turns for timing, stale facts, missed leads, repeated reminders, ambiguous references and cases where the relevant evidence was already visible. Separate unverified boundaries and missing sources. Do not treat an after-the-fact match as prevention.
+- [ ] **Visible trial later.** Verify steering, focus, current grants, source revisions, review provenance, retries, context headroom and a disable switch before any prompt change. Measure actual costs and usefulness separately. Inspect the first 20 displayed items. Aim for at most one disruptive item per ten. Stop the affected path for invented sources, false attributions stated as fact or permission carryover.
+
 ## Public X browsing
 
 - [x] **Credentialed adapter check.** On December 5, 2026 (US Central), the Lightsail candidate at `ef2caf5` searched recent NASA posts, opened a source URL, checked the author, date and conversation root, and navigated direct replies and quotes. The second pages contained distinct IDs. X also returned ordinary reposts on its quote endpoint. Request `exclude=retweets` there and retain the local check of the quoted ID.
