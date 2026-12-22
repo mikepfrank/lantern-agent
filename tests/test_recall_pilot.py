@@ -19,7 +19,9 @@ from test_history_calls import call, record, result
 
 class PilotTests(unittest.TestCase):
     def setUp(self):
-        self.state = Path(self.enterContext(TemporaryDirectory()))
+        # Match the CLI's canonical state root even when Windows TEMP uses
+        # a short account alias. Workspace reads correctly reject aliases.
+        self.state = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.date = datetime(2026, 11, 27, 12, 46, tzinfo=timezone.utc)
         self.store = ChatStore(self.state, clock=lambda: self.date)
         self.thread = "test-recall"

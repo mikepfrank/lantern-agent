@@ -2,7 +2,9 @@
 
 ## Development branch · automatic recall
 
-**Visible trial candidate, December 22, 2026.** Mike approved a worker-only trial from `codex/automatic-recall`. Keep this branch separate from main. Use [the live controls](RECALL.md#visible-opening-trial) to check the current state or stop delivery immediately. The automatic reminder only appears on the opening request of an eligible pinned rolling turn. No mid-turn delivery or new model calls. Evaluate how Lantern uses each source before widening the trial. Do not use the main-only updater to install a branch revision. Draft PRs based on main will omit the trial code.
+**Visible trial, December 22, 2026.** Mike approved a worker-only trial from `codex/automatic-recall`. Keep this branch separate from main. The idle guard admitted release `94cb164` after turn 950. Trial 1 opened at 20:09:36 UTC with a limit of 20 admissions or 48 hours. All 136 package members matched the tested release. The Linux suite passed 1,026 tests with 10 skips. The web process stayed up. The prior worker was `af3a20f`.
+
+Use [the live controls](RECALL.md#visible-opening-trial) to check the current state or stop delivery immediately. Reminders only appear on the opening request of an eligible pinned rolling turn. No designated notes, mid-turn delivery or new model calls for this trial. Confirm actual use by matching live receipts to responses and actions. Keep the six prior silent turns separate. Do not use the main-only updater to install a branch revision. Draft PRs based on main will omit the trial code.
 
 **Offline comparison, December 22, 2026.** [Paired replay](RECALL.md#comparing-retrieval-policies-offline) compared the revised retrieval rules against the original collector. Check the private evaluation notes for the detailed cases.
 
