@@ -2,7 +2,9 @@
 
 ## Development branch · automatic recall
 
-The [private observer](RECALL.md) runs separately against completed room turns. Its local index, replay, research plans and bounded collection are for evaluation. No reminders enter Qwen requests. Full-history replay and a [silent production check](TEST_BACKLOG.md#automatic-recall) are pending. This branch does not change the installed release.
+**December 22, 2026.** The [private observer](RECALL.md) from `8034f04` runs separately from the installed worker on Lightsail. The local index is populated. Trial 1 opened at 06:57:43 UTC with a limit of 20 completed turns or 48 hours. The transient service is `lantern-recall-8034f04-1.service`. Check the [trial results](TEST_BACKLOG.md#automatic-recall) before judging usefulness. No reminders enter Qwen requests. Mike wants advance notice before any change affecting Lantern's view.
+
+Use the observer's archive under `/opt/lantern/observers/8034f043c078c11626ab1a5e121ebcc3f3ebbfe0/` with `/usr/bin/python3.12 -I recall.pyz recall report --trial 1 --results` as the room owner from that directory. For early closure run `recall stop` with the same archive while this trial is current. The worker and room do not require a restart.
 
 ## Current state
 

@@ -26,6 +26,14 @@ Compare a replay with `--lexical-only` for an identifier and word overlap baseli
 
 Start records the next eligible turn number and deadline. Repeating start during an open trial preserves its limits. It installs no worker hook or timer. Run collect periodically from the candidate checkout. The command skips active and failed turns and can resume after a restart. Each completed turn contributes at most one receipt. A concurrent stop prevents an in-flight result from being recorded. Collection ends at the first of the turn limit, expiry, or stop. The bounds are 1–100 completed turns, 1–168 hours and 1–20 new turns per collection. A later explicit start opens a new window. Read older windows with `report --trial ID --results`.
 
+For unattended collection, run the [observer helper](deploy/observe-recall.py) as the room owner in a separate time-limited service. Give it the immutable application archive, the state directory and the trial ID returned by `start`. This example assumes trial 1 and a directory containing the packaged observer.
+
+    /usr/bin/python3.12 -I observe-recall.py --archive ./recall.pyz --state "$HOME/.local/state/lantern" --trial 1
+
+The helper checks roughly every 90 seconds and defers collection while an active turn or queued input exists. It logs aggregate counts only and exits when the window fills, expires, is stopped, or is replaced. Use `--once` for a single check. Set a service runtime limit to bound retries if state becomes inaccessible. A transient service does not survive a host reboot. Resume an existing open window using the same ID and deadline. Do not start another window to recover a collector.
+
+Keep the local encoder socket accessible, restrict networking to Unix sockets, and limit writes under the room's state directory to `recall/` and the existing `history-index/`. Use a private umask. Keep the observer archive and helper outside both live release paths. No worker restart is required.
+
 Receipts include source IDs, versions, request IDs, timing, retrieval mode, selection and suppression reasons, and an estimated size. They contain no passage or query text. The independent replay command shows previews without the trial's three-turn cooldown. Use the saved receipt as the record of what the observer selected. Distinguish candidates at verified request boundaries from approximations when counting successes. Check the original text and timing for every proposed lead before judging it.
 
 ## What the observer can infer
