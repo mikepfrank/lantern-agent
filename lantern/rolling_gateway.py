@@ -58,6 +58,7 @@ class RollingArm:
         self.room_turn = room_turn
         self.turn_numbers = turn_numbers
         self.last_scroll = last_scroll
+        self.recall = None
         self._lock = Lock()
 
     def admit(self, prepared, native_input, *, reserve, **wire_options):
@@ -83,11 +84,17 @@ class RollingArm:
             body = json.dumps(wire, allow_nan=False, separators=(",", ":")).encode()
             # The usual inbound cap covers short authenticated image references.
             # Preparing the wire body can expand up to four of them into PNGs.
-            if len(body) > MAX_REQUEST_BYTES + MAX_TURN_IMAGES * MAX_IMAGE_BASE64:
+            byte_limit = MAX_REQUEST_BYTES + MAX_TURN_IMAGES * MAX_IMAGE_BASE64
+            if len(body) > byte_limit:
                 raise ProtocolError("The prepared rolling request exceeds the gateway byte limit.")
+            opening = self.recall is not None and not self.recall.attempted
+            if opening:
+                wire, body, selection = self.recall.prepare(self, current, wire, body, selection, byte_limit)
             next_cursor = (selection["oldest_ref"], selection["newest_ref"])
             selection = {**selection, "previous_oldest": oldest, "previous_newest": newest, "refill": self.refill}
             reservation = reserve(wire, rolling_context=selection)
+            if opening and self.recall.admission:
+                self.recall.request_id = reservation
             self.cursor = next_cursor
             if selection.get("batch_scroll"):
                 self.last_scroll = selection["batch_scroll"]

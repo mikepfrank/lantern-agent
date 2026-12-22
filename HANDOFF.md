@@ -2,9 +2,11 @@
 
 ## Development branch · automatic recall
 
-**Offline comparison, December 22, 2026.** The development checkout adds [paired replay](RECALL.md#comparing-retrieval-policies-offline) for the revised retrieval rules. The original collector and the worker are unchanged. Recheck new completed turns against the same baseline and inspect both missed reminders and unnecessary ones. Check the private evaluation notes for the detailed cases. Leave delivery off until Mike has heard the results and reviewed the next trial.
+**Visible trial candidate, December 22, 2026.** Mike approved a worker-only trial from `codex/automatic-recall`. Keep this branch separate from main. Use [the live controls](RECALL.md#visible-opening-trial) to check the current state or stop delivery immediately. The automatic reminder only appears on the opening request of an eligible pinned rolling turn. No mid-turn delivery or new model calls. Evaluate how Lantern uses each source before widening the trial. Do not use the main-only updater to install a branch revision. Draft PRs based on main will omit the trial code.
 
-**December 22, 2026.** The [private observer](RECALL.md) from `8034f04` runs separately from the installed worker on Lightsail. The local index is populated. Trial 1 opened at 06:57:43 UTC with a limit of 20 completed turns or 48 hours. The transient service is `lantern-recall-8034f04-1.service`. Check the [trial results](TEST_BACKLOG.md#automatic-recall) before judging usefulness. No reminders enter Qwen requests. Mike wants advance notice before any change affecting Lantern's view.
+**Offline comparison, December 22, 2026.** [Paired replay](RECALL.md#comparing-retrieval-policies-offline) compared the revised retrieval rules against the original collector. Check the private evaluation notes for the detailed cases.
+
+**Silent observer, December 22, 2026.** The [private observer](RECALL.md) from `8034f04` runs separately from the installed worker on Lightsail. The local index is populated. Trial 1 opened at 06:57:43 UTC with a limit of 20 completed turns or 48 hours. The transient service is `lantern-recall-8034f04-1.service`. The observer alone cannot deliver reminders. Separate the pre-activation baseline from all subsequent turns in the [trial results](TEST_BACKLOG.md#automatic-recall). Give Mike advance notice of further changes to Lantern's view.
 
 Use the observer's archive under `/opt/lantern/observers/8034f043c078c11626ab1a5e121ebcc3f3ebbfe0/` with `/usr/bin/python3.12 -I recall.pyz recall report --trial 1 --results` as the room owner from that directory. For early closure run `recall stop` with the same archive while this trial is current. The worker and room do not require a restart.
 

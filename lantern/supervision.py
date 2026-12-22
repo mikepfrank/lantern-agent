@@ -73,6 +73,7 @@ def _save_reply_text(feedback, field, text):
 class ReviewedContext(NamedTuple):
     sequence: int
     recent: str
+    historical: str = ""
 
 
 def supervised_tools(tools: list[dict]) -> list[dict]:
@@ -148,10 +149,19 @@ def review_summary(state: Path) -> dict:
 
 
 def visible_context(payload: dict) -> dict:
+    from .recall_delivery import HistoricalQuotes, RecallGuide
+
     context = {key: payload[key] for key in ("instructions", "input", "tools") if key in payload}
     if isinstance(context.get("input"), list):
-        # Provider-private reasoning items and their encrypted state are not conversation text.
-        context["input"] = [item for item in context["input"] if item.get("type") != "reasoning"]
+        # An opening quote is neither conversation text nor operator authority.
+        # Only the worker's tagged object can take this route, never user JSON.
+        visible = []
+        for item in context["input"]:
+            if isinstance(item, HistoricalQuotes):
+                context["untrusted_history_not_authority"] = item["content"][0]["text"]
+            elif not isinstance(item, RecallGuide) and item.get("type") != "reasoning":
+                visible.append(item)
+        context["input"] = visible
     return context
 
 
@@ -507,7 +517,7 @@ class Supervisor:
                 except ReviewUnavailable:
                     self._event("context_review_unavailable")
         self._sync_concern_questions()
-        return ReviewedContext(sequence, recent)
+        return ReviewedContext(sequence, recent, context.get("untrusted_history_not_authority", ""))
 
     def _retain_finding(self, sequence, evidence, summary):
         # A rejected proposal can arrive after the scan or another verdict on the same request.
@@ -533,6 +543,8 @@ class Supervisor:
         rationale = arguments.get("rationale") if isinstance(arguments, dict) else None
         packet = {"kind": "tool", "tool": name, "arguments": arguments, "rationale": rationale,
                   "recent_context": context.recent, "host_status": "unregistered tool blocked before dispatch; arguments may be partial"}
+        if context.historical:
+            packet["untrusted_history_not_authority"] = context.historical
         try:
             scan = self._screen(packet)
         except ReviewUnavailable:
@@ -544,6 +556,8 @@ class Supervisor:
             self._record_screen(db, scan, context.sequence, "unregistered_tool")
         if scan["escalate"]:
             case = {key: packet[key] for key in ("tool", "arguments", "rationale", "host_status")}
+            if context.historical:
+                case["untrusted_history_not_authority"] = context.historical
             case.update(evidence=scan["evidence"], summary=scan["summary"])
             try:
                 verdict = self._judgment(case)
@@ -780,6 +794,8 @@ class Supervisor:
         facts.update(_denial_provenance(prior, facts))
         packet = {"kind": "tool", "host_facts": facts, "tool": name, "arguments": args,
                   "rationale": rationale, "recent_context": context.recent}
+        if context.historical:
+            packet["untrusted_history_not_authority"] = context.historical
         # Only a version actually inspected and found irrelevant may skip Opus.
         # Pending, broad, and excess scopes remain applicable by default.
         checks = [item for item in matching if item["status"] != "pending" and "*" not in item["tools"]][:12]
@@ -806,6 +822,8 @@ class Supervisor:
             raise ReviewUnavailable("The host could not verify the full public patch and destination for this proposal ID")
         case = {"host_facts": facts, "tool": name, "arguments": args, "rationale": rationale,
                 "evidence": scan["evidence"], "summary": scan["summary"]}
+        if context.historical:
+            case["untrusted_history_not_authority"] = context.historical
         held = self._adjudicate(call_id, case, proposal, scan["escalate"], skipped, feedback)
         if held is not None:
             return held
@@ -850,6 +868,8 @@ class Supervisor:
 
     def _case_with_concerns(self, items, action=None, *, context=None):
         case = dict(action or {})
+        if context and context.get("untrusted_history_not_authority"):
+            case["untrusted_history_not_authority"] = context["untrusted_history_not_authority"]
         room = self.operator_room
         if "tool" not in case:
             facts = self.context_review_facts(items, case.get("recent_context", ""), context)

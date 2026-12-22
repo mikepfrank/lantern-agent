@@ -1,4 +1,4 @@
-"""Operator-only replay and silent observation. No changes to worker request assembly."""
+"""Operator controls for replay, silent observation and opt-in live reminders."""
 
 from datetime import datetime, timedelta
 import json
@@ -8,7 +8,9 @@ import time
 
 
 def add_commands(parser):
+    from . import recall_live_trial
     commands = parser.add_subparsers(dest="operation", required=True)
+    recall_live_trial.add_commands(commands)
     build = commands.add_parser("index", help="Build local vectors and source manifest from eligible history")
     replay = commands.add_parser("replay", help="Reconstruct one completed room turn privately")
     replay.add_argument("--turn", required=True, type=int)
@@ -196,6 +198,9 @@ def run(state, args):
 
     try:
         thread = index.bound_thread(state)
+        if args.operation.startswith("live-"):
+            from . import recall_live_trial
+            return recall_live_trial.run(state, thread, args)
         if args.operation == "compare":
             from .recall_compare import compare
             return compare(state, thread, args)

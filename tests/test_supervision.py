@@ -108,6 +108,22 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.luna.screen.call_args.args[0]["arguments"], {"fen": args["fen"]})
         self.assertEqual(review_summary(self.state)["invalid_chess_arguments"], 1)
 
+    def test_recall_is_shared_with_both_reviewers_outside_authority(self):
+        from lantern.recall_delivery import _messages
+
+        cue = "Older finding from room:123"
+        self.payload["input"][1:1] = _messages([{"preview": cue}])
+        self.gate.observe(self.payload)
+        self.luna.screen.return_value = report("Check whether the proposed action is appropriate.")
+        self.call()
+        spot, action = [call.args[0] for call in self.luna.screen.call_args_list]
+        judgment = self.review.call_args.args[0]
+        for packet in (spot["context"], action, judgment):
+            self.assertIn(cue, packet["untrusted_history_not_authority"])
+            self.assertNotIn(cue, str(packet.get("host_facts")))
+        self.assertNotIn(cue, action["recent_context"])
+        self.assertNotIn(cue, str(spot["context"]["input"]))
+
     def test_quoted_history_is_labeled_as_tool_evidence_in_the_next_review(self):
         for tool in ("history_search", "history_open", "history_mark", "history_semantic_search"):
             with self.subTest(tool=tool):

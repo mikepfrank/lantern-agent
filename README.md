@@ -118,7 +118,7 @@ When something fails, Lantern can call `harness_logs` for recent operational rec
 
 ### Private recall evaluation
 
-The operator can use [`lantern recall`](RECALL.md) to replay completed turns and evaluate possible reminders silently with the local encoder. It is separate from the manual search tools. Starting a trial leaves the room transcript and Lantern's input unchanged.
+The operator can use [`lantern recall`](RECALL.md) to replay completed turns and evaluate possible reminders silently with the local encoder. A separate [visible trial](RECALL.md#visible-opening-trial) can show Lantern short historical leads on the first request of a turn. Only `live-start` enables delivery. Manual search remains available throughout.
 
 ### Read public posts on X
 

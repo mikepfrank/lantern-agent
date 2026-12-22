@@ -164,7 +164,7 @@ def arguments():
     pilot.add_argument("operation", choices=("start", "extend", "stop", "status", "results", "collect"))
     pilot.add_argument("--until", help="Required for extend. Supply the cutoff timestamp with its timezone.")
     from .recall_pilot import add_commands as add_recall_commands
-    add_recall_commands(commands.add_parser("recall", help="Replay private automatic recall without displaying it"))
+    add_recall_commands(commands.add_parser("recall", help="Manage private recall replay and live trials"))
     history_pilot = commands.add_parser("history-pilot", help="Operate the private embedding comparison")
     commands.add_parser("history-embedding-service", help="Serve the local history encoder on a systemd socket")
     history_actions = history_pilot.add_subparsers(dest="operation", required=True)
@@ -702,6 +702,8 @@ async def main(args):
                 hold_day = exc.day
                 raise
 
+        live_recall = None
+
         def record_shadow(event):
             snapshot = event["snapshot"]
             name, _ = reviewing_tool.get()
@@ -713,6 +715,7 @@ async def main(args):
             # The optional reviewer pilot normally stores its evidence packet
             # for later replay. X post bodies are available only for this turn.
             exclusion = ("transient_x_content" if x_turn and x_turn.has_content else
+                         "historical_recall" if live_recall and live_recall.admission else
                          "unmatched_research" if event["status"] == "excluded_research" else None)
             shadow.record(key=event["request_id"], thread_id=supervisor.thread, batch_id=batch_id,
                           tool=name, kind=kind, sample=snapshot,
@@ -835,6 +838,16 @@ async def main(args):
                 compaction_hooks = room_trial.compaction_hooks(context_trial, trial, supervisor,
                                                               batch_id, native_windows, review)
         pinned_rolling = bool(rolling and not capture_comparison)
+        if (pinned_rolling and in_room and private_chat and independent and thread
+                and trigger in {"operator", "heartbeat"}):
+            from .recall_delivery import LiveRecall
+            rolling.recall = live_recall = LiveRecall(state, thread, batch_id)
+
+        def finish_request(request_id, cost, **details):
+            ledger.finish(request_id, cost, **details)
+            if live_recall is not None:
+                live_recall.outcome(request_id, details["evidence"])
+
         restore_native = False
         if context_trial and thread and not pinned_rolling and ledger.needs_carrier_check(thread):
             # Compare native resident bytes conservatively with the effective prompt
@@ -853,7 +866,7 @@ async def main(args):
                                         event_id, cid, thread_id=supervisor.thread)) if in_room else None,
                                     page_image_loader=(lambda image_id, cid: store.page_image_data(
                                         image_id, cid, thread_id=supervisor.thread)) if store is not None else None,
-                                    settle=ledger.settle, finish=ledger.finish, observe=supervisor.observe,
+                                    settle=ledger.settle, finish=finish_request, observe=supervisor.observe,
                                     unregistered=partial(for_tool, "unregistered", None, supervisor.unregistered),
                                     resuming=bool(thread), managed_registry=store is not None,
                                     reviewed_calls=supervisor.reviewed_calls,

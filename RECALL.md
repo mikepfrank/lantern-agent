@@ -2,11 +2,27 @@
 
 This branch adds a private operator command for answering two questions. Would the harness have found an earlier discovery in time to help Lantern? Would it have stayed quiet when he already had enough context?
 
-The observer reads **completed** turns after the fact. It never inserts text, starts a turn, sends a Service event, changes notes, updates approvals, or calls a hosted model. The worker's request assembly, manual history tools, review and billing paths are unchanged. A recorded reminder is a possibility. Only a later visible trial can tell us whether Lantern found it helpful.
+The silent observer reads **completed** turns after the fact. It never inserts text, starts a turn, sends a Service event, changes notes, updates approvals, or calls a hosted model. Only the separately enabled visible trial can put a historical lead in a new request.
+
+## Visible opening trial
+
+The private room worker defaults to delivery off. Run these controls as the room owner on the branch worker. They take effect without a restart.
+
+    lantern recall live-start --turns 20 --hours 48
+    lantern recall live-status --results
+    lantern recall live-stop
+
+The trial begins with the next room turn and ends on stop, expiry or the admission cap, whichever comes first. A repeat start preserves an open or full trial. Stop before starting a new window. Use `live-status --trial ID --results` to revisit one. These controls are independent of the silent observer's `start`, `report` and `stop`.
+
+For a pinned rolling worker, the first request of a direct operator turn or scheduled heartbeat may include up to two dated, attributed historical leads. The selector uses local lexical matching and identifiers against a read-only history snapshot. It can follow a recent plan from Lantern's last report. Optional `--plan-note notes/NAME.md` arguments designate specific verified NEXT sections for heartbeat cues. No hosted ranking, mid-turn reminders, automatic grants or extra model requests. Alarm wakes, approval deliveries, steered openings, unverified window boundaries and parallel trials skip delivery.
+
+After ordinary history selection, the worker fits a labeled block immediately before the current host notice and input. It drops leads to keep the whole addition within 250 estimated input tokens, the remaining window and the wire byte cap. It preserves the reply allowance. If lookup takes longer than 2.5 seconds, the request proceeds without a reminder. Reviewers receive the quoted data separately from user statements and host evidence. Nothing is added to the transcript, native history or next tool continuation. A reply may mention a reminder. Treat such mentions as potentially influenced by the trial.
+
+Each admission consumes one slot even if the subsequent request fails. Retries omit the block. Stopping prevents new admissions and leaves in-flight work alone. The private `recall/live-v1.sqlite` ledger records timing and source references without previews or query text. A usable request means the gateway received usable output. Check Lantern's actual replies and actions for evidence of attention. Keep all turns after activation separate from the earlier baseline, including turns without reminders.
 
 ## Run against a private room
 
-Run the candidate package as the room owner with access to the same state and the local embedding service. Use a separate checkout during the trial. Keep the installed worker running its existing release. Use `python -m lantern --state PATH recall ...` for a nondefault state directory. Standalone commands do not inherit worker service settings. For example, in the Lightsail operator shell as the room owner, from the candidate package directory, with the worker's Python environment:
+Run the silent observer as the room owner with access to the same state and the local embedding service. It can use a separate checkout without changing the installed worker. Use `python -m lantern --state PATH recall ...` for a nondefault state directory. Standalone commands do not inherit worker service settings. For example, in the Lightsail operator shell as the room owner, from the candidate package directory, with the worker's Python environment:
 
     export LANTERN_HISTORY_EMBEDDING_SOCKET=/run/lantern-history-embedding.sock
     python -m lantern recall index
@@ -75,4 +91,4 @@ Only a relevant waiting decision can accompany an operator question. At most one
 
 The room's existing exact history lookup can refresh its private call index. The observer stores derived vectors, fingerprints, the manifest, explicitly entered plans and silent trial records under `recall/pilot-v1.sqlite`. Preserve that database if the plans or observations matter. Stopping collection leaves manual history, notes and all records intact.
 
-Still to evaluate before showing reminders are precise task boundaries, human steering, source reconciliation, grant revalidation and the costs of adding a reminder to an actual request. An agent-facing plan tool, correction proposals and any model-assisted ranking are separate work.
+Still to evaluate before expanding delivery are precise task boundaries, human steering, source reconciliation, grant revalidation and the costs of adding reminders. An agent-facing plan tool, correction proposals and any model-assisted ranking are separate work.
