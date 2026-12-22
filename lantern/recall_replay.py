@@ -74,11 +74,18 @@ def _preview(row, query):
              "mark": "marked " + row.get("author", "passage")}[row["kind"]]
     if row["reason"] == "account_prefix":
         label += " (possible match)"
+    elif row.get("tentative"):
+        label += " (possible connection)"
+    elif row["reason"] == "identifier" and row.get("landing"):
+        label += " (possible project page)"
     refs = " ".join(row[k] for k in ("plan_ref", "related_ref", "ref") if row.get(k))
     body = row["text"]
     start, stop = 0, len(body)
     # Do not truncate a URL or other resource key and leave a misleading identifier.
-    if not row.get("key") and len(body) > 142:
+    if row.get("anchor"):
+        start = body.index(row["anchor"])
+        stop = start + len(row["anchor"])
+    elif not row.get("key") and len(body) > 142:
         words = terms(query)
         starts = {max(0, min(m.start() - 35, len(body) - 140))
                   for m in re.finditer(r"[^\W_]+", body) if terms(m[0]) & words}
@@ -89,24 +96,29 @@ def _preview(row, query):
 
 
 def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, tasks,
-             recent=(), focus=False, show_text=False):
+             recent=(), focus=False, show_text=False, revised=False, notes=()):
     """Compute a dry run. Receipts contain no original text unless explicitly previewing."""
     selected, skipped = [], Counter()
     used = 0
     seen, refs = set(), set()
     first = requests[0] if requests else {}
     withheld = []
+    if revised:
+        from . import recall_policy as candidate
 
     def offer(row, request, event=None):
         nonlocal used
         key = _fingerprint(row)
         why = None
         oldest = request.get("oldest")
-        if row["ref"] in refs or key in seen:
+        edge = revised and not event and candidate.buried_account(row, rows, request, query)
+        if revised and (not oldest or not request.get("request_id")):
+            why = "no_boundary"
+        elif row["ref"] in refs or key in seen:
             why = "duplicate"
         elif row.get("turn") is None and row["kind"] in ("account", "page", "repository"):
             why = "unlinked"
-        elif (oldest is not None and row.get("turn") is not None and row["turn"] >= oldest):
+        elif not edge and oldest is not None and row.get("turn") is not None and row["turn"] >= oldest:
             why = "visible"
         elif oldest and row["kind"] == "account" and any(
                 r["kind"] in ("report", "question", "mark") and (r.get("turn") or 0) >= oldest
@@ -117,7 +129,7 @@ def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, ta
             why = "unchanged"
         elif event and event.get("key") == row.get("key") and event["kind"] == row["kind"]:
             why = "already_found"
-        line, start, stop = _preview(row, query)
+        line, start, stop = _preview(row, row.get("cue", query))
         estimate = 4 + (len(line.encode("utf-8")) + 2) // 3
         if why is None and used + estimate > 250:
             why = "budget"
@@ -130,7 +142,10 @@ def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, ta
         seen.add(key)
         refs.add(row["ref"])
         item = {k: row[k] for k in ("ref", "kind", "at", "source", "author", "turn", "reason",
-                                    "plan_ref", "offset", "related_ref", "revision", "source_version") if k in row}
+                                    "plan_ref", "offset", "related_ref", "revision", "source_version",
+                                    "plan_at", "plan_offset", "plan_length", "plan_version", "tentative") if k in row}
+        if edge:
+            item["edge_lookup"] = True
         if "offset" in row:
             item.update(preview_offset=row["offset"] + start, preview_length=stop-start)
         item.update(fingerprint=key, version=index.digest(row["text"]), estimated_tokens=estimate,
@@ -146,18 +161,24 @@ def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, ta
     if trigger in ("operator", "heartbeat"):
         for task in tasks[:1]:
             offer(dict(task, reason="pending"), first)
-        direct = rank(query, rows)
-        planned = _plan(rows, previous, trigger, query, cutoff)
-        # Preserve an explicit identifier in Mike's question before following a plan.
-        for row in [p for p in direct if p["reason"] in _STRONG] + planned + [
-                p for p in direct if p["reason"] not in _STRONG]:
+        if revised:
+            leads = candidate.opening(rows, previous, trigger, query, cutoff, first.get("oldest"), notes)
+        else:
+            direct = rank(query, rows)
+            planned = _plan(rows, previous, trigger, query, cutoff)
+            leads = ([p for p in direct if p["reason"] in _STRONG] + planned
+                     + [p for p in direct if p["reason"] not in _STRONG])
+        for row in leads:
             if len(selected) >= 2:
                 break
             offer(row, first)
 
     visited = set()
+    repositories = set()
     for event in encounters:
         identity = event["kind"], event["key"]
+        if revised and event["kind"] == "repository":
+            identity += (event.get("directory"), tuple(event.get("paths", ())))
         if focus or trigger in ("alarm", "service"):
             skipped["quiet"] += 1
             continue
@@ -170,8 +191,14 @@ def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, ta
         if not following or event["at"] <= cutoff:
             skipped["no_boundary"] += 1
             continue
-        if any(offer(p, following, event) for p in rank(event["text"], rows, encounter=True)
-               if p["reason"] in _STRONG):
+        if revised:
+            matches = candidate.encounter_leads(event, rows, event["key"] not in repositories,
+                                                following.get("oldest"))
+            if event["kind"] == "repository":
+                repositories.add(event["key"])
+        else:
+            matches = (p for p in rank(event["text"], rows, encounter=True) if p["reason"] in _STRONG)
+        if any(offer(p, following, event) for p in matches):
             break
 
     return dict(selected=selected, suppressed=dict(skipped), withheld=withheld, estimated_tokens=used)
@@ -191,34 +218,46 @@ def _tasks(db, history, thread, rows, cutoff, trigger, query, warnings):
             warnings.append("A research plan lacks unchanged evidence and was withheld.")
 
 
+def inputs(history, db, thread, turn, requests, warnings, *, compare=False):
+    """Freeze an eligible evidence set before evaluating either policy."""
+    trigger, query, opening, finished = _opening(history, turn)
+    requests = [r for r in requests if opening <= r["admitted_at"] <= r["at"] <= finished]
+    cutoff = requests[0]["admitted_at"] if requests else opening
+    if not requests or requests[0]["oldest"] is None:
+        warnings.append("Opening visibility is unverified. Treat the replay as approximate.")
+    # A subsequent lookup, correction, mark or rescue in this turn is never prior evidence.
+    rows = [p for p in sources.passages(history, thread, cutoff)
+            if (p["turn"] is None or p["turn"] < turn) and p["at"] < cutoff]
+    events = list(sources.encounters(history, thread, turn, finished, include_posts=compare))
+    previous = history.execute("""SELECT 'room:' || outcome FROM chat.batches WHERE id<?
+        AND status='complete' AND outcome IS NOT NULL ORDER BY id DESC LIMIT 1""", (turn,)).fetchone()
+    tasks = list(_tasks(db, history, thread, rows, cutoff, trigger, query, warnings))
+    return dict(rows=rows, trigger=trigger, query=query, previous=previous[0] if previous else None,
+                cutoff=cutoff, requests=requests, encounters=events, tasks=tasks)
+
+
+def score(db, thread, snapshot, *, lexical=False, model=None):
+    rows = snapshot["rows"]
+    stats, model = index.prepare(db, thread, rows, lexical=lexical, model=model)
+    try:
+        rows = index.similarities(db, thread, model, snapshot["query"], rows)
+    except SemanticUnavailable:
+        stats["mode"] = "lexical_fallback"
+    snapshot["rows"] = rows
+    return stats, model
+
+
 def replay(state, db, thread, turn, *, recent=(), lexical=False, focus=False, show_text=False, model=None):
     from .recall_boundaries import boundaries
 
     started = time.monotonic()
     requests = boundaries(state, thread, turn)
     with history_records(state, thread) as (history, warnings):
-        trigger, query, opening, finished = _opening(history, turn)
-        requests = [r for r in requests if opening <= r["admitted_at"] <= r["at"] <= finished]
-        cutoff = requests[0]["admitted_at"] if requests else opening
-        if not requests or requests[0]["oldest"] is None:
-            warnings.append("Opening visibility is unverified. Treat the replay as approximate.")
-        # A subsequent lookup, correction, mark or rescue in this turn is never prior evidence.
-        rows = [p for p in sources.passages(history, thread, cutoff)
-                if (p["turn"] is None or p["turn"] < turn) and p["at"] < cutoff]
-        events = list(sources.encounters(history, thread, turn, finished))
-        previous = history.execute("""SELECT 'room:' || outcome FROM chat.batches WHERE id<?
-            AND status='complete' AND outcome IS NOT NULL ORDER BY id DESC LIMIT 1""", (turn,)).fetchone()
-        tasks = list(_tasks(db, history, thread, rows, cutoff, trigger, query, warnings))
-
-    stats, model = index.prepare(db, thread, rows, lexical=lexical, model=model)
-    try:
-        rows = index.similarities(db, thread, model, query, rows)
-    except SemanticUnavailable:
-        stats["mode"] = "lexical_fallback"
-    result = simulate(rows, trigger=trigger, query=query, previous=previous[0] if previous else None,
-                      cutoff=cutoff, requests=requests, encounters=events, tasks=tasks, recent=recent,
-                      focus=focus, show_text=show_text)
-    return dict(turn=turn, trigger=trigger, cutoff=cutoff, focus=focus, index=stats, warnings=warnings,
-                opening_oldest=requests[0]["oldest"] if requests else None,
-                requests=len(requests), encounters=len(events), elapsed_ms=round((time.monotonic()-started)*1000),
-                **result)
+        snapshot = inputs(history, db, thread, turn, requests, warnings)
+    stats, _ = score(db, thread, snapshot, lexical=lexical, model=model)
+    result = simulate(**snapshot, recent=recent, focus=focus, show_text=show_text)
+    requests = snapshot["requests"]
+    return dict(turn=turn, trigger=snapshot["trigger"], cutoff=snapshot["cutoff"], focus=focus,
+                index=stats, warnings=warnings, opening_oldest=requests[0]["oldest"] if requests else None,
+                requests=len(requests), encounters=len(snapshot["encounters"]),
+                elapsed_ms=round((time.monotonic()-started)*1000), **result)

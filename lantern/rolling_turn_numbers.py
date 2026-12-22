@@ -1,15 +1,17 @@
 """Resolve native history turns to verified room turn numbers once per rolling room turn."""
 
+from contextlib import nullcontext
 import sqlite3
 
 from .history_records import history_records
 
 
-def room_turn_numbers(state, room_usage, thread):
+def room_turn_numbers(state, room_usage, thread, *, history=None):
     if not thread:
         return {}
     try:
-        with history_records(state, thread) as (db, _):
+        snapshot = nullcontext((history, ())) if history is not None else history_records(state, thread)
+        with snapshot as (db, _):
             sources = []
             parameters = ()
             if db.execute("SELECT 1 FROM sqlite_temp_master WHERE name='native_turn_links'").fetchone():

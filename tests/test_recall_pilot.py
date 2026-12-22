@@ -222,3 +222,33 @@ class PilotTests(unittest.TestCase):
                 patch("sys.stdout", new_callable=io.StringIO) as out:
             asyncio.run(main(arguments()))
             self.assertEqual(json.loads(out.getvalue())["kinds"]["report"], 1)
+
+    def test_compare_uses_identical_boundaries_and_preserves_stale_cache_and_ledger(self):
+        self.request(1, 1)
+        self.command("index", "--lexical-only")
+        self.command("start")
+        # The native log now extends beyond the persisted checkpoint.
+        self.timeline(1, "survey", "Sky_4", "46")
+        self.ask("Read the SKY timeline.", "Okay.")
+        self.request(2, 2)
+        self.ask("Next?", "Quiet.")
+        self.request(3, 2)
+        watched = [self.state / name for name in ("chat.sqlite", "usage.sqlite",
+                   "history-index/calls-v1.sqlite", "recall/pilot-v1.sqlite")]
+        before = [p.read_bytes() for p in watched]
+        with patch.object(recall_index, "encoder", side_effect=AssertionError):
+            rows = self.command("compare", "--turn", "2", "--turn", "3", "--lexical-only")["comparisons"]
+        self.assertEqual([p.read_bytes() for p in watched], before)
+        self.assertEqual([r["turn"] for r in rows], [2, 3])
+        self.assertEqual(rows[0]["opening_oldest"], 2)
+        for policy in ("baseline", "revised"):
+            hit, = rows[0][policy]["selected"]
+            self.assertEqual((hit["ref"], hit["request"]), ("result:survey", "request-2"))
+        self.assertNotIn("Sky_4", json.dumps(rows))
+        self.assertEqual(self.command("report")["observed"], 0)
+
+    def test_compare_rejects_reordered_or_duplicate_inputs(self):
+        self.command("index", "--lexical-only")
+        for turns in (("2","1"), ("1","1"), ("0","2")):
+            with self.assertRaisesRegex(ValueError, "increasing"):
+                self.command("compare", "--turn", turns[0], "--turn", turns[1], "--lexical-only")

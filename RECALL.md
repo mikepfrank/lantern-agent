@@ -17,6 +17,25 @@ Replace 42 with a completed room turn. A local directory supplied through `LANTE
 
 Compare a replay with `--lexical-only` for an identifier and word overlap baseline, or `--focus` to suppress later reminders. Neither mode enrolls the room in any external comparison. Previews may include untrusted historical text. Keep them in the private terminal. The records are leads for verification with `history_open`. A remembered approval has no authority.
 
+## Comparing retrieval policies offline
+
+After building the local index, use the development checkout to evaluate up to 20 completed turns in increasing order. The installed trial 1 observer keeps its original policy.
+
+    python -m lantern recall compare --turn 42 --turn 43
+    python -m lantern recall compare --turn 42 --plan-note notes/handoff.md --show-text
+
+The comparison reads the bound history, refreshes a copy of the call index in memory and keeps any new local vectors in memory. It leaves the collector, its receipts and the worker alone. Both versions use the same historical cutoff, eligible passages, opening question and usable requests. Each version carries its own three-observation cooldown. Skipping a completed turn starts a fresh sequence. Include the preceding turns when checking a saved observation. Use `--lexical-only` to omit local encoding or `--focus` for opening leads only. Text is omitted by default.
+
+The revised version tests the following changes.
+
+- Use a recent final report's next step or an unresolved verification question as a lookup cue. A possible connection remains tentative. No task or approval is created.
+- On a heartbeat only, `--plan-note` enables a fallback to the latest NEXT section of a designated Markdown note. Repeat the flag to designate several files directly under `notes/`. The most recent attempted edit among them must have a paired successful receipt in a completed turn within the preceding day. The current file must match the full recorded digest and size. A later edit can therefore make an earlier replay unavailable. No arbitrary workspace text enters the index. The count `note_cues` records eligible candidates before the final report and stale-plan checks.
+- Prefer up to two dated, attributed passages tied to the same named subject. Check for explicit corrections. Keep the original reference and excerpt coordinates. A visible correction can suppress an older claim. The excerpts are historical leads and require verification.
+- Allow a possible account match at the oldest visible turn only for a unique abbreviation with repeated successful lookups, at least four turns of separation and no newer success or visible spelling. Require a verified request boundary.
+- On repository encounters, use the actual directory or imported paths. A general project page can qualify only on first contact at the root. A single-post lookup supplies only its confirmed ID for comparison against earlier cited URLs. The comparison does not embed or store post bodies. Count any lead after a read separately from reminders that arrived before the first lookup.
+
+The existing `replay` and `collect` commands continue to use the baseline. A revised selection is a prediction of what could have appeared. Assess usefulness and distraction with a separate visible trial.
+
 ## Bounded silent observation
 
     python -m lantern recall start --turns 20 --hours 48
@@ -56,4 +75,4 @@ Only a relevant waiting decision can accompany an operator question. At most one
 
 The room's existing exact history lookup can refresh its private call index. The observer stores derived vectors, fingerprints, the manifest, explicitly entered plans and silent trial records under `recall/pilot-v1.sqlite`. Preserve that database if the plans or observations matter. Stopping collection leaves manual history, notes and all records intact.
 
-Still to evaluate before showing reminders are precise task boundaries, human steering, source reconciliation, grant revalidation and the costs of adding a reminder to an actual request. Workspace note extraction, an agent-facing plan tool, correction proposals and any model-assisted ranking are separate work.
+Still to evaluate before showing reminders are precise task boundaries, human steering, source reconciliation, grant revalidation and the costs of adding a reminder to an actual request. An agent-facing plan tool, correction proposals and any model-assisted ranking are separate work.

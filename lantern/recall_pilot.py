@@ -14,13 +14,18 @@ def add_commands(parser):
     replay.add_argument("--turn", required=True, type=int)
     replay.add_argument("--show-text", action="store_true", help="Print private historical lead previews")
     replay.add_argument("--focus", action="store_true", help="Simulate quiet mode after the opening")
+    compare = commands.add_parser("compare", help="Compare baseline and revised recall on a read-only snapshot")
+    compare.add_argument("--turn", required=True, action="append", type=int, help="Repeat in increasing order")
+    compare.add_argument("--plan-note", action="append", help="Designate a notes/NAME.md file for NEXT cues")
+    compare.add_argument("--show-text", action="store_true", help="Print private historical lead previews")
+    compare.add_argument("--focus", action="store_true", help="Simulate quiet mode after the opening")
     start = commands.add_parser("start", help="Open a bounded silent window starting with the next room turn")
     start.add_argument("--turns", type=int, default=20)
     start.add_argument("--hours", type=int, default=48)
     commands.add_parser("stop", help="Stop collecting for the current window")
     collect = commands.add_parser("collect", help="Record silent replays of newly completed turns")
     collect.add_argument("--limit", default=2, type=int, help="At most this many new turns (1 to 20)")
-    for command in (build, replay, collect):
+    for command in (build, replay, collect, compare):
         command.add_argument("--lexical-only", action="store_true", help="Skip all local encoder calls")
     report = commands.add_parser("report", help="Summarize observations without message text")
     report.add_argument("--trial", type=int)
@@ -191,6 +196,9 @@ def run(state, args):
 
     try:
         thread = index.bound_thread(state)
+        if args.operation == "compare":
+            from .recall_compare import compare
+            return compare(state, thread, args)
         with index.database(state, thread) as db:
             return _run(state, db, thread, args)
     except sqlite3.Error as exc:

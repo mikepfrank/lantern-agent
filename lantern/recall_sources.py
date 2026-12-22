@@ -107,6 +107,12 @@ def _account(args, result):
         return {"kind": "account", "key": name.lower(), "text": "@" + name}
 
 
+def _safe_path(path):
+    return (isinstance(path, str) and 0 < len(path) <= 512 and path.isprintable()
+            and "\\" not in path and not sensitive(path)
+            and all(s not in ("", ".", "..") for s in path.split("/")))
+
+
 def _repository(tool, args, result):
     grant = args.get("grant_id")
     commit = result.get("commit")
@@ -126,7 +132,38 @@ def _repository(tool, args, result):
         return
     if sensitive(key):
         return
-    return {"kind": "repository", "key": key, "text": f"{key} @ {commit}"}
+    # Keep the original identity for the baseline. Scope comes only from a
+    # successful response, never the requested path or a suggested filename.
+    row = {"kind": "repository", "key": key, "text": f"{key} @ {commit}"}
+    if tool == "browse_repository":
+        directory = result.get("directory")
+        if directory == "" or _safe_path(directory):
+            row["directory"] = directory
+        else:
+            row["unscoped"] = True
+    elif tool == "import_repository_files":
+        files = result.get("files")
+        if (isinstance(files, list) and 0 < len(files) <= 100 and len(files) == result.get("file_count")
+                and all(isinstance(f, dict) and _safe_path(f.get("path")) for f in files)):
+            row["paths"] = [f["path"] for f in files]
+        else:
+            row["unscoped"] = True
+    return row
+
+
+def _post(args, result):
+    """Only a successful, matching lookup may supply an in-turn post ID."""
+    from .x_browsing import _post_id
+
+    try:
+        key = _post_id(args.get("post"))
+    except ValueError:
+        return
+    posts = result.get("posts")
+    if (result.get("relation") == "lookup" and result.get("anchor_id") == key
+            and isinstance(posts, list) and len(posts) == 1 and isinstance(posts[0], dict)
+            and posts[0].get("id") == key):
+        return {"kind": "post", "key": key, "text": key}
 
 
 def _observation(row, call):
@@ -138,13 +175,15 @@ def _observation(row, call):
         item = _page(args, result)
     elif row["tool"] == "x_user_posts":
         item = _account(args, result)
+    elif row["tool"] == "x_read_post":
+        item = _post(args, result)
     else:
         item = _repository(row["tool"], args, result)
     if item:
         yield {**item, "tool": row["tool"], "related_ref": call["ref"]}
 
 
-def _read(db, thread, cutoff, turn):
+def _read(db, thread, cutoff, turn, *, include_posts=False):
     through = utc_stamp(cutoff) if cutoff != "9999" else cutoff
     path = _mark_path(db, thread)  # Also verifies the room binding.
     # history_records normally degrades to room-only search on a missing native
@@ -163,7 +202,8 @@ def _read(db, thread, cutoff, turn):
             ORDER BY b.id LIMIT 1)) FROM history h
             WHERE h.source='call' AND h.tool='read_heritage' AND h.at<=?""", (through,))
         private_turns = {r[0] for r in private}
-    tools = ",".join("?" for _ in _TOOLS)
+    names = _TOOLS + (("x_read_post",) if include_posts and turn is not None else ())
+    tools = ",".join("?" for _ in names)
     sql = f"""SELECT h.*, (h.source='lantern' AND h.seq IN (
                 SELECT b.outcome FROM chat.batches b WHERE b.status='complete'
                 AND b.outcome IS NOT NULL AND (b.finished_at IS NULL OR stamp(b.finished_at)<=?)
@@ -174,7 +214,7 @@ def _read(db, thread, cutoff, turn):
                    OR (? IS NULL AND h.source IN ('operator','lantern','ruling','service')))
               ORDER BY h.at,h.kind,h.seq,h.ref"""
     calls = {}
-    for row in db.execute(sql, (through, through, through, *_TOOLS, turn, turn, turn)):
+    for row in db.execute(sql, (through, through, through, *names, turn, turn, turn)):
         if row["source"] == "call":
             calls[row["call_id"]] = row
             continue
@@ -200,8 +240,8 @@ def passages(db, thread, cutoff="9999"):
     yield from _read(db, thread, cutoff, None)
 
 
-def encounters(db, thread, turn, cutoff="9999"):
+def encounters(db, thread, turn, cutoff="9999", *, include_posts=False):
     """First-page successes with a definite association to this room turn."""
     if type(turn) is not int or turn < 1:
         raise ValueError("Supply a positive room turn number.")
-    yield from _read(db, thread, cutoff, turn)
+    yield from _read(db, thread, cutoff, turn, include_posts=include_posts)

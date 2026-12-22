@@ -116,7 +116,8 @@ _ANNOTATIONS = """SELECT 'annotation:' || a.id,stamp(a.occurred_at),'service','s
 
 
 @contextmanager
-def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999", include_file_grants=False):
+def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999", include_file_grants=False,
+                    snapshot=False):
     state = Path(state)
     chat = state / "chat.sqlite"
     # Check the room before opening or populating a private index.
@@ -126,19 +127,30 @@ def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999", 
         raise ValueError("History is available only in its bound private room.")
 
     directory = Path(index_dir) if index_dir is not None else state / "history-index"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(sqlite3.connect(directory / "calls-v1.sqlite", uri=True, timeout=10)) as db:
+    path = directory / "calls-v1.sqlite"
+    if not snapshot:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(":memory:" if snapshot else path, uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         db.create_function("stamp", 1, utc_stamp, deterministic=True)
         warnings = []
         sources = [_ROOM]
-        try:
+        if snapshot:
+            # Refresh only an isolated copy. Even a new heartbeat can append
+            # records between an observer poll and a retrospective comparison.
+            if path.is_file():
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as cache:
+                    cache.backup(db)
             _refresh_calls(db, state, thread)
-        except (ValueError, OSError, sqlite3.Error):
-            db.rollback()
-            warnings.append("Native tool history is unavailable for this lookup.")
-        else:
             sources.append(_CALLS)
+        else:
+            try:
+                _refresh_calls(db, state, thread)
+            except (ValueError, OSError, sqlite3.Error):
+                db.rollback()
+                warnings.append("Native tool history is unavailable for this lookup.")
+            else:
+                sources.append(_CALLS)
         _attach(db, chat, "chat")
         # Make the room binding check, all records and their references agree on one snapshot.
         db.execute("BEGIN")

@@ -28,7 +28,7 @@ def _oldest(ref, numbers, turn):
     return None
 
 
-def boundaries(state, thread, turn):
+def boundaries(state, thread, turn, *, numbers=None):
     """Return chronological active-speaker receipts, or [] without usable telemetry.
 
     Run before opening another history snapshot. The shared anchor resolver
@@ -52,7 +52,8 @@ def boundaries(state, thread, turn):
                 AND c.request_kind='tool_enabled' AND m.request_outcome='usable'
                 AND c.mode IN ('max_fit','batched','compaction')
                 ORDER BY d.rowid""", (thread, turn)).fetchall()
-        numbers = room_turn_numbers(state, usage, thread) if any(r[3] != "compaction" for r in rows) else {}
+        if numbers is None:
+            numbers = room_turn_numbers(state, usage, thread) if any(r[3] != "compaction" for r in rows) else {}
     except (sqlite3.Error, OSError, ValueError, OverflowError):
         return []
     result = []
