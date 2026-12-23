@@ -67,6 +67,29 @@ class LiveSelectTests(unittest.TestCase):
         self.assertTrue(all(x["author"] == "lantern" and x["preview_length"] for x in items))
         self.assertLessEqual(sum(x["estimated_tokens"] for x in items), 250)
 
+    def test_prior_study_beats_visible_roundup_and_respects_delivery_cooldown(self):
+        ref = self.ask("Study?", "The ETH preprint is in and the core is read. Here is my complexity analysis.")
+        self.ask("News?", "The exponential time hypothesis was in today's news again.")
+        turn = self.start("Did you learn anything surprising about the exponential time hypothesis?")
+        codes = set()
+        item, = live.select(self.state, self.thread, turn, 3, (), (), diagnostics=codes)
+        self.assertEqual((item["ref"], item["reason"]), (ref, "prior_work"))
+        self.assertIn("prior_work", codes)
+        self.assertFalse(live.select(self.state, self.thread, turn, 3, (), (), recent_refs={ref}))
+
+    def test_paraphrase_retrieves_an_attributed_study_without_replacing_exact_routes(self):
+        ref = self.ask("Some science?", "I studied seasonal dust deposits near the Martian pole.")
+        self.ask("What now?", "I am taking a break.")
+        turn = self.start("Did we investigate surprising seasonal polar dust patterns?")
+
+        def local(state, thread, query, eligible, **kwargs):
+            return [dict(row, similarity=.79) for row in eligible if row["ref"] == ref]
+
+        with patch("lantern.recall_similar.candidates", side_effect=local):
+            item, = self.hints(turn, oldest=3)
+            self.assertEqual((item["ref"], item["reason"]), (ref, "semantic"))
+            self.assertIn("possible connection", item["preview"])
+
     def test_heartbeat_reuses_recent_plan_once_and_service_does_not(self):
         self.timeline(1, "lookup", "sun_321", 46)
         plan = "The mars survey is underway.\nNext wake: SUN timeline."

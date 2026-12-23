@@ -52,7 +52,7 @@ class MidTurnTests(unittest.TestCase):
     def send(self, *items, expand=None):
         self.active.extend(items)
         tools = [dict(name=name, parameters={"type": "object"}) for name in
-                 ("web_search", "read_web_page", "history_open", "x_read_post", "read_heritage")]
+                 ("web_search", "read_web_page", "history_open", "x_read_post", "read_heritage", "message_operator")]
 
         def reserve(wire, rolling_context):
             self.requests.append(rolling_context)
@@ -89,6 +89,18 @@ class MidTurnTests(unittest.TestCase):
         self.assertEqual(report["usable_turns"], 1)
         self.assertNotIn(QUERY, str(report))
         self.assertNotIn(FINDING, str(report))
+
+    def test_delivered_interim_notification_is_a_cue_on_the_next_request(self):
+        self.start()
+        event = self.store.notify(self.turn, QUERY, "cid")
+        receipt = {"event_id": event, "delivered_to": "operator chat"}
+        wire = self.send(*pair("message_operator", {"text": QUERY}, receipt))
+        self.assertIn(FINDING, str(wire))
+        row, = self.status()["receipts"]
+        lead, = row["items"]
+        self.assertEqual((lead["ref"], lead["signal"], lead["after"]), (self.ref, "thought", f"room:{event}"))
+        self.assertNotIn(QUERY, str(row))
+        self.assertNotIn(FINDING, str(row))
 
     def test_two_phases_one_turn_shared_budget_uses_dated_pointer(self):
         self.assertIn("result:lookup", str(self.start("Check @sun_321.")))

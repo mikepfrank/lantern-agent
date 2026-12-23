@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import re
 
 from .recall_continuity import _FINDING, _OPEN, _REVISION
+from .recall_authority import AUTHORITY
 from .recall_policy import encounter_leads
 from .recall_rank import _fold, _url_key, rank
 from .recall_sources import sensitive
@@ -61,9 +62,24 @@ _GENERIC = frozenset("""
 _NO_SYMBOL = {"openai", "github", "chatgpt", "openrouter", "youtube", "arxiv", "macos", "codex",
               "mathlib", "wikipedia", "deepmind", "deepseek", "latex", "google", "stackoverflow"}
 _POST = re.compile(r"https://(?:www\.)?(?:x|twitter)\.com/(?:\w+|i/web)/status/(\d+)(?=$|[?#/])", re.I)
-_STUDY = re.compile(r"\b(?:I (?:previously |already |have )?(?:studied|examined|analy[sz]ed|reviewed|"
-                    r"inspected|checked|traced|compared|investigated|read)|"
+_STUDY = re.compile(r"\b(?:I(?:['’]ve| have)? (?:previously |already |also )?(?:studied|examined|analy[sz]ed|reviewed|"
+                    r"inspected|checked|traced|compared|investigated|read|worked through)|"
                     r"(?:paper|core|proof) (?:is|was) read)\b", re.I)
+_ACQUIRED = re.compile(r"\bI(?:['’]ve| have)? (?:already |successfully )?(?:imported|downloaded|cloned|obtained)\b", re.I)
+_REMINDED = re.compile(r"\byou (?:have |had )?(?:already |previously |successfully )*"
+                        r"(?:read|studied|reviewed|analy[sz]ed|imported|worked through)\b", re.I)
+_UNCERTAIN = re.compile(r"\b(?:if|whether|never|not|didn['’]t|haven['’]t|unable|failed|couldn['’]t|"
+                        r"before I|when I|should I|have I|did I|suppose|plan to|wish|might|would)\b|\?", re.I)
+_ACTIVITY_ERROR = re.compile(r"\b(?:misread|mistook|misidentified|wrong (?:paper|file|version)|"
+                             r"(?:never|not|didn['’]t|haven['’]t)\s+(?:actually |yet |previously )?"
+                             r"(?:read|study|studied|import|imported|obtain|obtained|review|download))\b", re.I)
+_RESULT_EDIT = re.compile(r"\b(?:refut\w+|disprov\w*|proved|proof|is false|bound|conclusion|"
+                          r"claim|theorem|ledger|statement|settled)\b", re.I)
+_ACTION_ONLY = re.compile(
+    r"(?:the subject (?:paper|preprint|article) (?:is in and the core )?is read"
+    r"|I(?:['’]ve| have)? (?:previously |already |successfully )?"
+    r"(?:read|studied|reviewed|examined|imported|downloaded|obtained|worked through) "
+    r"(?:the )?(?:(?:paper|preprint|article) (?:on|about) )?subject(?: paper| preprint| article)?)\.?", re.I)
 _REVERSAL = re.compile(r"\b(?:refutes?|refuted|disproved|is false|invalidated|withdrawn)\b", re.I)
 _RESULT = re.compile(r"\b(?:exact value|is closed|settled|resolved)\b", re.I)
 _KNOWN = re.compile(r"(?:^|[.!?:]\s+)(?:I(?:['’]ve| have)? (?:already|previously) (?:read|studied|checked|verified|"
@@ -152,6 +168,7 @@ class _Record:
     cue: str
     anchor: str
     correction: bool
+    sentence: str
 
 
 @dataclass
@@ -175,6 +192,15 @@ def _excerpt(body, pos, cue, length=112):
     if right < len(body) and not body[right].isspace() and " " in body[pos+len(cue):right]:
         anchor = anchor.rpartition(" ")[0]
     return anchor if cue in anchor and body.find(anchor) == body.rfind(anchor) else ""
+
+
+def _sentence(text, pos, cue):
+    # Match a completed action and its subject in the same sentence. Never
+    # join an unrelated heading, nearby paper or concluding paragraph to it.
+    left = max(text.rfind(sep, 0, pos) + len(sep) if sep in text[:pos] else 0
+               for sep in ("\n", ". ", "! ", "? ", "; "))
+    end = re.search(r"[.!?;](?=\s|$)|\n", text[pos + len(cue):])
+    return text[left:pos + len(cue) + end.end() if end else None].strip()
 
 
 def prepare(rows):
@@ -202,26 +228,146 @@ def prepare(rows):
                            and (_REVERSAL.search(entry) or _RESULT.search(entry)) else "")
             if key[0] == "subject" and key[1].startswith("omega=") and not _EXPONENT.search(paragraph):
                 excerpt = ""
-            records[key].append(_Record(row, cue, excerpt, revision))
+            records[key].append(_Record(row, cue, excerpt, revision, _sentence(body, pos, cue)))
     return _Index(rows, records)
 
 
-def _best(key, records, oldest):
+def _about_lantern(row, text):
+    if row["author"] == "operator":
+        return _REMINDED.search(text)
+    return _STUDY.search(text) or _ACQUIRED.search(text)
+
+
+def recalled(row, rows, oldest):
+    """An explicit reference or the same delivered file can resolve an alias.
+
+    Check only for suppression. A later operator message may mention a file
+    permission or use an ambiguous abbreviation without becoming evidence.
+    """
+    ref = re.compile(r"(?<!\w)(?:" + re.escape(row["ref"]) + r"|turn\s*#?\s*"
+                     + str(row["turn"]) + r")\b", re.I)
+    paths = [re.compile(re.escape("/work/imports/" + name) + r"(?![\w-]|\.[\w.-])")
+             for name in row.get("import_names", ())]
+    for other in reversed(rows):
+        if (other.get("turn") or 0) < oldest or other["kind"] not in ("report", "mark", "question"):
+            continue
+        body = other["text"]
+        if (any(path.search(body) for path in paths)
+                or ref.search(body) and (_about_lantern(other, body) or _REVISION.search(body))):
+            return True
+    return False
+
+
+def _prior_work(key, hits, oldest, diagnostics):
+    """Keep the dated action distinct from claims about the result."""
+    if key[0] not in ("subject", "paper", "symbol"):
+        return
+    best, priority = None, ()
+    revised = False
+    for h in sorted(hits, key=lambda x: (x.row["turn"], x.correction), reverse=True):
+        row, sentence = h.row, h.sentence
+        reported = _STUDY.search(sentence) or _ACQUIRED.search(sentence)
+        if row["turn"] >= oldest and _about_lantern(row, sentence) and not _UNCERTAIN.search(sentence):
+            diagnostics.add("visible_work")
+            return
+        if _ACTIVITY_ERROR.search(sentence) or h.correction:
+            # A newer factual correction must never resurrect the old conclusion.
+            # Only a separate, literal account of reading can survive it.
+            if (row["author"] != "lantern" or _ACTIVITY_ERROR.search(sentence) or reported
+                    or not _RESULT_EDIT.search(sentence)):
+                if not best or best["turn"] == row["turn"]:
+                    diagnostics.add("correction")
+                    return
+                break
+            revised = True
+            continue
+        if _REVERSAL.search(sentence):
+            revised = True
+        if (not reported or row["author"] != "lantern" or row["turn"] >= oldest
+                or not h.anchor or len(sentence) > 138 or row["text"].count(sentence) != 1
+                or _UNCERTAIN.search(sentence) or AUTHORITY.search(row["text"]) or sensitive(row["text"])):
+            continue
+        # No cross-link to a different object or a revoked resource via a
+        # second identifier. Leave compound claims to the normal revision rules.
+        if any(other != key for other, _, _ in _subjects(sentence)):
+            continue
+        if revised and not _ACTION_ONLY.fullmatch(sentence.replace(h.cue, "subject", 1)):
+            if not best:
+                diagnostics.add("correction")
+            continue
+        receipt = any(name.casefold() in sentence.casefold()
+                      or re.search(r"(?<![a-z0-9])" + re.escape(h.cue) + r"(?![a-z0-9])", name, re.I)
+                      for name in row.get("import_names", ()))
+        score = (bool(_STUDY.search(sentence)), receipt, row["turn"])
+        if score > priority:
+            priority = score
+            best = dict(row, reason="prior_work", cue=h.cue, anchor=sentence)
+    if best:
+        diagnostics.add("prior_work")
+        if priority[1]:
+            diagnostics.add("receipt")
+    return best
+
+
+def opening_work(query, rows, oldest, diagnostics):
+    """Check only named activity at opening, without indexing every subject."""
+    keys = {k for k, _, _ in _subjects(query) if k[0] in ("subject", "paper", "symbol")}
+    if not keys or not oldest or len(keys) > 3:
+        return []
+    # Prune the expensive name scan using at least one necessary spelling
+    # per subject, including aliases. Never prune on similarity or recency.
+    words = set()
+    for _, name in keys:
+        words.add(_fold(name.split()[-1].split("=")[0]))
+        words.update(alias.lower() for alias, full in _ALIASES.items() if name.endswith(full))
+        if name.endswith("exponential time hypothesis"):
+            words.add("eth")
+        if name.endswith("bsd"):
+            words.add("birch")
+        if name.endswith("flt"):
+            words.add("fermat")
+        if name.endswith("pnt"):
+            words.add("prime")
+        if name.startswith("omega="):
+            words.add("ω")
+    if _REMINDED.search(query) and not _QUESTION.search(query):
+        diagnostics.add("visible_work")
+        return []
+
+    def relevant():
+        for row in rows:
+            text = row["text"].casefold()
+            if any(w in text for w in words) or not text.isascii() and any(w in _fold(text) for w in words):
+                yield row
+
+    index = prepare(relevant())
+    return [hit for k in sorted(keys)
+            if (hit := _prior_work(k, index.records.get(k, ()), oldest, diagnostics))]
+
+
+def _best(key, records, oldest, diagnostics):
     hits = records.get(key, ())
-    if not hits or any(h.row["turn"] >= oldest for h in hits):
+    if hit := _prior_work(key, hits, oldest, diagnostics):
+        return hit
+    if not hits:
+        return
+    if any(h.row["turn"] >= oldest for h in hits):
+        diagnostics.add("visible_subject")
         return
     # Use the latest finding and never fall back past a correction, including
     # an operator correction which itself cannot become a displayed lead.
     recent, reversed_claim = None, False
     for hit in sorted(hits, key=lambda h: (h.row["turn"], h.correction), reverse=True):
-        if hit.correction and not hit.anchor:
+        if _ACTIVITY_ERROR.search(hit.sentence) or hit.correction and not hit.anchor:
+            diagnostics.add("correction")
             break
         if hit.row["author"] != "lantern":
             if hit.correction or _REVERSAL.search(hit.anchor):
                 break
             continue
         reversal = _REVERSAL.search(hit.anchor)
-        if hit.anchor and (hit.correction or _FINDING.search(hit.anchor) or _OPEN.search(hit.anchor)
+        if hit.anchor and not (_STUDY.search(hit.anchor) and _UNCERTAIN.search(hit.sentence)) and (
+                           hit.correction or _FINDING.search(hit.anchor) or _OPEN.search(hit.anchor)
                            or _STUDY.search(hit.anchor) or _RESULT.search(hit.anchor) or reversal):
             # A correction might name the theorem but omit the old link, or
             # vice versa. Never resurrect the passage via its other key.
@@ -244,24 +390,27 @@ def _best(key, records, oldest):
     return recent
 
 
-def matches(signal, rows, oldest):
+def matches(signal, rows, oldest, *, diagnostics=None):
     """Return one strong historical lead or abstain. A direct citation wins."""
     if type(oldest) is not int or oldest < 1:
         return []
     index = rows if isinstance(rows, _Index) else prepare(rows)
+    diagnostics = diagnostics if diagnostics is not None else set()
     kind, key, text = signal["kind"], signal.get("key"), signal.get("text", "")
     if kind == "repository":
         hits = encounter_leads(signal, index.rows, first=signal.get("first", True), oldest=oldest)
         return [h for h in hits if h.get("turn") and h["turn"] < oldest]
-    if (kind not in {"thought", "search", "post", "page"} or sensitive(text)
-            or (kind == "thought" and _KNOWN.search(text) and not _QUESTION.search(text)) or signal.get("offset")):
+    if kind == "thought" and _KNOWN.search(text) and not _QUESTION.search(text):
+        diagnostics.add("known")
+        return []
+    if kind not in {"thought", "search", "post", "page"} or sensitive(text) or signal.get("offset"):
         return []
     keys = {}
     if key and kind != "thought":
         direct = [("post", key)] if kind == "post" else [k for k, _, _ in _subjects(key)]
         for k in direct:
             if k in index.records:
-                hit = _best(k, index.records, oldest)
+                hit = _best(k, index.records, oldest, diagnostics)
                 return [hit] if hit else []
     # A slash in prose might denote a relative path, unit or ratio. Require a
     # confirmed repository identity before promoting such a string to a cue.
@@ -275,14 +424,14 @@ def matches(signal, rows, oldest):
         # reminder. Prefer the actual results to a common repository or host.
         leads = {}
         for k in reversed(keys):
-            if k[0] == "subject" and (hit := _best(k, index.records, oldest)):
+            if k[0] == "subject" and (hit := _best(k, index.records, oldest, diagnostics)):
                 leads.setdefault(hit["ref"], hit)
                 if len(leads) == 2:
                     break
         if leads:
             return list(leads.values())
     for subject in (reversed(keys) if kind == "thought" else keys):
-        if hit := _best(subject, index.records, oldest):
+        if hit := _best(subject, index.records, oldest, diagnostics):
             return [hit]
     # Only Lantern's own public intent may ask for an exact resource previously
     # visited. Never let an arbitrary link on a page redisplay an old tool receipt.
@@ -296,4 +445,5 @@ def matches(signal, rows, oldest):
                     if any((r.get("turn") or 0) >= oldest and spelling.search(r["text"]) for r in index.rows):
                         return []
                 return [hit] if hit.get("turn") and hit["turn"] < oldest else []
+    diagnostics.add("no_evidence" if keys else "no_subject")
     return []

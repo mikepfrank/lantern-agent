@@ -2,6 +2,8 @@
 
 ## Development branch · automatic recall
 
+**Stage 1 candidate, December 23, 2026.** The branch now distinguishes earlier work from a visible topic mention, verifies published notification cues, and uses local semantic fallback for paraphrases. See [the trial guide](RECALL.md#mid-turn-reminders) for evidence rules, cache refresh and diagnostics. Maintain the existing trial limits and keep this branch separate from main. Check the installed worker revision before interpreting trial results. Earlier admissions have no diagnostic codes.
+
 **Live mid-turn trial, December 23, 2026.** Mike approved release `61bf7e6` from this branch. The idle guard admitted the worker after turn 964. All 140 package members matched the tested release. The Linux suite passed 1,074 tests with 10 skips. Trial 2 opened at 17:29:13 UTC with [mid-turn checking enabled](RECALL.md#mid-turn-reminders) starting at turn 965. It ends after 20 reminder-bearing turns or at 17:29:13 UTC on December 25, whichever comes first. No plan notes designated. The prior release was `94cb164`.
 
 Let ordinary interactions and heartbeats supply the first opportunities. Keep earlier cases out of the room so the live evaluation remains independent. Check `lantern recall live-status --results` against subsequent replies and actions. A usable request alone does not establish that Lantern noticed the reminder. See the private evaluation notes for calibration cases. Use `lantern recall live-stop` to stop new reminders. Leave main separate.

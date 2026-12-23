@@ -64,8 +64,9 @@ def _connect(path, deadline):
 class SocketEncoder:
     """Negotiate a model once per lookup; every response must match that identity."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, deadline=None):
         self.path = Path(path)
+        self.deadline = deadline
         if not self.path.is_absolute():
             raise SemanticUnavailable("Set LANTERN_HISTORY_EMBEDDING_SOCKET to an absolute local socket path.")
         reply = self._request({"op": "identity"})
@@ -77,6 +78,9 @@ class SocketEncoder:
 
     def _request(self, payload):
         deadline = time.monotonic() + _TIMEOUT
+        if self.deadline is not None:
+            # Live recall shares one short budget across negotiation and inference.
+            deadline = min(deadline, self.deadline)
         try:
             with _connect(self.path, deadline) as peer:
                 send_frame(peer, payload, deadline)

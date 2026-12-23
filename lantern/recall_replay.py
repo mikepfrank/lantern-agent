@@ -116,7 +116,7 @@ def lead(row, query, oldest, *, event=None, edge=False):
 
 
 def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, tasks,
-             recent=(), focus=False, show_text=False, revised=False, notes=()):
+             recent=(), focus=False, show_text=False, revised=False, notes=(), diagnostics=None):
     """Compute a dry run. Receipts contain no original text unless explicitly previewing."""
     selected, skipped = [], Counter()
     used = 0
@@ -171,7 +171,8 @@ def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, ta
         for task in tasks[:1]:
             offer(dict(task, reason="pending"), first)
         if revised:
-            leads = candidate.opening(rows, previous, trigger, query, cutoff, first.get("oldest"), notes)
+            leads = candidate.opening(rows, previous, trigger, query, cutoff, first.get("oldest"), notes,
+                                      diagnostics=diagnostics)
         else:
             direct = rank(query, rows)
             planned = _plan(rows, previous, trigger, query, cutoff)

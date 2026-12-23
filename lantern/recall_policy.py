@@ -1,4 +1,4 @@
-"""Candidate policy for offline comparisons only. No effect on the observer."""
+"""Opening policy shared by the visible trial and historical comparisons."""
 
 import re
 
@@ -21,7 +21,7 @@ def _linked(lead, cue):
     return item
 
 
-def opening(rows, previous, trigger, query, cutoff, oldest, notes):
+def opening(rows, previous, trigger, query, cutoff, oldest, notes, *, diagnostics=None):
     """Prefer a direct resource, then the active plan and dated findings.
 
     Never backfill a suppressed plan with a list of looser matches to its slug.
@@ -35,6 +35,19 @@ def opening(rows, previous, trigger, query, cutoff, oldest, notes):
                         if p["reason"] in _EXACT), None)
             if hit:
                 yield _linked(hit, cue)
+    if query:
+        from .recall_match import opening_work, recalled
+        diagnostics = diagnostics if diagnostics is not None else set()
+        work = opening_work(query, rows, oldest, diagnostics)
+        if work:
+            for item in work:
+                if recalled(item, rows, oldest):
+                    diagnostics.add("visible_work")
+                else:
+                    yield item
+            return
+        if diagnostics.intersection({"visible_work", "correction"}):
+            return
     findings = milestones(query, rows, oldest=oldest) if query else []
     yield from findings
     for cue in plans:
@@ -48,6 +61,9 @@ def opening(rows, previous, trigger, query, cutoff, oldest, notes):
             if (not any((r.get("turn") or 0) >= (oldest or 0) for r in direct)
                     and not superseded(query, rows, best)):
                 yield best
+            elif diagnostics is not None:
+                diagnostics.add("visible_subject" if any((r.get("turn") or 0) >= (oldest or 0)
+                                                         for r in direct) else "correction")
 
 
 def buried_account(row, rows, request, query):

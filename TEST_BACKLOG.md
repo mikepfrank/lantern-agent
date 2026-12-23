@@ -4,6 +4,8 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Automatic recall
 
+- [ ] **Prior work and paraphrases.** In the next visible trial, check a fresh topic after a missed first encounter, recognition of an earlier completed study over a failed attempt, and silence once Mike or Lantern explicitly identifies the study. Check a published notification separately from a progress block. Track fixed diagnostic codes, local vector coverage, deadlines, false matches and whether the cited source actually changed the next action. Keep calibration cases separate from independent discoveries.
+
 - [x] **Mid-turn rehearsal, December 23, 2026.** Checked heartbeat progress messages, previously read subjects, first encounters, corrections, focus, retries, late openings and the shared size limit. Compared recorded request boundaries with the published timeline. The private evaluation notes distinguish tuning cases from independent cases.
 - [ ] **Live mid-turn trial.** After Mike approves a new window, check the first ordinary continuation following a genuinely new observation, including an unattended heartbeat. Compare recalled reports with the prior visible context and with Lantern's next action. Score obvious rediscoveries, unrelated names, redundant continuations, latency, budget and any interference with manual lookup. Check focus and stop. Do not count rehearsal hits as delivered.
 

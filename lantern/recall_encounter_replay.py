@@ -4,9 +4,10 @@ from pathlib import Path
 
 from .history_records import history_records
 from .history_selection import _visible_text
+from .recall_authority import restricted
 from .recall_boundaries import boundaries
 from .recall_encounter import EncounterIndex
-from .recall_live_select import _AUTHORITY, _HEARTBEAT, _evidence
+from .recall_live_select import _HEARTBEAT, _evidence
 from .recall_live_trial import _metadata
 from .recall_signals import _ALLOWED
 from .recall_sources import sensitive
@@ -24,7 +25,7 @@ def _trigger(history, turn):
         return "service", None
     if all(r["role"] == "operator" for r in inputs):
         text = "\n".join(r["text"] for r in inputs)
-        if not text.strip() or sensitive(text) or _AUTHORITY.search(text):
+        if not text.strip() or sensitive(text) or restricted(text):
             return "private_or_restricted", None
         return "operator", inputs[-1]["at"]
     if len(inputs) == 1 and inputs[0]["role"] == "system" and inputs[0]["text"] == _HEARTBEAT:
@@ -33,11 +34,15 @@ def _trigger(history, turn):
 
 
 def _events(history, turn):
-    # Only published intermediate assistant blocks, never final answers, tool
-    # notifications, provider reasoning, or an inferred link to a nearby turn.
+    # A notification needs a paired tool receipt and a publication before
+    # the next request. Never treat an unpaired delivery as a reply block.
     tools = (*_ALLOWED, "read_heritage", "recall_focus")
     binds = ",".join("?" for _ in tools)
-    return history.execute(f"""SELECT h.at,h.source,h.ref,h.text,h.tool,h.call_id
+    return history.execute(f"""SELECT h.at,h.source,h.ref,h.text,h.tool,h.call_id,
+        CASE WHEN h.tool='message_operator' AND h.source='result' THEN (
+            SELECT stamp(e.at) FROM chat.notifications n JOIN chat.events e ON e.id=n.event_id
+            WHERE n.batch_id=h.turn AND n.call_id=h.call_id
+        ) ELSE h.at END AS published_at
         FROM history h WHERE h.turn=? AND ((h.source IN ('call','result') AND h.tool IN ({binds})) OR
             (h.source='lantern' AND EXISTS(
                 SELECT 1 FROM chat.reply_blocks r JOIN chat.batches b ON b.id=r.batch_id
@@ -91,7 +96,7 @@ def _rehearse(state, thread, history, numbers, turn, show_text):
     if not evidence:
         return dict(result, reason="unverified_history")
     index = EncounterIndex(evidence[0])
-    window = dict(recent=set(), seen_refs=set(), recent_refs=set(), remaining_tokens=250)
+    window = dict(turn=turn, recent=set(), seen_refs=set(), recent_refs=set(), remaining_tokens=250)
     active, refs = [], []
     for ordinal, (prev, req) in enumerate(zip(requests, requests[1:]), 2):
         if focus and focus <= req["admitted_at"]:
@@ -100,7 +105,8 @@ def _rehearse(state, thread, history, numbers, turn, show_text):
             continue
         result["eligible"] = True
         start = len(active)
-        interval = [r for r in events if prev["at"] <= r["at"] < req["admitted_at"]]
+        interval = [r for r in events if prev["at"] <= r["at"] < req["admitted_at"]
+                    and r["published_at"] and prev["at"] <= r["published_at"] < req["admitted_at"]]
         for ref, item in _interval(interval):
             active.append(item)
             refs.append(ref)

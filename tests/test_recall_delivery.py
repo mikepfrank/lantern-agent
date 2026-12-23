@@ -117,7 +117,8 @@ class DeliveryTests(unittest.TestCase):
         self.arm.recall = self.recall
         try:
             with patch.object(delivery, "_TIMEOUT", .02), patch.object(
-                    recall_live_select, "select", side_effect=lambda *args: release.wait(2) and [{"preview": "late"}]):
+                    recall_live_select, "select",
+                    side_effect=lambda *args, **kwargs: release.wait(2) and [{"preview": "late"}]):
                 result, _ = self.admit()
             self.assertNotIn("Automatic recall", str(result))
         finally:

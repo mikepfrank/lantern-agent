@@ -1,8 +1,11 @@
 """Local, deterministic fixtures for the model-visible active-turn extraction boundary."""
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
+from lantern.chat_store import ChatStore
 from lantern.recall_signals import signals
 from lantern.x_room import XTurnContent
 
@@ -30,6 +33,37 @@ def page(offset=0, **fields):
 
 
 class SignalTests(unittest.TestCase):
+    def test_notification_uses_only_a_confirmed_publication_in_the_current_room_turn(self):
+        state = Path(self.enterContext(TemporaryDirectory())).resolve()
+        room = ChatStore(state)
+        room.submit("Any news?")
+        turn = room.claim().id
+        room.bind_thread(turn, "test-room")
+        source = dict(state=state, thread="test-room", turn=turn)
+        event = room.notify(turn, BODY, "cid")
+        receipt = dict(event_id=event, delivered_to="operator chat")
+        call, result = pair("message_operator", {"text": "Never search proposed text."},
+                            dict(receipt, opus_review_text="Never search review text."))
+        found = signals([call, result], 1, **source)
+        self.assertEqual(found, [dict(kind="thought", key="", ref=f"room:{event}", text=BODY, index=1)])
+        self.assertFalse(signals([call], 0, **source))
+        self.assertFalse(signals([call, result], 1))
+        for wrong in (dict(source, thread="other"), dict(source, turn=turn+1), dict(source, state=state/"absent")):
+            self.assertFalse(signals([call, result], 1, **wrong))
+        for bad in ({"error": "denied"}, dict(receipt, judgment="deny"), dict(receipt, error_code="held"),
+                    dict(receipt, event_id=event+1), dict(receipt, delivered_to="somewhere else")):
+            self.assertFalse(signals(pair("message_operator", {"text": BODY}, bad), 0, **source))
+        for items in ([call, dict(result, status="failed")], [dict(call, status="incomplete"), result],
+                      [dict(call, call_id="other"), dict(result, call_id="other")],
+                      [dict(call, name="share_image"), result]):
+            self.assertFalse(signals(items, 0, **source))
+        private = room.notify(turn, "password=secret " + BODY * 60, "private")
+        self.assertFalse(signals(pair("message_operator", {"text": BODY},
+                                      dict(receipt, event_id=private), "private"), 0, **source))
+        self.assertFalse(signals(pair("read_heritage", {}, {}, "book") + [call, result], 2, **source))
+        room.fail(turn, "Interrupted.")
+        self.assertFalse(signals([call, result], 1, **source))
+
     def test_only_new_public_assistant_text_is_visible(self):
         items = [message("Old report."), {"role": "user", "content": BODY},
                  dict(message(BODY), type="reasoning", summary=[{"text": BODY}]),

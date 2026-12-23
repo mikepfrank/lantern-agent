@@ -48,7 +48,10 @@ def _limited(callback, *args, future=None):
 
 def _rank(state, thread, turn, oldest, window):
     rows = []
-    options = {"capture": rows} if window["mid_turn"] else {}
+    options = dict(diagnostics=window["diagnostics"], deadline=window["deadline"],
+                   recent_refs=window["recent_refs"])
+    if window["mid_turn"]:
+        options["capture"] = rows
     ranked = recall_live_select.select(state, thread, turn, oldest, window["recent"], window["plan_notes"], **options)
     return ranked[:2], EncounterIndex(rows) if rows else None
 
@@ -123,6 +126,7 @@ class LiveRecall:
                 if not window:
                     return original
                 self._trial, self._native, self._through = window["id"], current.key, size
+                window.update(diagnostics=set(), deadline=start + _TIMEOUT - .1)
                 if window["mid_turn"]:
                     self._opening = Future()
                 ranked, self._index = _limited(_rank, *self.key, oldest, window, future=self._opening)
@@ -152,6 +156,7 @@ class LiveRecall:
                     result = "focus"
                     self._index = None
                     return original
+                window.update(diagnostics=set(), deadline=start + _TIMEOUT - .1)
                 ranked, position = _limited(self._index.check, *self.key[:2], inputs[begin:], cursor, oldest, window)
             result = "capacity" if ranked else "quiet"
             sizer = RollingSizer(arm.bytes_per_token, arm.text_token_count)
@@ -186,10 +191,12 @@ class LiveRecall:
             if window and (phase == "opening" or window["id"] == self._trial):
                 try:
                     args = (*self.key, window["id"], result, round((monotonic() - start) * 1000))
+                    # A timed-out reader may still be finishing its private selection.
+                    codes = () if result == "timeout" else window.get("diagnostics", ())
                     if phase == "opening":
-                        recall_live_trial.record_opening(*args)
+                        recall_live_trial.record_opening(*args, diagnostics=codes)
                     else:
-                        recall_live_trial.record_encounter(*args, position=position)
+                        recall_live_trial.record_encounter(*args, position=position, diagnostics=codes)
                 except Exception:
                     pass
         return original

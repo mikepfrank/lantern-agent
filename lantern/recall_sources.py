@@ -113,6 +113,32 @@ def _safe_path(path):
             and all(s not in ("", ".", "..") for s in path.split("/")))
 
 
+def _file_import(args, result, at):
+    """Private ranking metadata for a delivered file. No claim about current availability."""
+    from .import_fetch import MAX_BYTES, checked_import_url, valid_filename
+
+    grant, name = args.get("grant_id"), args.get("filename")
+    size, digest, delivered = result.get("size_bytes"), result.get("sha256"), result.get("delivered_at")
+    if (result.get("status") not in ("imported", "already_present", "previously_delivered")
+            or type(grant) is not int or not 0 < grant < 2**63
+            or type(result.get("grant_id")) is not int or result["grant_id"] != grant
+            or not valid_filename(name) or sensitive(name) or result.get("filename") != name
+            or result.get("path") != "/work/imports/" + name
+            or type(size) is not int or not 0 < size <= MAX_BYTES
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+            or not isinstance(delivered, str) or "T" not in delivered):
+        return
+    try:
+        if utc_stamp(delivered) > at:
+            return
+        for field in ("url", "final_url"):
+            if sensitive(checked_import_url(result.get(field))):
+                return
+    except (ValueError, OverflowError):
+        return
+    return {"kind": "import", "key": name, "text": name}
+
+
 def _repository(tool, args, result):
     grant = args.get("grant_id")
     commit = result.get("commit")
@@ -177,13 +203,15 @@ def _observation(row, call):
         item = _account(args, result)
     elif row["tool"] == "x_read_post":
         item = _post(args, result)
+    elif row["tool"] == "import_file":
+        item = _file_import(args, result, row["at"])
     else:
         item = _repository(row["tool"], args, result)
     if item:
         yield {**item, "tool": row["tool"], "related_ref": call["ref"]}
 
 
-def _read(db, thread, cutoff, turn, *, include_posts=False):
+def _read(db, thread, cutoff, turn, *, include_posts=False, include_imports=False):
     through = utc_stamp(cutoff) if cutoff != "9999" else cutoff
     path = _mark_path(db, thread)  # Also verifies the room binding.
     # history_records normally degrades to room-only search on a missing native
@@ -203,6 +231,8 @@ def _read(db, thread, cutoff, turn, *, include_posts=False):
             WHERE h.source='call' AND h.tool='read_heritage' AND h.at<=?""", (through,))
         private_turns = {r[0] for r in private}
     names = _TOOLS + (("x_read_post",) if include_posts and turn is not None else ())
+    if include_imports and turn is None:
+        names += ("import_file",)
     tools = ",".join("?" for _ in names)
     sql = f"""SELECT h.*, (h.source='lantern' AND h.seq IN (
                 SELECT b.outcome FROM chat.batches b WHERE b.status='complete'
@@ -219,6 +249,8 @@ def _read(db, thread, cutoff, turn, *, include_posts=False):
             calls[row["call_id"]] = row
             continue
         if row["source"] == "result":
+            if row["tool"] == "import_file" and (not row["turn"] or row["turn"] in private_turns):
+                continue
             items = _observation(row, calls.pop(row["call_id"], None))
         elif row["turn"] is not None and row["turn"] in private_turns:
             continue
@@ -235,9 +267,9 @@ def source_version(db, ref):
     return _digest(json.dumps(tuple(row), ensure_ascii=False)) if row else None
 
 
-def passages(db, thread, cutoff="9999"):
-    """Rebuild at the replay cutoff. A mark's source time can predate its selection."""
-    yield from _read(db, thread, cutoff, None)
+def passages(db, thread, cutoff="9999", *, include_imports=False):
+    """Rebuild at the replay cutoff. Opt-in file names are for ranking only."""
+    yield from _read(db, thread, cutoff, None, include_imports=include_imports)
 
 
 def encounters(db, thread, turn, cutoff="9999", *, include_posts=False):

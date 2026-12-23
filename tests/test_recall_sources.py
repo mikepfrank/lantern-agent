@@ -146,6 +146,54 @@ class RecallSourceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(encounters(db, self.thread, None))
 
+    def test_delivered_imports_are_opt_in_ranking_metadata_only(self):
+        args = {"filename": "comet-results.pdf", "grant_id": 17}
+        receipt = dict(args, path="/work/imports/comet-results.pdf", size_bytes=329, sha256="d"*64,
+                       delivered_at="2026-11-27T12:46:30+00:00", url="https://example.org/paper",
+                       final_url="https://mirror.example.org/redirected")
+        statuses = ("imported", "already_present", "previously_delivered")
+        for status in statuses:
+            self.pair(status, "import_file", dict(args, rationale="agent intent"), dict(receipt, status=status))
+        self.pair("unlinked", "import_file", args, dict(receipt, status="imported"))
+        with history_records(self.state, self.thread) as (db, _):
+            db.executemany("INSERT INTO turn_links VALUES (?,?)", [(s, self.turn) for s in statuses])
+            self.assertFalse(any(r["kind"] == "import" for r in passages(db, self.thread)))
+            self.assertEqual(list(encounters(db, self.thread, self.turn)), [])
+            self.assertFalse(any(r["kind"] == "import" for r in passages(
+                db, self.thread, "2026-11-27T12:46:30Z", include_imports=True)))
+            rows = [r for r in passages(db, self.thread, include_imports=True) if r["kind"] == "import"]
+            self.assertEqual([r["ref"] for r in rows], ["result:" + s for s in statuses])
+            for row, status in zip(rows, statuses):
+                self.assertEqual(row, dict(kind="import", key=args["filename"], text=args["filename"],
+                    tool="import_file", source="result", author="tool", ref="result:" + status,
+                    related_ref="call:" + status, at="2026-11-27T12:46:30.004000+00:00", turn=self.turn))
+        self.pair("archive", "read_heritage", {}, {})
+        with history_records(self.state, self.thread) as (db, _):
+            db.execute("INSERT INTO turn_links VALUES('archive',?)", (self.turn,))
+            self.assertFalse(any(r["kind"] == "import" for r in passages(db, self.thread, include_imports=True)))
+
+    def test_invalid_or_unconfirmed_deliveries_give_no_boost(self):
+        args = {"filename": "study.pdf", "grant_id": 1}
+        receipt = dict(args, status="imported", path="/work/imports/study.pdf", size_bytes=65, sha256="a"*64,
+                       delivered_at="2026-11-27T12:46:30+00:00", url="https://example.org/study",
+                       final_url="https://example.org/study")
+        variants = ({"grant_id": 2}, {"grant_id": True}, {"filename": "other.pdf"},
+                    {"path": "/work/study.pdf"}, {"status": "redirect_requires_grant"}, {"error": "denied"},
+                    {"size_bytes": True}, {"size_bytes": 0}, {"sha256": "a"*12}, {"url": None},
+                    {"delivered_at": None}, {"delivered_at": "2027-01-01T00:00:00Z"}, {"delivered_at": "T"},
+                    {"final_url": "https://user:pw@example.org/data"})
+        keys = []
+        for i, change in enumerate(variants):
+            keys.append(f"bad-{i}")
+            self.pair(keys[-1], "import_file", args, {**receipt, **change})
+        for name in ("../study.pdf", "heritage-notes.txt"):
+            keys.append(f"bad-{len(keys)}")
+            self.pair(keys[-1], "import_file", dict(args, filename=name),
+                      dict(receipt, filename=name, path="/work/imports/" + name))
+        with history_records(self.state, self.thread) as (db, _):
+            db.executemany("INSERT INTO turn_links VALUES (?,?)", [(k, self.turn) for k in keys])
+            self.assertFalse(any(r["kind"] == "import" for r in passages(db, self.thread, include_imports=True)))
+
     def test_private_material_and_bulk_results_excluded(self):
         before = self.rows()
         self.store.submit("Review my private heritage notes.")

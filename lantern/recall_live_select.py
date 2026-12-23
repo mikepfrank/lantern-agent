@@ -1,4 +1,4 @@
-"""Read-only opening hints for the live trial. No vector, task or grant lookups."""
+"""Read-only opening hints from the bound room and its local recall index."""
 
 from pathlib import Path
 import re
@@ -6,6 +6,7 @@ import sqlite3
 
 from . import recall_sources as sources
 from .history_records import history_records
+from .recall_authority import AUTHORITY as _AUTHORITY, restricted
 from .recall_cues import note_plans
 from .recall_index import now, read_only
 from .recall_replay import simulate
@@ -13,11 +14,6 @@ from .recall_replay import simulate
 
 _HEARTBEAT = "Scheduled heartbeat. You may pursue your own priorities or finish this wake without acting."
 _RESULT = re.compile(r"result:([A-Za-z0-9_-]{1,512})")
-_AUTHORITY = re.compile(
-    r"\b(?:approv\w*|disapprov\w*|authori[sz]\w*|unauthori[sz]\w*|allow(?:ed|s)?|"
-    r"grants?|grant_id|granted|consent\w*|permissions?|permit(?:ted|s)?|rulings?|reviewers?|"
-    r"denied|denials?|forbidden|restricted|override|standing concerns?)\b|"
-    r"\bconcern\s*#|/(?:release|context)\b|\b(?:you|lantern)\s+(?:may|can)\b", re.I)
 
 
 def _opening(state, thread, turn):
@@ -33,7 +29,7 @@ def _opening(state, thread, turn):
         return
     if all(e["role"] == "operator" for e in events):
         body = "\n".join(e["text"] for e in events)
-        if body.strip() and not sources.sensitive(body) and not _AUTHORITY.search(body):
+        if body.strip() and not sources.sensitive(body) and not restricted(body):
             return "operator", body[-1600:], tuple(e["id"] for e in events)
     elif len(events) == 1 and events[0]["role"] == "system" and events[0]["text"] == _HEARTBEAT:
         return "heartbeat", "", (events[0]["id"],)
@@ -53,7 +49,7 @@ def _eligible(row, prior, private):
     match = _RESULT.fullmatch(row["ref"])
     return (row["source"] == "result" and row["author"] == "tool" and match is not None
             and row.get("related_ref") == "call:" + match[1]
-            and row["kind"] in ("account", "repository", "page") and not row.get("unscoped"))
+            and row["kind"] in ("account", "repository", "page", "import") and not row.get("unscoped"))
 
 
 def _evidence(history, state, thread, turn, oldest, cutoff, plan_notes):
@@ -70,10 +66,18 @@ def _evidence(history, state, thread, turn, oldest, cutoff, plan_notes):
         AND stamp(b.finished_at)>=h.at ORDER BY b.id LIMIT 1))
         FROM history h WHERE h.source='call' AND h.tool='read_heritage' AND h.at<?""", (cutoff,))}
     rows = []
-    for row in sources.passages(history, thread, cutoff):
+    imports = {}
+    for row in sources.passages(history, thread, cutoff, include_imports=True):
         if _eligible(row, prior, private):
+            if row["kind"] == "import":
+                imports.setdefault(row["turn"], []).append(row["key"])
+                continue
             if row["kind"] == "page":
                 row["text"] = row["key"]  # Never echo an external page heading.
+            if row["author"] == "lantern" and row["turn"] in imports:
+                # A paired, successful import can corroborate a dated account.
+                # Its filename is never a standalone candidate or a search cue.
+                row["import_names"] = tuple(imports[row["turn"]])
             rows.append(row)
     notes = []
     if plan_notes:
@@ -108,14 +112,17 @@ def _safe(item, rows, previous):
     return True
 
 
-def select(state, thread, turn, oldest, recent, plan_notes, *, capture=None):
+def select(state, thread, turn, oldest, recent, plan_notes, *, capture=None, diagnostics=None,
+           deadline=None, recent_refs=()):
     """Called only at the first verified rolling request, before its admission."""
     if (not thread or type(turn) is not int or type(oldest) is not int or not 0 < oldest <= turn):
         return []
+    diagnostics = diagnostics if diagnostics is not None else set()
     try:
         state = Path(state)
         opening = _opening(state, thread, turn)
         if not opening:
+            diagnostics.add("opening_excluded")
             return []
         trigger, query, _ = opening
         cutoff = now()
@@ -123,19 +130,41 @@ def select(state, thread, turn, oldest, recent, plan_notes, *, capture=None):
             evidence = _evidence(history, state, thread, turn, oldest, cutoff,
                                  plan_notes if trigger == "heartbeat" else ())
         if not evidence:
+            diagnostics.add("no_snapshot")
             return []
         rows, previous, notes = evidence
         # Reuse replay's boundary and duplicate checks. The real admission
         # id is assigned later, so keep the local batch key internal.
         ranked = simulate(rows, trigger=trigger, query=query, previous=previous, cutoff=cutoff,
                           requests=[dict(request_id=turn, oldest=oldest)], encounters=[], tasks=[],
-                          recent=recent, revised=True, show_text=True, notes=notes)
+                          recent=recent, revised=True, show_text=True, notes=notes,
+                          diagnostics=diagnostics)
+        diagnostics.update(set(ranked["suppressed"]) & {"duplicate", "visible", "unchanged"})
         safe = []
         for item in ranked["selected"]:
             if not _safe(item, rows, previous):
+                diagnostics.add("unsafe")
+                continue
+            if item["ref"] in recent_refs or item["fingerprint"] in recent:
+                diagnostics.add("recent")
                 continue
             item.pop("request", None)
             safe.append(item)
+        weak = len(safe) == 1 and safe[0]["reason"] == "lexical"
+        if (query and (weak or not ranked["selected"]) and not ranked["suppressed"]
+                and not diagnostics.intersection({"correction", "known", "visible_work"})):
+            from .recall_hybrid import related
+            from .recall_replay import lead
+            if row := related(state, thread, query, rows, oldest, diagnostics, deadline):
+                item = lead(row, query, oldest)
+                if item["ref"] in recent_refs or item["fingerprint"] in recent:
+                    diagnostics.add("recent")
+                elif _safe(item, rows, previous):
+                    safe = [item]
+                else:
+                    diagnostics.add("unsafe")
+        if not safe:
+            diagnostics.add("no_match" if query else "no_signal")
         if _opening(state, thread, turn) != opening:
             return []
         if capture is not None:
@@ -144,4 +173,5 @@ def select(state, thread, turn, oldest, recent, plan_notes, *, capture=None):
             capture.extend(rows)
         return safe
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+        diagnostics.add("no_snapshot")
         return []

@@ -52,6 +52,20 @@ class LiveTrialTests(unittest.TestCase):
         self.assertEqual(self.run_cli("live-status"), {"status": "inactive"})
         self.assertFalse(self.ledger.parent.exists())
 
+    def test_only_fixed_diagnostic_codes_attached_to_each_check(self):
+        self.run_cli("live-start", "--mid-turn")
+        key = self.state, THREAD, self.advance(), 1
+        live.record_opening(*key, "quiet", 20, diagnostics={"visible_work", "private query"})
+        live.record_opening(*key, "quiet", 20, diagnostics={"stale"})
+        live.record_encounter(*key, "quiet", 30, diagnostics={"unknown", "recent"})
+        live.record_encounter(*key, "quiet", 32, diagnostics={"manual_lookup"})
+        report = self.run_cli("live-status", "--results")
+        self.assertEqual(report["diagnostics"], {"visible_work": 1, "recent": 1, "manual_lookup": 1})
+        self.assertEqual(report["timings"][0]["diagnostics"], ["visible_work"])
+        self.assertEqual([r["diagnostics"] for r in report["encounter_timings"]], [["recent"], ["manual_lookup"]])
+        self.assertNotIn("private query", str(report))
+        self.assertNotIn(b"private query", self.ledger.read_bytes())
+
     def test_limits_start_on_next_active_turn_repeat_does_not_extend(self):
         cfg = self.run_cli("live-start", "--hours", "1", "--turns", "2", "--plan-note", "notes/queue.md")
         self.assertEqual(cfg["until_at"], "2026-12-20T06:10:20.000000+00:00")

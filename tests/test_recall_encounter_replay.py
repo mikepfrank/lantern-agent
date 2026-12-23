@@ -111,7 +111,40 @@ class EncounterReplayTests(unittest.TestCase):
         self.assertIsNone(late["match"])
         self.assertIsNone(missing["match"])
 
-    def test_quiet_for_notifications_final_answers_and_unverified_boundaries(self):
+    def test_notification_requires_receipt_and_publication_before_the_next_request(self):
+        def notify(key, *, late=False, denied=False):
+            self.start()
+            at = self.date.isoformat()
+            if late:
+                self.req(2)
+            self.date += timedelta(seconds=1)
+            event = self.store.notify(self.turn, self.hint, key)
+            receipt = dict(event_id=event, delivered_to="operator chat")
+            if denied:
+                receipt["error"] = "Held."
+            with self.log.open("ab") as out:
+                for payload in (call(key, "message_operator", '{"text":"Not a search cue."}'),
+                                result(key, json.dumps(receipt))):
+                    rec = json.loads(payload)
+                    rec["timestamp"] = at
+                    out.write((json.dumps(rec) + "\n").encode())
+            if not late:
+                self.req(2)
+            self.finish()
+            return event
+
+        event = notify("notice")
+        notify("late", late=True)
+        notify("held", denied=True)
+        valid, late, denied = self.replay(3, 4, 5, show=True)
+        hit = valid["match"]
+        self.assertEqual((hit["signal"], hit["after"], hit["ref"]), ("thought", f"room:{event}", self.report))
+        self.assertEqual(hit["trigger_ref"], "result:notice")
+        self.assertNotIn("Fresh discovery", json.dumps(valid))
+        self.assertIsNone(late["match"])
+        self.assertIsNone(denied["match"])
+
+    def test_quiet_for_unpaired_notifications_final_answers_and_unverified_boundaries(self):
         self.start()
         self.store.notify(self.turn, self.hint, "notice")
         self.block()

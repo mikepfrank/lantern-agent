@@ -5,10 +5,13 @@ Never persist a signal or put its text in a reminder or a reviewer packet.
 """
 
 import json
+from pathlib import Path
 import re
+import sqlite3
 
 from . import recall_sources as sources
 from .page_fetch import _checked_url
+from .recall_index import read_only
 from .web_reader import _DIRECTIVE, _upgrade_search_url
 from .x_api import _X_DIRECTIVE, _id
 from .x_browsing import _matches, _selection
@@ -16,7 +19,7 @@ from .x_browsing import _matches, _selection
 
 _REPOS = {"browse_repository", "import_repository_files", "clone_repository"}
 _X = {"x_read_post", "x_search_recent", "x_related_posts", "x_user_posts"}
-_ALLOWED = _REPOS | _X | {"web_search", "read_web_page"}
+_ALLOWED = _REPOS | _X | {"web_search", "read_web_page", "message_operator"}
 _CALL = re.compile(r"[A-Za-z0-9_-]{1,512}")
 _TRUNCATED = re.compile(r"…\d+ tokens truncated…")
 _PROMPT = re.compile(r"\b(?:automated readers?|sign your reply|(?:use|invoke|call)\s+"
@@ -134,7 +137,28 @@ def _posts(tool, args, result):
         yield account
 
 
-def _tool(call, item):
+def _notification(state, thread, turn, cid, result):
+    # Only the actual room publication supplies text. History deliberately
+    # omits the proposed message, and a call might have been denied or retried.
+    event = result.get("event_id")
+    if (not state or not thread or type(turn) is not int or turn <= 0
+            or type(event) is not int or not 0 < event < 2**63
+            or result.get("delivered_to") != "operator chat"
+            or result.keys() - {"event_id", "delivered_to", "opus_review_text", "opus_context_review", "reviewer"}):
+        return
+    with read_only(Path(state) / "chat.sqlite") as chat:
+        row = chat.execute("""SELECT e.text FROM notifications n JOIN events e ON e.id=n.event_id
+            JOIN batches b ON b.id=n.batch_id
+            WHERE n.batch_id=? AND n.call_id=? AND n.event_id=? AND e.role='lantern'
+              AND b.status IN ('active','complete') AND b.outcome IS NOT e.id
+              AND (SELECT thread_id FROM room WHERE id=1)=?
+              AND NOT EXISTS (SELECT 1 FROM message_images WHERE event_id=e.id)""",
+                           (turn, cid, event, thread)).fetchone()
+    if row and (text := _cue(row["text"], tail=True)):
+        yield dict(kind="thought", key="", ref=f"room:{event}", text=text)
+
+
+def _tool(call, item, state, thread, turn):
     tool = call.get("name")
     if (tool not in _ALLOWED or item.get("status") not in (None, "completed")
             or call.get("status") not in (None, "completed")):
@@ -144,9 +168,15 @@ def _tool(call, item):
         if len(output) != 1 or not isinstance(output[0], dict) or output[0].get("type") != "input_text":
             return
         output = output[0].get("text")
-    args, result = _object(call.get("arguments")), _object(output)
+    result = _object(output)
+    if not result or result.get("warnings"):
+        return
+    if tool == "message_operator":
+        yield from _notification(state, thread, turn, call["call_id"], result)
+        return
+    args = _object(call.get("arguments"))
     args.pop("rationale", None)
-    if not args or not result or result.get("warnings"):
+    if not args:
         return
     if tool == "web_search":
         yield from _search(args, result)
@@ -160,7 +190,7 @@ def _tool(call, item):
             yield repo
 
 
-def signals(items, start):
+def signals(items, start, *, state=None, thread=None, turn=None):
     """Inspect only the new suffix. Older entries supply call pairing and privacy checks."""
     if not isinstance(items, (list, tuple)) or type(start) is not int or not 0 <= start < len(items):
         return []
@@ -187,15 +217,18 @@ def signals(items, start):
         call = calls.pop(cid, None)
         if not call:
             return []
-        if index < start or len(external) >= _MAX_SIGNALS:
+        if index < start or (len(external) >= _MAX_SIGNALS and call.get("name") != "message_operator"):
             continue
         try:
-            for cue in list(_tool(call, item)):
+            for cue in list(_tool(call, item, state, thread, turn)):
+                if cue["kind"] == "thought":
+                    thoughts.append(dict(cue, index=index))
+                    continue
                 external.append(dict(cue, index=index, ref="result:" + cid,
                                      related_ref="call:" + cid, tool=call["name"]))
                 if len(external) == _MAX_SIGNALS:
                     break
-        except (KeyError, ValueError, TypeError, RecursionError, OverflowError):
+        except (KeyError, ValueError, TypeError, RecursionError, OverflowError, OSError, sqlite3.Error):
             # A partially projected or malformed receipt supplies no evidence.
             continue
     return (thoughts[-_MAX_SIGNALS:] + external)[:_MAX_SIGNALS]

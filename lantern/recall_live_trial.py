@@ -20,8 +20,17 @@ _LABELS = {
     "signal": {"thought", "search", "page", "post", "repository", "account"},
     "kind": {"report", "mark", "question", "page", "account", "repository", "thread"},
     "reason": {"url", "account", "account_prefix", "repository", "identifier", "subject", "milestone",
-               "lexical", "semantic", "post_reference", "page_reference", "pending"},
+               "lexical", "semantic", "prior_work", "post_reference", "page_reference", "pending"},
 }
+
+# Keep the original timing schema readable by the previous branch release.
+# No free-form strings, identifiers, prompts or snippets enter this table.
+_CODES = frozenset("""
+    opening_excluded no_snapshot no_signal no_match no_subject restricted
+    visible_subject visible_work correction known duplicate recent repeated_read visible unchanged
+    no_evidence unsafe stale manual_lookup prior_work receipt semantic
+    vector_offline vector_deadline vector_scored vector_empty
+""".split())
 
 
 def add_commands(commands):
@@ -159,7 +168,7 @@ def active(state, thread, turn, *, phase="opening"):
             previous = [r for r in _receipts(db, window) if r["turn"] < turn and r["usable"]]
             last = set(sorted({r["turn"] for r in previous})[-3:])
             recent = [i for r in previous if r["turn"] in last for i in r["items"]]
-            return dict(id=window["id"], until_at=window["until_at"], plan_notes=json.loads(window["notes"]),
+            return dict(id=window["id"], turn=turn, until_at=window["until_at"], plan_notes=json.loads(window["notes"]),
                         recent={i["fingerprint"] for i in recent} | window["seen"],
                         recent_refs={i["ref"] for i in recent}, seen_refs=window["seen_refs"],
                         mid_turn=window["mid_turn"], remaining_tokens=window["remaining_tokens"])
@@ -268,16 +277,28 @@ def _timing(result, elapsed_ms):
             and type(elapsed_ms) is int and 0 <= elapsed_ms < 2**63)
 
 
-def record_opening(state, thread, turn, trial_id, result, elapsed_ms):
+def _details(db, trial, turn, step, diagnostics):
+    codes = sorted(_CODES.intersection(diagnostics))
+    if codes:
+        db.execute("""CREATE TABLE IF NOT EXISTS diagnostics(
+            trial INTEGER, turn INTEGER, step INTEGER, codes TEXT NOT NULL,
+            PRIMARY KEY(trial,turn,step)) WITHOUT ROWID""")
+        db.execute("INSERT INTO diagnostics VALUES(?,?,?,?)", (trial, turn, step, " ".join(codes)))
+
+
+def record_opening(state, thread, turn, trial_id, result, elapsed_ms, *, diagnostics=()):
     """Separate an intentionally quiet turn from degraded lookup without logging text."""
     if not _timing(result, elapsed_ms) or type(turn) is not int or type(trial_id) is not int:
         return
     with _ledger(state, thread, write=True) as db:
         if db is not None and _window(db, thread, trial_id):
-            db.execute("INSERT OR IGNORE INTO openings VALUES(?,?,?,?)", (trial_id, turn, result, elapsed_ms))
+            inserted = db.execute("INSERT OR IGNORE INTO openings VALUES(?,?,?,?)",
+                                  (trial_id, turn, result, elapsed_ms))
+            if inserted.rowcount:
+                _details(db, trial_id, turn, 0, diagnostics)
 
 
-def record_encounter(state, thread, turn, trial_id, result, elapsed_ms, *, position=None):
+def record_encounter(state, thread, turn, trial_id, result, elapsed_ms, *, position=None, diagnostics=()):
     """Keep each eligibility check distinct. Only one can admit a reminder."""
     if (not _timing(result, elapsed_ms) or not _position(position)
             or type(turn) is not int or type(trial_id) is not int):
@@ -285,8 +306,9 @@ def record_encounter(state, thread, turn, trial_id, result, elapsed_ms, *, posit
     with _ledger(state, thread, write=True) as db:
         window = _window(db, thread, trial_id) if db is not None else None
         if window and window["mid_turn"] and turn >= window["first_turn"]:
-            db.execute("""INSERT INTO encounter_timings(trial,turn,result,elapsed_ms,position)
-                VALUES(?,?,?,?,?)""", (trial_id, turn, result, elapsed_ms, position))
+            step = db.execute("""INSERT INTO encounter_timings(trial,turn,result,elapsed_ms,position)
+                VALUES(?,?,?,?,?)""", (trial_id, turn, result, elapsed_ms, position)).lastrowid
+            _details(db, trial_id, turn, step, diagnostics)
 
 
 def _receipts(db, window):
@@ -327,13 +349,24 @@ def _report(db, window, instant, results):
     openings = [dict(row) for row in db.execute(
         "SELECT turn,result,elapsed_ms FROM openings WHERE trial=? ORDER BY turn", (window["id"],))]
     report["openings"] = dict(Counter(r["result"] for r in openings))
+    details = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='diagnostics'").fetchone():
+        details = {(r["turn"], r["step"]): sorted(_CODES.intersection(r["codes"].split()))
+                   for r in db.execute("SELECT * FROM diagnostics WHERE trial=?", (window["id"],))}
+        report["diagnostics"] = dict(Counter(code for codes in details.values() for code in codes))
     if window["mid_turn"]:
         encounters = [dict(row) for row in db.execute(
-            "SELECT turn,result,elapsed_ms,position FROM encounter_timings WHERE trial=? ORDER BY id", (window["id"],))]
+            "SELECT id,turn,result,elapsed_ms,position FROM encounter_timings WHERE trial=? ORDER BY id", (window["id"],))]
         report["encounters"] = dict(Counter(r["result"] for r in encounters))
         if results:
+            for row in encounters:
+                if codes := details.get((row["turn"], row.pop("id"))):
+                    row["diagnostics"] = codes
             report["encounter_timings"] = encounters
     if results:
+        for row in openings:
+            if codes := details.get((row["turn"], 0)):
+                row["diagnostics"] = codes
         report["timings"] = openings
         report["receipts"] = receipts
     return report
