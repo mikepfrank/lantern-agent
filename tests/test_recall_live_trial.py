@@ -17,6 +17,8 @@ from lantern import recall_live_trial as live
 THREAD = "private-room"
 ITEM = {"ref": "room:1", "fingerprint": "a"*64, "reason": "milestone",
         "kind": "report", "preview": "A private note.", "turn": 1, "phase": "opening"}
+SECOND = dict(ITEM, ref="room:2", fingerprint="b"*64)
+LATER = dict(ITEM, ref="room:3", fingerprint="c"*64, phase="encounter")
 
 
 class LiveTrialTests(unittest.TestCase):
@@ -176,3 +178,150 @@ class LiveTrialTests(unittest.TestCase):
         for key in ("ref", "fingerprint"):
             self.assertFalse(live.claim(self.state, THREAD, 2, 1, [dict(ITEM, **{key: "bad"})], 100))
         self.assertEqual(self.run_cli("live-status")["admitted"], 0)
+
+    def test_existing_v1_window_remains_opening_only_and_read_only_until_start(self):
+        self.ledger.parent.mkdir(mode=0o700)
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.executescript("""
+                CREATE TABLE windows(id INTEGER PRIMARY KEY,thread,started_at,until_at,first_turn,turn_limit,
+                                     notes,stopped_at);
+                CREATE TABLE admissions(thread,turn,trial,at,items,estimated_tokens,PRIMARY KEY(thread,turn));
+                CREATE TABLE attempts(request PRIMARY KEY,trial,turn,at,usable);
+                CREATE TABLE openings(trial,turn,result,elapsed_ms,PRIMARY KEY(trial,turn));
+            """)
+            db.execute("INSERT INTO windows VALUES(1,?,?,?,2,5,'[]',NULL)",
+                       (THREAD, self.clock.return_value, "2026-12-21T05:10:20.000000+00:00"))
+        self.ledger.chmod(0o600)
+        turn = self.advance()
+        before = self.ledger.read_bytes()
+        self.assertFalse(self.run_cli("live-status")["mid_turn"])
+        self.assertFalse(live.active(self.state, THREAD, turn)["mid_turn"])
+        self.assertIsNone(live.active(self.state, THREAD, turn, phase="encounter"))
+        self.assertEqual(before, self.ledger.read_bytes())
+        self.assertTrue(live.claim(self.state, THREAD, turn, 1, [ITEM], 95))
+        self.assertTrue(live.outcome(self.state, THREAD, turn, 1, "a"*32, True))
+        prior = self.run_cli("live-status", "--results")
+        self.assertFalse(self.run_cli("live-start", "--mid-turn")["mid_turn"])
+        self.assertFalse(live.claim(self.state, THREAD, turn, 1, [LATER], 90, phase="encounter"))
+        self.assertEqual(self.run_cli("live-status", "--results"), prior)
+        self.run_cli("live-stop")
+        new = self.run_cli("live-start", "--mid-turn")
+        self.assertEqual((new["id"], new["first_turn"], new["mid_turn"]), (2, 3, True))
+        self.assertEqual(self.run_cli("live-status", "--trial", "1", "--results")["receipts"],
+                         prior["receipts"])
+
+    def test_both_phases_share_one_turn_and_framed_token_cap(self):
+        self.run_cli("live-start", "--turns", "1", "--mid-turn")
+        turn = self.advance()
+        key = self.state, THREAD, turn
+        self.assertTrue(live.active(*key)["mid_turn"])
+        self.assertFalse(live.claim(*key, 1, [ITEM, SECOND, LATER], 190))
+        self.assertFalse(live.claim(*key, 1, [ITEM, ITEM], 180))
+        self.assertTrue(live.claim(*key, 1, [ITEM, SECOND], 160))
+        self.assertIsNone(live.active(*key))
+        window = live.active(*key, phase="encounter")
+        self.assertEqual(window["seen_refs"], {"room:1", "room:2"})
+        self.assertEqual(window["recent"], {"a"*64, "b"*64})
+        self.assertEqual(window["remaining_tokens"], 90)
+        self.assertFalse(live.enabled(*key, 1, phase="encounter"))
+        self.assertFalse(live.outcome(*key, 1, "b"*32, True, phase="encounter"))
+        for items, tokens in (([LATER], 91), ([LATER, SECOND], 90),
+                              ([dict(LATER, ref=ITEM["ref"])], 90),
+                              ([dict(LATER, fingerprint=SECOND["fingerprint"])], 90)):
+            self.assertFalse(live.claim(*key, 1, items, tokens, phase="encounter"))
+        self.assertTrue(live.claim(*key, 1, [LATER], 90, phase="encounter", position=9))
+        self.assertTrue(live.enabled(*key, 1, phase="encounter"))
+        self.assertFalse(live.claim(*key, 1, [LATER], 1, phase="encounter"))
+        self.assertIsNone(live.active(*key, phase="encounter"))
+        self.assertTrue(live.outcome(*key, 1, "a"*32, True))
+        self.assertFalse(live.outcome(*key, 1, "a"*32, True, phase="encounter"))
+        self.assertEqual(self.run_cli("live-status")["unsettled_turns"], 1)
+        self.assertTrue(live.outcome(*key, 1, "b"*32, True, phase="encounter"))
+        self.assertFalse(live.outcome(*key, 1, "b"*32, False))
+        status = self.run_cli("live-status", "--results")
+        self.assertEqual((status["status"], status["admitted"], status["usable_turns"],
+                          status["usable_reminders"]), ("filled", 1, 1, 3))
+        self.assertEqual([(r["phase"], r["position"], r["estimated_tokens"], r["attempts"][0]["request"])
+                          for r in status["receipts"]],
+                         [("opening", None, 160, "a"*32), ("encounter", 9, 90, "b"*32)])
+        self.assertIsNone(live.active(self.state, THREAD, self.advance(), phase="encounter"))
+
+    def test_encounter_alone_counts_one_turn_and_owns_one_request(self):
+        self.run_cli("live-start", "--mid-turn", "--turns", "1")
+        key = self.state, THREAD, self.advance()
+        self.assertEqual(live.active(*key, phase="encounter")["remaining_tokens"], 250)
+        barrier = Barrier(4)
+
+        def claim(_):
+            barrier.wait(timeout=5)
+            return live.claim(*key, 1, [LATER], 125, phase="encounter")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sum(pool.map(claim, range(4))), 1)
+        self.assertFalse(live.claim(*key, 1, [ITEM], 100))
+        self.assertFalse(live.enabled(*key, 1))
+        self.assertFalse(live.outcome(*key, 1, "c"*32, True))
+        self.run_cli("live-stop")
+        self.assertFalse(live.enabled(*key, 1, phase="encounter"))
+        self.assertTrue(live.outcome(*key, 1, "c"*32, True, phase="encounter"))
+        status = self.run_cli("live-status", "--results")
+        self.assertEqual((status["admitted"], status["usable_turns"], status["usable_reminders"]), (1, 1, 1))
+        receipt, = status["receipts"]
+        self.assertEqual(receipt["phase"], "encounter")
+        self.assertEqual(receipt["attempts"][0]["request"], "c"*32)
+
+    def test_cooldown_uses_only_successful_phases_across_three_distinct_turns(self):
+        self.run_cli("live-start", "--mid-turn")
+        for n in range(4):
+            key = self.state, THREAD, self.advance()
+            opened = dict(ITEM, fingerprint=f"{n * 2:064x}", ref=f"room:{10 + n*2}")
+            later = dict(LATER, fingerprint=f"{n * 2 + 1:064x}", ref=f"room:{11 + n*2}")
+            self.assertTrue(live.claim(*key, 1, [opened], 90))
+            self.assertTrue(live.claim(*key, 1, [later], 100, phase="encounter"))
+            self.assertTrue(live.outcome(*key, 1, f"{n * 2:032x}", n != 2))
+            self.assertTrue(live.outcome(*key, 1, f"{n * 2 + 1:032x}", n != 3, phase="encounter"))
+        check = live.active(self.state, THREAD, self.advance(), phase="encounter")
+        self.assertEqual(check["recent"], {f"{x:064x}" for x in (2, 3, 5, 6)})
+        self.assertEqual(check["recent_refs"], {f"room:{10+x}" for x in (2, 3, 5, 6)})
+        totals = self.run_cli("live-status")
+        self.assertEqual((totals["usable_turns"], totals["usable_reminders"], totals["failed_attempts"]), (4, 6, 2))
+
+    def test_encounter_rechecks_steering_expiry_stop_and_limits(self):
+        window = self.run_cli("live-start", "--mid-turn")
+        for reason in ("capacity", "steering", "stop", "expiry"):
+            key = self.state, THREAD, self.advance()
+            self.assertTrue(live.claim(*key, window["id"], [ITEM], 250 if reason == "capacity" else 110))
+            if reason != "capacity":
+                self.assertIsNotNone(live.active(*key, phase="encounter"))
+            if reason == "steering":
+                with closing(sqlite3.connect(self.chat)) as db, db:
+                    db.execute("INSERT INTO inbox VALUES(?,1)", (key[-1],))
+            elif reason == "stop":
+                self.run_cli("live-stop")
+            elif reason == "expiry":
+                self.clock.return_value = window["until_at"]
+            self.assertIsNone(live.active(*key, phase="encounter"))
+            self.assertFalse(live.claim(*key, window["id"], [LATER], 1, phase="encounter"))
+            if reason == "stop":
+                window = self.run_cli("live-start", "--mid-turn")
+
+    def test_encounter_records_allow_only_bounded_metadata(self):
+        self.run_cli("live-start", "--mid-turn")
+        key = self.state, THREAD, self.advance()
+        secret = "A private note."
+        for position in (0, -1, 2**64, False, secret):
+            self.assertFalse(live.claim(*key, 1, [LATER], 80, phase="encounter", position=position))
+            live.record_encounter(*key, 1, "quiet", 10, position=position)
+        live.record_encounter(*key, 1, "error", secret)
+        live.record_encounter(*key, 1, secret, 1)
+        live.record_encounter(*key, 1, "quiet", 7, position=3)
+        live.record_encounter(*key, 1, "focus", 1, position=8)
+        item = dict(LATER, after=secret, signal="thought", pointer_only=True)
+        self.assertTrue(live.claim(*key, 1, [item], 100, phase="encounter", position=9))
+        report = self.run_cli("live-status", "--results")
+        saved = report["receipts"][0]["items"][0]
+        self.assertEqual((saved["signal"], saved["pointer_only"]), ("thought", True))
+        self.assertEqual(report["encounters"], {"quiet": 1, "focus": 1})
+        self.assertEqual([r["position"] for r in report["encounter_timings"]], [3, 8])
+        self.assertNotIn(secret, json.dumps(report))
+        self.assertNotIn(secret.encode(), self.ledger.read_bytes())

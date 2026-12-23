@@ -1,10 +1,13 @@
-"""One optional historical hint on a verified rolling opening, outside native history."""
+"""Optional historical reminders on verified rolling requests, outside native history."""
 
 import json
+import re
+from concurrent.futures import Future
 from threading import Thread
 from time import monotonic
 
 from . import recall_live_select, recall_live_trial
+from .recall_encounter import EncounterIndex
 from .rolling_sizing import RollingSizer
 
 
@@ -28,95 +31,178 @@ def _messages(items):
     return [guide, quote]
 
 
-def _rank(state, thread, turn, oldest, window):
-    # Selection reads a private snapshot. A late result cannot claim a slot,
-    # change the request, or block shutdown.
-    results = []
+def _limited(callback, *args, future=None):
+    # A late selector cannot admit a reminder, change the request or delay shutdown.
+    result = future if future is not None else Future()
 
     def read():
         try:
-            results.append(recall_live_select.select(
-                state, thread, turn, oldest, window["recent"], window["plan_notes"])[:2])
+            result.set_result(callback(*args))
         except Exception:
-            return
+            result.set_exception(ValueError("Recall lookup unavailable."))
 
-    job = Thread(target=read, name="recall-opening", daemon=True)
+    job = Thread(target=read, name="recall-lookup", daemon=True)
     job.start()
-    job.join(_TIMEOUT)
-    if job.is_alive():
-        raise TimeoutError
-    return results[0]
+    return result.result(timeout=_TIMEOUT)
+
+
+def _rank(state, thread, turn, oldest, window):
+    rows = []
+    options = {"capture": rows} if window["mid_turn"] else {}
+    ranked = recall_live_select.select(state, thread, turn, oldest, window["recent"], window["plan_notes"], **options)
+    return ranked[:2], EncounterIndex(rows) if rows else None
+
+
+def _variants(items, phase):
+    """Prefer the whole lead. Never truncate a quote, identifier or source reference."""
+    for count in range(len(items), 0, -1):
+        yield items[:count], _messages(items[:count])
+    if phase == "encounter" and items:
+        item = items[0]
+        # A second pair of messages can exceed the shared budget. Only
+        # host-verified dates and numeric room references fit this template.
+        day = item["at"][:10]
+        if (item["author"] == "lantern" and re.fullmatch(r"room:[1-9]\d*", item["ref"])
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)):
+            text = (f"Possible related Lantern report, {day}, {item['ref']}. "
+                    "Historical only. Verify via history_open.")
+            yield [dict(item, pointer_only=True)], [
+                HistoricalQuotes(role="developer", content=[{"type": "input_text", "text": text}])]
 
 
 class LiveRecall:
-    """One instance per room batch. Admissions run under the rolling arm lock."""
+    """Transient state for one pinned batch. Admissions run under the rolling arm lock."""
 
     def __init__(self, state, thread, turn):
         self.key = (state, thread, turn)
         self.attempted = False
-        self.admission = None
-        self.request_id = None
+        self.admission = self.request_id = None
+        self._requests = {}
+        self._trial = self._native = self._index = self._opening = None
+        self._through = 0
+        self._focused = False
+
+    def offers_focus(self):
+        try:
+            window = recall_live_trial.active(*self.key)
+            return bool(window and window["mid_turn"])
+        except Exception:
+            # A damaged optional ledger must not prevent normal tool setup.
+            return False
+
+    def focus(self):
+        self._focused = True
+        return {"automatic_reminders": "paused_for_this_turn", "manual_history": "available"}
 
     def prepare(self, arm, current, wire, body, selection, byte_limit):
         original = wire, body, selection
-        if self.attempted:
-            return original
+        phase = "encounter" if self.attempted else "opening"
         self.attempted = True
-        window = None
+        if phase == "encounter" and self._index is None and self._opening is None:
+            return original
+        window = position = None
         result = "error"
         start = monotonic()
-        # At most the first request. On retries, steering or tool continuations
-        # fall back to ordinary history, even if the first request failed.
         try:
             oldest = selection.get("room_boundary", {}).get("turn")
-            if (arm.room_turn != self.key[2] or type(oldest) is not int or len(current.items) != 1
-                    or wire["input"][-1].get("role") != "user"
-                    or wire["input"][-2].get("role") != "developer"):
+            inputs = wire["input"]
+            size = len(current.items)
+            begin = len(inputs) - size
+            # prepare_rolling_request already authenticated the entire active
+            # suffix. Use only its projected, expanded view, never raw outputs.
+            if (arm.room_turn != self.key[2] or type(oldest) is not int or not 0 < oldest <= arm.room_turn
+                    or size < 1 or begin < 1 or inputs[begin-1].get("role") != "developer"
+                    or inputs[begin].get("role") != "user"
+                    or any(i.get("role") == "user" for i in inputs[begin+1:])):
+                self._index = self._opening = None
                 return original
-            window = recall_live_trial.active(*self.key)
-            if not window:
-                return original
-            ranked = _rank(*self.key, oldest, window)
+            if phase == "opening":
+                if size != 1:
+                    return original
+                window = recall_live_trial.active(*self.key)
+                if not window:
+                    return original
+                self._trial, self._native, self._through = window["id"], current.key, size
+                if window["mid_turn"]:
+                    self._opening = Future()
+                ranked, self._index = _limited(_rank, *self.key, oldest, window, future=self._opening)
+                self._opening = None
+            else:
+                if current.key != self._native or size < self._through:
+                    self._index = self._opening = None
+                    return original
+                if size == self._through:
+                    return original  # Retry of the same request.
+                cursor, self._through = self._through, size
+                if self._opening is not None:
+                    # A slow opening may still finish while Qwen works. Only
+                    # reuse its frozen index. Never send late opening leads,
+                    # wait again or reprocess an intervening observation.
+                    if not self._opening.done():
+                        return original
+                    pending, self._opening = self._opening, None
+                    _, self._index = pending.result()
+                    if self._index is None:
+                        return original
+                window = recall_live_trial.active(*self.key, phase=phase)
+                if not window or window["id"] != self._trial:
+                    self._index = None
+                    return original
+                if self._focused:
+                    result = "focus"
+                    self._index = None
+                    return original
+                ranked, position = _limited(self._index.check, *self.key[:2], inputs[begin:], cursor, oldest, window)
             result = "capacity" if ranked else "quiet"
             sizer = RollingSizer(arm.bytes_per_token, arm.text_token_count)
-            while ranked:
-                extra = _messages(ranked)
+            for chosen, extra in _variants(ranked, phase):
                 delta = sum(sizer.item_cost(item, arm.image_tokens) for item in extra)
                 cost = selection["prepared_input_tokens_estimate"] + delta
-                if delta <= 250 and cost + wire["max_output_tokens"] <= arm.window_tokens:
-                    # Keep the real host notice and operator message together at the end.
-                    inputs = wire["input"]
-                    updated = dict(wire, input=inputs[:-2] + extra + inputs[-2:])
-                    encoded = json.dumps(updated, allow_nan=False, separators=(",", ":")).encode()
-                    if len(encoded) <= byte_limit:
-                        if not recall_live_trial.claim(*self.key, window["id"], ranked, delta):
-                            result = "withdrawn"
-                            break
-                        self.admission = window["id"]
-                        result = "admitted"
-                        return updated, encoded, dict(selection, prepared_input_tokens_estimate=cost)
-                ranked.pop()
+                if delta > window["remaining_tokens"] or cost + wire["max_output_tokens"] > arm.window_tokens:
+                    continue
+                # Keep the actual host/user pair together. Do not place
+                # anything inside a tool group or after the real user.
+                updated = dict(wire, input=inputs[:begin-1] + extra + inputs[begin-1:])
+                encoded = json.dumps(updated, allow_nan=False, separators=(",", ":")).encode()
+                if len(encoded) > byte_limit:
+                    continue
+                if self._focused or not recall_live_trial.claim(
+                        *self.key, window["id"], chosen, delta, phase=phase, position=position):
+                    result = "withdrawn"
+                    break
+                if phase == "encounter":
+                    self._index = None
+                self.admission = window["id"]
+                result = "admitted"
+                return updated, encoded, dict(selection, prepared_input_tokens_estimate=cost)
         except TimeoutError:
+            self._index = None
             result = "timeout"
         except Exception:
-            # A broken optional reader must never fail, resize or delay a normal
-            # request further. Do not include private text in diagnostics.
+            # Optional lookup failures never stop the real request or log its text.
+            self._index = self._opening = None
             result = "error"
         finally:
-            if window:
+            if window and (phase == "opening" or window["id"] == self._trial):
                 try:
-                    recall_live_trial.record_opening(*self.key, window["id"], result,
-                                                     round((monotonic() - start) * 1000))
+                    args = (*self.key, window["id"], result, round((monotonic() - start) * 1000))
+                    if phase == "opening":
+                        recall_live_trial.record_opening(*args)
+                    else:
+                        recall_live_trial.record_encounter(*args, position=position)
                 except Exception:
                     pass
         return original
 
+    def reserved(self, request_id, phase):
+        self.request_id = request_id
+        self._requests[request_id] = phase
+
     def outcome(self, request_id, evidence):
-        if self.request_id is not None and self.request_id == request_id:
+        if phase := self._requests.get(request_id):
             try:
                 recall_live_trial.outcome(*self.key, self.admission, request_id,
-                                          evidence.get("request_outcome") == "usable")
+                                          evidence.get("request_outcome") == "usable", phase=phase)
             except Exception:
-                # The ordinary request ledger has already settled. Keep this
-                # admission unsettled rather than inventing a successful result.
+                # Ordinary metering has already settled. Leave the receipt unsettled.
                 pass

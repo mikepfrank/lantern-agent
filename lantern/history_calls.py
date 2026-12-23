@@ -39,6 +39,7 @@ _SELECTED = {
     "read_heritage": ({"filename", "page", "offset", "length"},
                       {"filename", "path", "page", "offset", "next_offset", "size_bytes"}),
     "harness_logs": ({"batch_id", "before", "limit"}, set()),
+    "recall_focus": (set(), {"automatic_reminders", "manual_history"}),
     "consult_opus": (set(), {"advice"}),
 }
 _OMITTED = "[Content omitted from history lookup.]"

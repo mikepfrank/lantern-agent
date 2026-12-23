@@ -1,5 +1,6 @@
 """Bounded, operator-enabled delivery. Never write to the silent observer's trial."""
 
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 import json
@@ -16,6 +17,7 @@ _REF = re.compile(r"(?:room|annotation):[1-9][0-9]*|ruling:[1-9][0-9]*:[1-9][0-9
 _HASH = re.compile("[0-9a-f]{64}")
 _LABELS = {
     "phase": {"opening", "encounter"},
+    "signal": {"thought", "search", "page", "post", "repository", "account"},
     "kind": {"report", "mark", "question", "page", "account", "repository", "thread"},
     "reason": {"url", "account", "account_prefix", "repository", "identifier", "subject", "milestone",
                "lexical", "semantic", "post_reference", "page_reference", "pending"},
@@ -26,6 +28,8 @@ def add_commands(commands):
     start = commands.add_parser("live-start", help="Enable a bounded trial of model-visible history reminders")
     start.add_argument("--turns", type=int, default=20, help="At most 20 reminder-bearing turns")
     start.add_argument("--hours", type=int, default=48, help="At most 48 hours")
+    start.add_argument("--mid-turn", action="store_true",
+                       help="Also allow one encounter reminder per turn in a new trial")
     start.add_argument("--plan-note", action="append", help="Optional designated notes/NAME.md for NEXT cues")
     commands.add_parser("live-stop", help="Disable live reminders without restarting the worker")
     status = commands.add_parser("live-status", help="Check live admissions and usable requests")
@@ -47,6 +51,17 @@ def _setup(db):
     db.execute("""CREATE TABLE IF NOT EXISTS openings(
         trial INTEGER, turn INTEGER, result TEXT NOT NULL, elapsed_ms INTEGER NOT NULL,
         PRIMARY KEY(trial,turn)) WITHOUT ROWID""")
+    # Only live-start can extend an existing ledger. Keep the original admission
+    # and request keys intact for a rollback to an opening-only worker.
+    if "mid_turn" not in {r["name"] for r in db.execute("PRAGMA table_info(windows)")}:
+        db.execute("ALTER TABLE windows ADD COLUMN mid_turn INTEGER NOT NULL DEFAULT 0")
+    db.execute("""CREATE TABLE IF NOT EXISTS encounters(
+        trial INTEGER, turn INTEGER, at TEXT NOT NULL, items TEXT NOT NULL,
+        estimated_tokens INTEGER NOT NULL, position INTEGER, PRIMARY KEY(trial,turn)) WITHOUT ROWID""")
+    db.execute("""CREATE TABLE IF NOT EXISTS encounter_requests(request TEXT PRIMARY KEY) WITHOUT ROWID""")
+    db.execute("""CREATE TABLE IF NOT EXISTS encounter_timings(
+        id INTEGER PRIMARY KEY, trial INTEGER NOT NULL, turn INTEGER NOT NULL,
+        result TEXT NOT NULL, elapsed_ms INTEGER NOT NULL, position INTEGER)""")
 
 
 @contextmanager
@@ -82,9 +97,11 @@ def _ledger(state, thread, *, create=False, write=False):
 
 
 def _window(db, thread, trial_id=None):
-    return db.execute("""SELECT w.*, (SELECT count(*) FROM admissions WHERE trial=w.id) AS admitted
+    row = db.execute("""SELECT w.*, (SELECT count(*) FROM admissions WHERE trial=w.id) AS admitted
         FROM windows w WHERE thread=? AND (? IS NULL OR id=?) ORDER BY id DESC LIMIT 1""",
                       (thread, trial_id, trial_id)).fetchone()
+    if row:
+        return {**row, "mid_turn": "mid_turn" in row.keys() and bool(row["mid_turn"])}
 
 
 def _status(window, instant):
@@ -99,12 +116,14 @@ def _status(window, instant):
     return "open"
 
 
-def _eligible(db, thread, turn, *, retry=False):
-    if db is None or type(turn) is not int or turn < 1:
+def _eligible(db, thread, turn, *, phase, retry=False):
+    if db is None or type(turn) is not int or turn < 1 or phase not in ("opening", "encounter"):
         return None
     window = _window(db, thread)
     status = _status(window, now())
-    if (status != "open" and not (retry and status == "filled")) or turn < window["first_turn"]:
+    if status not in ("open", "filled") or turn < window["first_turn"]:
+        return None
+    if phase == "encounter" and not window["mid_turn"]:
         return None
     # Check again in the claim transaction and on retry. A steering message
     # can arrive after selection and invalidate the opening's research cue.
@@ -112,33 +131,47 @@ def _eligible(db, thread, turn, *, retry=False):
             AND NOT EXISTS(SELECT 1 FROM chat.inbox i WHERE i.batch_id=b.id AND i.steered<>0)""",
                       (turn,)).fetchone():
         return None
-    prior = db.execute("SELECT trial FROM admissions WHERE thread=? AND turn=?", (thread, turn)).fetchone()
+    prior = db.execute("SELECT * FROM admissions WHERE thread=? AND turn=?", (thread, turn)).fetchone()
+    if (prior and prior["trial"] != window["id"]) or (not prior and status == "filled"):
+        return None
+    opening = json.loads(prior["items"]) if prior else []
+    window["seen_refs"] = {item["ref"] for item in opening}
+    window["seen"] = {item["fingerprint"] for item in opening}
+    window["remaining_tokens"] = 250 - (prior["estimated_tokens"] if prior else 0)
+    if phase == "opening":
+        # A first admission during an encounter seals the empty opening too.
+        if retry:
+            return window if opening else None
+        return None if prior else window
+    claimed = db.execute("SELECT 1 FROM encounters WHERE trial=? AND turn=?", (window["id"], turn)).fetchone()
     if retry:
-        return window if prior and prior[0] == window["id"] else None
-    return None if prior else window
+        return window if claimed else None
+    return window if not claimed and window["remaining_tokens"] > 0 else None
 
 
-def active(state, thread, turn):
+def active(state, thread, turn, *, phase="opening"):
     """Read-only. A disabled or unavailable trial must never stop a regular request."""
     try:
         with _ledger(state, thread) as db:
-            window = _eligible(db, thread, turn)
+            window = _eligible(db, thread, turn, phase=phase)
             if not window:
                 return None
-            previous = db.execute("""SELECT items FROM admissions a WHERE trial=? AND turn<?
-                AND EXISTS(SELECT 1 FROM attempts r WHERE r.trial=a.trial AND r.turn=a.turn AND r.usable=1)
-                ORDER BY turn DESC LIMIT 3""", (window["id"], turn))
+            previous = [r for r in _receipts(db, window) if r["turn"] < turn and r["usable"]]
+            last = set(sorted({r["turn"] for r in previous})[-3:])
+            recent = [i for r in previous if r["turn"] in last for i in r["items"]]
             return dict(id=window["id"], until_at=window["until_at"], plan_notes=json.loads(window["notes"]),
-                        recent={item["fingerprint"] for row in previous for item in json.loads(row[0])})
+                        recent={i["fingerprint"] for i in recent} | window["seen"],
+                        recent_refs={i["ref"] for i in recent}, seen_refs=window["seen_refs"],
+                        mid_turn=window["mid_turn"], remaining_tokens=window["remaining_tokens"])
     except (OSError, sqlite3.Error, ValueError):
         return None
 
 
-def enabled(state, thread, turn, trial_id):
+def enabled(state, thread, turn, trial_id, *, phase="opening"):
     """Recheck an existing admission before retrying the same frozen reminder."""
     try:
         with _ledger(state, thread) as db:
-            window = _eligible(db, thread, turn, retry=True)
+            window = _eligible(db, thread, turn, phase=phase, retry=True)
             return bool(window and window["id"] == trial_id)
     except (OSError, sqlite3.Error, ValueError):
         return False
@@ -161,7 +194,7 @@ def _metadata(item):
     for k in ("turn", "oldest", "preview_offset", "preview_length", "plan_offset", "plan_length"):
         if type(item.get(k)) is int and 0 <= item[k] < 2**63:
             data[k] = item[k]
-    for k in ("edge_lookup", "tentative"):
+    for k in ("edge_lookup", "tentative", "pointer_only"):
         if item.get(k) is True:
             data[k] = True
     if "ref" not in data or "fingerprint" not in data:
@@ -169,71 +202,137 @@ def _metadata(item):
     return data
 
 
-def claim(state, thread, turn, trial_id, items, estimated_tokens):
-    """Spend one slot before reservation, even if reservation or the provider later fails."""
+def _position(value):
+    return value is None or (type(value) is int and 1 <= value < 2**63)
+
+
+def claim(state, thread, turn, trial_id, items, estimated_tokens, *, phase="opening", position=None):
+    """Each phase spends its full framed cost, both together consume one turn slot."""
     if (type(trial_id) is not int or type(estimated_tokens) is not int or not 1 <= estimated_tokens <= 250
-            or not isinstance(items, (list, tuple)) or not 1 <= len(items) <= 3):
+            or not isinstance(items, (list, tuple)) or not 1 <= len(items) <= 2
+            or not _position(position)):
         return False
     try:
-        receipt = json.dumps([_metadata(item) for item in items], separators=(",", ":"))
+        sources = [_metadata(item) for item in items]
+        refs = {i["ref"] for i in sources}
+        fingerprints = {i["fingerprint"] for i in sources}
+        if len(refs) != len(items) or len(fingerprints) != len(items):
+            return False
         with _ledger(state, thread, write=True) as db:
-            window = _eligible(db, thread, turn)
-            if not window or window["id"] != trial_id:
+            window = _eligible(db, thread, turn, phase=phase)
+            if (not window or window["id"] != trial_id or window["remaining_tokens"] < estimated_tokens
+                    or (phase == "encounter" and len(items) > 1 and window["seen_refs"])
+                    or refs & window["seen_refs"] or fingerprints & window["seen"]):
                 return False
-            db.execute("INSERT INTO admissions VALUES(?,?,?,?,?,?)",
-                       (thread, turn, trial_id, now(), receipt, estimated_tokens))
+            receipt = json.dumps([dict(i, phase=phase) for i in sources], separators=(",", ":"))
+            at = now()
+            if phase == "opening":
+                db.execute("INSERT INTO admissions VALUES(?,?,?,?,?,?)",
+                           (thread, turn, trial_id, at, receipt, estimated_tokens))
+            else:
+                # Retain one cap row per turn, including turns with no opening.
+                db.execute("INSERT OR IGNORE INTO admissions VALUES(?,?,?,?,'[]',0)",
+                           (thread, turn, trial_id, at))
+                db.execute("INSERT INTO encounters VALUES(?,?,?,?,?,?)",
+                           (trial_id, turn, at, receipt, estimated_tokens, position))
         return True
     except (OSError, sqlite3.Error, ValueError):
         return False
 
 
-def outcome(state, thread, turn, trial_id, request_id, usable):
+def outcome(state, thread, turn, trial_id, request_id, usable, *, phase="opening"):
     """Settle each attempt once, even after stop. A later usable retry counts once per turn."""
-    if (type(usable) is not bool or not isinstance(request_id, str)
+    if (phase not in ("opening", "encounter") or type(usable) is not bool or not isinstance(request_id, str)
             or not re.fullmatch("[0-9a-f]{32}", request_id)):
         return False
     try:
         with _ledger(state, thread, write=True) as db:
             if db is None:
                 return False
-            inserted = db.execute("""INSERT OR IGNORE INTO attempts
-                SELECT ?,trial,turn,?,? FROM admissions WHERE thread=? AND turn=? AND trial=?""",
+            allowed = ("items<>'[]'" if phase == "opening" else
+                       "EXISTS(SELECT 1 FROM encounters c WHERE c.trial=a.trial AND c.turn=a.turn)")
+            inserted = db.execute(f"""INSERT OR IGNORE INTO attempts
+                SELECT ?,trial,turn,?,? FROM admissions a WHERE thread=? AND turn=? AND trial=? AND {allowed}""",
                                   (request_id, now(), usable, thread, turn, trial_id))
-            return inserted.rowcount == 1
+            if not inserted.rowcount:
+                return False
+            if phase == "encounter":
+                db.execute("INSERT INTO encounter_requests VALUES(?)", (request_id,))
+            return True
     except (OSError, sqlite3.Error, ValueError):
         return False
 
 
+def _timing(result, elapsed_ms):
+    return (result in ("quiet", "capacity", "timeout", "error", "admitted", "withdrawn", "focus")
+            and type(elapsed_ms) is int and 0 <= elapsed_ms < 2**63)
+
+
 def record_opening(state, thread, turn, trial_id, result, elapsed_ms):
     """Separate an intentionally quiet turn from degraded lookup without logging text."""
-    if result not in {"quiet", "capacity", "timeout", "error", "admitted", "withdrawn"}:
+    if not _timing(result, elapsed_ms) or type(turn) is not int or type(trial_id) is not int:
         return
     with _ledger(state, thread, write=True) as db:
         if db is not None and _window(db, thread, trial_id):
             db.execute("INSERT OR IGNORE INTO openings VALUES(?,?,?,?)", (trial_id, turn, result, elapsed_ms))
 
 
+def record_encounter(state, thread, turn, trial_id, result, elapsed_ms, *, position=None):
+    """Keep each eligibility check distinct. Only one can admit a reminder."""
+    if (not _timing(result, elapsed_ms) or not _position(position)
+            or type(turn) is not int or type(trial_id) is not int):
+        return
+    with _ledger(state, thread, write=True) as db:
+        window = _window(db, thread, trial_id) if db is not None else None
+        if window and window["mid_turn"] and turn >= window["first_turn"]:
+            db.execute("""INSERT INTO encounter_timings(trial,turn,result,elapsed_ms,position)
+                VALUES(?,?,?,?,?)""", (trial_id, turn, result, elapsed_ms, position))
+
+
+def _receipts(db, window):
+    """Group attempts by phase so one usable reply cannot give credit to both."""
+    trial = window["id"]
+    admissions = "SELECT turn,at,items,estimated_tokens,'opening' phase,NULL position FROM admissions WHERE trial=:id"
+    phase = "'opening'"
+    if window["mid_turn"]:
+        admissions += """ UNION ALL SELECT turn,at,items,estimated_tokens,'encounter',position
+            FROM encounters WHERE trial=:id"""
+        phase = "CASE WHEN request IN (SELECT request FROM encounter_requests) THEN 'encounter' ELSE 'opening' END"
+    attempts = {}
+    for row in db.execute(f"SELECT request,turn,at,usable,{phase} phase FROM attempts WHERE trial=? ORDER BY at",
+                          (trial,)):
+        key = row["turn"], row["phase"]
+        attempts.setdefault(key, []).append({k: row[k] for k in ("request", "at", "usable")})
+    receipts = []
+    for row in db.execute(admissions + " ORDER BY turn,phase DESC", {"id": trial}):
+        items = json.loads(row["items"])
+        if not items:
+            continue
+        results = attempts.get((row["turn"], row["phase"]), [])
+        receipts.append({**row, "items": items, "attempts": results, "usable": any(a["usable"] for a in results)})
+    return receipts
+
+
 def _report(db, window, instant, results):
     if not window:
         return {"status": "inactive"}
     report = {k: window[k] for k in ("id", "first_turn", "started_at", "until_at", "turn_limit",
-                                      "admitted", "stopped_at")}
-    receipts = []
-    for row in db.execute("SELECT * FROM admissions WHERE trial=? ORDER BY turn", (window["id"],)):
-        attempts = [dict(r) for r in db.execute("""SELECT request,at,usable FROM attempts
-            WHERE trial=? AND turn=? ORDER BY at""", (window["id"], row["turn"]))]
-        receipts.append(dict(turn=row["turn"], at=row["at"], estimated_tokens=row["estimated_tokens"],
-                             items=json.loads(row["items"]), attempts=attempts,
-                             usable=any(a["usable"] for a in attempts)))
+                                      "admitted", "stopped_at", "mid_turn")}
+    receipts = _receipts(db, window)
     report.update(status=_status(window, instant), designated_notes=len(json.loads(window["notes"])),
-                  usable_turns=sum(r["usable"] for r in receipts),
+                  usable_turns=len({r["turn"] for r in receipts if r["usable"]}),
                   usable_reminders=sum(len(r["items"]) for r in receipts if r["usable"]),
                   failed_attempts=sum(not a["usable"] for r in receipts for a in r["attempts"]),
-                  unsettled_turns=sum(not r["attempts"] for r in receipts))
+                  unsettled_turns=len({r["turn"] for r in receipts if not r["attempts"]}))
     openings = [dict(row) for row in db.execute(
         "SELECT turn,result,elapsed_ms FROM openings WHERE trial=? ORDER BY turn", (window["id"],))]
-    report["openings"] = {k: sum(r["result"] == k for r in openings)
-                          for k in sorted({r["result"] for r in openings})}
+    report["openings"] = dict(Counter(r["result"] for r in openings))
+    if window["mid_turn"]:
+        encounters = [dict(row) for row in db.execute(
+            "SELECT turn,result,elapsed_ms,position FROM encounter_timings WHERE trial=? ORDER BY id", (window["id"],))]
+        report["encounters"] = dict(Counter(r["result"] for r in encounters))
+        if results:
+            report["encounter_timings"] = encounters
     if results:
         report["timings"] = openings
         report["receipts"] = receipts
@@ -265,8 +364,9 @@ def run(state, thread, args):
             if _status(window, instant) not in ("open", "filled"):
                 first = db.execute("SELECT coalesce(max(id),0)+1 FROM chat.batches").fetchone()[0]
                 end = (datetime.fromisoformat(instant) + timedelta(hours=args.hours)).isoformat(timespec="microseconds")
-                db.execute("""INSERT INTO windows(thread,started_at,until_at,first_turn,turn_limit,notes)
-                            VALUES(?,?,?,?,?,?)""", (thread, instant, end, first, args.turns, json.dumps(notes)))
+                db.execute("""INSERT INTO windows(thread,started_at,until_at,first_turn,turn_limit,notes,mid_turn)
+                            VALUES(?,?,?,?,?,?,?)""",
+                           (thread, instant, end, first, args.turns, json.dumps(notes), bool(getattr(args, "mid_turn", False))))
                 window = _window(db, thread)
         elif operation == "live-stop":
             if _status(window, instant) in ("open", "filled"):

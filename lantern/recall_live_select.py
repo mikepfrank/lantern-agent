@@ -108,7 +108,7 @@ def _safe(item, rows, previous):
     return True
 
 
-def select(state, thread, turn, oldest, recent, plan_notes):
+def select(state, thread, turn, oldest, recent, plan_notes, *, capture=None):
     """Called only at the first verified rolling request, before its admission."""
     if (not thread or type(turn) is not int or type(oldest) is not int or not 0 < oldest <= turn):
         return []
@@ -136,6 +136,12 @@ def select(state, thread, turn, oldest, recent, plan_notes):
                 continue
             item.pop("request", None)
             safe.append(item)
-        return safe if safe and _opening(state, thread, turn) == opening else []
+        if _opening(state, thread, turn) != opening:
+            return []
+        if capture is not None:
+            # Frozen, pre-turn records only. Later lookups must not index this
+            # turn's questions or let a new result corroborate itself.
+            capture.extend(rows)
+        return safe
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
         return []

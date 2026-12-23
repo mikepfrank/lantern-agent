@@ -72,7 +72,9 @@ def _preview(row, query):
     label = {"report": "Lantern report", "question": "Mike's message", "thread": "plan",
              "account": "timeline read", "repository": "repository", "page": "external page",
              "mark": "marked " + row.get("author", "passage")}[row["kind"]]
-    if row["reason"] == "account_prefix":
+    if row.get("revised_passage"):
+        label += " (revised)"
+    elif row["reason"] == "account_prefix":
         label += " (possible match)"
     elif row.get("tentative"):
         label += " (possible connection)"
@@ -95,6 +97,24 @@ def _preview(row, query):
     return f"{row['at'][:10]} · {label} · {text} · {refs}", start, stop
 
 
+def lead(row, query, oldest, *, event=None, edge=False):
+    """Build an attributed candidate. Its receipt never needs the query or the trigger text."""
+    line, start, stop = _preview(row, row.get("cue", query))
+    estimate = 4 + (len(line.encode("utf-8")) + 2) // 3
+    item = {k: row[k] for k in ("ref", "kind", "at", "source", "author", "turn", "reason",
+                                "plan_ref", "offset", "related_ref", "revision", "source_version",
+                                "plan_at", "plan_offset", "plan_length", "plan_version", "tentative") if k in row}
+    if edge:
+        item["edge_lookup"] = True
+    if "offset" in row:
+        item.update(preview_offset=row["offset"] + start, preview_length=stop-start)
+    item.update(fingerprint=_fingerprint(row), version=index.digest(row["text"]), estimated_tokens=estimate,
+                phase="encounter" if event else "opening", oldest=oldest, preview=line)
+    if event and event.get("ref"):
+        item["after"] = event["ref"]
+    return item
+
+
 def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, tasks,
              recent=(), focus=False, show_text=False, revised=False, notes=()):
     """Compute a dry run. Receipts contain no original text unless explicitly previewing."""
@@ -108,10 +128,11 @@ def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, ta
 
     def offer(row, request, event=None):
         nonlocal used
-        key = _fingerprint(row)
         why = None
         oldest = request.get("oldest")
         edge = revised and not event and candidate.buried_account(row, rows, request, query)
+        item = lead(row, query, oldest, event=event, edge=edge)
+        key, estimate = item["fingerprint"], item["estimated_tokens"]
         if revised and (not oldest or not request.get("request_id")):
             why = "no_boundary"
         elif row["ref"] in refs or key in seen:
@@ -129,8 +150,6 @@ def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, ta
             why = "unchanged"
         elif event and event.get("key") == row.get("key") and event["kind"] == row["kind"]:
             why = "already_found"
-        line, start, stop = _preview(row, row.get("cue", query))
-        estimate = 4 + (len(line.encode("utf-8")) + 2) // 3
         if why is None and used + estimate > 250:
             why = "budget"
         if why:
@@ -141,20 +160,10 @@ def simulate(rows, *, trigger, query, previous, cutoff, requests, encounters, ta
         used += estimate
         seen.add(key)
         refs.add(row["ref"])
-        item = {k: row[k] for k in ("ref", "kind", "at", "source", "author", "turn", "reason",
-                                    "plan_ref", "offset", "related_ref", "revision", "source_version",
-                                    "plan_at", "plan_offset", "plan_length", "plan_version", "tentative") if k in row}
-        if edge:
-            item["edge_lookup"] = True
-        if "offset" in row:
-            item.update(preview_offset=row["offset"] + start, preview_length=stop-start)
-        item.update(fingerprint=key, version=index.digest(row["text"]), estimated_tokens=estimate,
-                    phase="encounter" if event else "opening", request=request.get("request_id"),
-                    oldest=oldest, verified_boundary=bool(request.get("request_id") and oldest is not None))
-        if event:
-            item["after"] = event["ref"]
-        if show_text:
-            item["preview"] = line
+        item.update(request=request.get("request_id"),
+                    verified_boundary=bool(request.get("request_id") and oldest is not None))
+        if not show_text:
+            item.pop("preview")
         selected.append(item)
         return True
 

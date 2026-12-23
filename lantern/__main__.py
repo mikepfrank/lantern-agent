@@ -487,12 +487,15 @@ async def main(args):
             "materials private, including when working on Git commits, pull requests or public research."
         )
 
-    def tool_registry(notify):
+    def tool_registry(notify, *, focus=False):
         tools = [CHESS_TOOL]
         if notify:
             tools.append(MESSAGE_TOOL)
             if independent and operator_room:
                 tools.append(SHARE_IMAGE_TOOL)
+                if focus:
+                    from .recall_encounter import FOCUS_TOOL
+                    tools.append(FOCUS_TOOL)
                 if generation_limit and os.environ.get("OPENAI_API_KEY"):
                     tools.append(GENERATE_IMAGE_TOOL)
         if heritage:
@@ -520,7 +523,14 @@ async def main(args):
         trial = (await asyncio.to_thread(room_trial.start_turn, context_trial, codex_home, persona, thread, ledger, batch_id)
                  if context_trial else None)
         positions = []
-        tools = tool_registry(notify)
+        in_room = store is not None and batch_id is not None
+        live_recall = None
+        if (trial and trial.rolling and context_trial.mode != "parallel" and in_room
+                and private_chat and independent and thread and trigger in {"operator", "heartbeat"}):
+            from .recall_delivery import LiveRecall
+            live_recall = LiveRecall(state, thread, batch_id)
+            trial.rolling.recall = live_recall
+        tools = tool_registry(notify, focus=live_recall is not None and live_recall.offers_focus())
         x_turn = XTurnContent() if x_config else None
         context = operator_context
         route_source = partial(store.provider_route, route) if independent else None
@@ -702,8 +712,6 @@ async def main(args):
                 hold_day = exc.day
                 raise
 
-        live_recall = None
-
         def record_shadow(event):
             snapshot = event["snapshot"]
             name, _ = reviewing_tool.get()
@@ -741,6 +749,10 @@ async def main(args):
             if name == HERITAGE_TOOL["name"] and heritage is not None:
                 return read_heritage(heritage, arguments)
             if independent:
+                if name == "recall_focus" and live_recall is not None:
+                    if arguments:
+                        raise ValueError("recall_focus accepts only a rationale.")
+                    return live_recall.focus()
                 if name == SHARE_IMAGE_TOOL["name"]:
                     return share_image(arguments, state=state, store=store, thread=supervisor.thread,
                                        batch_id=batch_id, call_id=call_id, workspace_root=files,
@@ -826,7 +838,6 @@ async def main(args):
             return for_tool(name, cid, supervisor.dispatch, cid, name, arguments, partial(execute, cid))
 
         delivery = RoomReplyDelivery(on_message) if on_message is not None else None
-        in_room = store is not None and batch_id is not None
         rolling = trial.rolling if trial else None
         capture_comparison = None
         compaction_hooks = None
@@ -838,10 +849,6 @@ async def main(args):
                 compaction_hooks = room_trial.compaction_hooks(context_trial, trial, supervisor,
                                                               batch_id, native_windows, review)
         pinned_rolling = bool(rolling and not capture_comparison)
-        if (pinned_rolling and in_room and private_chat and independent and thread
-                and trigger in {"operator", "heartbeat"}):
-            from .recall_delivery import LiveRecall
-            rolling.recall = live_recall = LiveRecall(state, thread, batch_id)
 
         def finish_request(request_id, cost, **details):
             ledger.finish(request_id, cost, **details)
@@ -885,7 +892,10 @@ async def main(args):
                 result = await run_turn(
                     codex_bin=args.codex, codex_home=codex_home, workspace=workspace, model=MODEL,
                     provider="lantern", base_url=gateway.base_url, persona=persona, prompt=prompt, input_parts=input_parts,
-                    tools=tools, dispatch=dispatch,
+                    # Persist the same superset on thread/start as on upgrade. The
+                    # gateway and supervisor use only the current turn's tools.
+                    tools=tool_registry(notify, focus=True) if in_room and not thread else tools,
+                    dispatch=dispatch,
                     thread_id=thread,
                     on_thread=record_thread, take_input=take_input, return_input=return_input,
                     on_turn_started=trial.history.on_turn_started if trial else None, rolling_input=pinned_rolling,
@@ -943,7 +953,9 @@ async def main(args):
                     and history_shadow.is_idle())
 
         def prepare_room():
-            install_room_tools(state, store.status()["thread_id"], tool_registry(True))
+            # Register the superset once. The per-turn registry only offers
+            # recall_focus when the operator enabled mid-turn delivery.
+            install_room_tools(state, store.status()["thread_id"], tool_registry(True, focus=True))
             restore_boundary(state)
             if operator_room:
                 operator_room.recover_finals()

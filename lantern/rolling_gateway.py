@@ -87,14 +87,18 @@ class RollingArm:
             byte_limit = MAX_REQUEST_BYTES + MAX_TURN_IMAGES * MAX_IMAGE_BASE64
             if len(body) > byte_limit:
                 raise ProtocolError("The prepared rolling request exceeds the gateway byte limit.")
-            opening = self.recall is not None and not self.recall.attempted
-            if opening:
+            phase = None
+            if self.recall is not None:
+                original = wire
+                phase = "encounter" if self.recall.attempted else "opening"
                 wire, body, selection = self.recall.prepare(self, current, wire, body, selection, byte_limit)
+                if wire is original:
+                    phase = None
             next_cursor = (selection["oldest_ref"], selection["newest_ref"])
             selection = {**selection, "previous_oldest": oldest, "previous_newest": newest, "refill": self.refill}
             reservation = reserve(wire, rolling_context=selection)
-            if opening and self.recall.admission:
-                self.recall.request_id = reservation
+            if phase:
+                self.recall.reserved(reservation, phase)
             self.cursor = next_cursor
             if selection.get("batch_scroll"):
                 self.last_scroll = selection["batch_scroll"]

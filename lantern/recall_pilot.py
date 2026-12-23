@@ -21,6 +21,9 @@ def add_commands(parser):
     compare.add_argument("--plan-note", action="append", help="Designate a notes/NAME.md file for NEXT cues")
     compare.add_argument("--show-text", action="store_true", help="Print private historical lead previews")
     compare.add_argument("--focus", action="store_true", help="Simulate quiet mode after the opening")
+    encounters = commands.add_parser("encounter-replay", help="Check potential mid-turn reminders on completed turns")
+    encounters.add_argument("--turn", required=True, action="append", type=int, help="Repeat in increasing order")
+    encounters.add_argument("--show-text", action="store_true", help="Print private historical lead previews")
     start = commands.add_parser("start", help="Open a bounded silent window starting with the next room turn")
     start.add_argument("--turns", type=int, default=20)
     start.add_argument("--hours", type=int, default=48)
@@ -201,6 +204,9 @@ def run(state, args):
         if args.operation.startswith("live-"):
             from . import recall_live_trial
             return recall_live_trial.run(state, thread, args)
+        if args.operation == "encounter-replay":
+            from .recall_encounter_replay import run as rehearse
+            return rehearse(state, thread, args)
         if args.operation == "compare":
             from .recall_compare import compare
             return compare(state, thread, args)
