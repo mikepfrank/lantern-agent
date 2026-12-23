@@ -2,11 +2,13 @@
 
 ## Development branch · automatic recall
 
-**Mid-turn candidate, December 23, 2026.** The [opt-in extension](RECALL.md#mid-turn-reminders) is on this branch only. The installed worker and existing trial remain opening-only. Check the private trial notes for the recent heartbeat replay. Before changing Lantern's view, notify Mike and arrange a separate window. Keep main unchanged. A new window requires explicit `live-start --mid-turn` after the old one expires or is stopped. Verify the resulting flag and request receipts.
+**Live mid-turn trial, December 23, 2026.** Mike approved release `61bf7e6` from this branch. The idle guard admitted the worker after turn 964. All 140 package members matched the tested release. The Linux suite passed 1,074 tests with 10 skips. Trial 2 opened at 17:29:13 UTC with [mid-turn checking enabled](RECALL.md#mid-turn-reminders) starting at turn 965. It ends after 20 reminder-bearing turns or at 17:29:13 UTC on December 25, whichever comes first. No plan notes designated. The prior release was `94cb164`.
+
+Let ordinary interactions and heartbeats supply the first opportunities. Keep earlier cases out of the room so the live evaluation remains independent. Check `lantern recall live-status --results` against subsequent replies and actions. A usable request alone does not establish that Lantern noticed the reminder. See the private evaluation notes for calibration cases. Use `lantern recall live-stop` to stop new reminders. Leave main separate.
 
 **Visible trial, December 22, 2026.** Mike approved a worker-only trial from `codex/automatic-recall`. Keep this branch separate from main. The idle guard admitted release `94cb164` after turn 950. Trial 1 opened at 20:09:36 UTC with a limit of 20 admissions or 48 hours. All 136 package members matched the tested release. The Linux suite passed 1,026 tests with 10 skips. The web process stayed up. The prior worker was `af3a20f`.
 
-Use [the live controls](RECALL.md#visible-opening-trial) to check the current state or stop delivery immediately. Reminders only appear on the opening request of an eligible pinned rolling turn. No designated notes, mid-turn delivery or new model calls for this trial. Confirm actual use by matching live receipts to responses and actions. Keep the six prior silent turns separate. Do not use the main-only updater to install a branch revision. Draft PRs based on main will omit the trial code.
+Trial 1 checked only the opening request. It closed after turn 964 with zero admissions. Use `lantern recall live-status --trial 1 --results` for its original timings. Keep the six prior silent turns separate. Do not use the main-only updater to install a branch revision. Draft PRs based on main will omit the trial code.
 
 **Offline comparison, December 22, 2026.** [Paired replay](RECALL.md#comparing-retrieval-policies-offline) compared the revised retrieval rules against the original collector. Check the private evaluation notes for the detailed cases.
 
