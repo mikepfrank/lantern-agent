@@ -166,6 +166,7 @@ def _subjects(text):
 class _Record:
     row: dict
     cue: str
+    position: int
     anchor: str
     correction: bool
     sentence: str
@@ -228,7 +229,7 @@ def prepare(rows):
                            and (_REVERSAL.search(entry) or _RESULT.search(entry)) else "")
             if key[0] == "subject" and key[1].startswith("omega=") and not _EXPONENT.search(paragraph):
                 excerpt = ""
-            records[key].append(_Record(row, cue, excerpt, revision, _sentence(body, pos, cue)))
+            records[key].append(_Record(row, cue, pos, excerpt, revision, _sentence(body, pos, cue)))
     return _Index(rows, records)
 
 
@@ -301,7 +302,8 @@ def _prior_work(key, hits, oldest, diagnostics):
         score = (bool(_STUDY.search(sentence)), receipt, row["turn"])
         if score > priority:
             priority = score
-            best = dict(row, reason="prior_work", cue=h.cue, anchor=sentence)
+            best = dict(row, reason="prior_work", cue=h.cue, anchor=sentence,
+                        match=dict(cue_type=key[0], cue_offset=h.position, cue_length=len(h.cue)))
     if best:
         diagnostics.add("prior_work")
         if priority[1]:
@@ -378,7 +380,8 @@ def _best(key, records, oldest, diagnostics):
                    for other in related for later in records.get(other, ())):
                 break
             reason = {"post": "post_reference", "page": "page_reference"}.get(key[0], "subject")
-            lead = dict(hit.row, reason=reason, cue=hit.cue, anchor=hit.anchor, revised_passage=hit.correction)
+            lead = dict(hit.row, reason=reason, cue=hit.cue, anchor=hit.anchor, revised_passage=hit.correction,
+                        match=dict(cue_type=key[0], cue_offset=hit.position, cue_length=len(hit.cue)))
             if hit.correction or _OPEN.search(hit.anchor):
                 return recent or lead
             if reversed_claim and (_FINDING.search(hit.anchor) or _RESULT.search(hit.anchor)):
@@ -411,7 +414,7 @@ def matches(signal, rows, oldest, *, diagnostics=None):
         for k in direct:
             if k in index.records:
                 hit = _best(k, index.records, oldest, diagnostics)
-                return [hit] if hit else []
+                return [dict(hit, direct_key=True)] if hit else []
     # A slash in prose might denote a relative path, unit or ratio. Require a
     # confirmed repository identity before promoting such a string to a cue.
     for k, _, _ in _subjects(text):

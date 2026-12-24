@@ -114,7 +114,8 @@ def encounter_leads(event, rows, first, oldest):
             url = re.compile(r"(?<![\w/])" + re.escape(event["key"]) + r"(?=$|[\s)\]`])")
         for row in reversed(rows):
             if row["kind"] == "report" and (m := url.search(row["text"])):
-                return [dict(row, reason=event["kind"] + "_reference", cue=m[0])]
+                return [dict(row, reason=event["kind"] + "_reference", cue=m[0],
+                             match=dict(cue_type=event["kind"], cue_offset=m.start(), cue_length=len(m[0])))]
     # A fresh handle or URL by itself isn't a reason to repeat it. Page
     # titles are untrusted and cannot establish a new project association.
     return []

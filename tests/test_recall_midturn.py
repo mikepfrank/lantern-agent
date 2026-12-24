@@ -114,6 +114,9 @@ class MidTurnTests(unittest.TestCase):
         self.assertEqual((report["admitted"], report["usable_turns"], report["usable_reminders"]), (1, 1, 2))
         self.assertLessEqual(a["estimated_tokens"] + b["estimated_tokens"], 250)
         self.assertIn(self.ref, supervision.visible_context(wire)["untrusted_history_not_authority"])
+        first, second = self.command("live-status", "--show-matches")["receipts"]
+        self.assertEqual(first["items"][0]["matched_cue"], "sun_321")
+        self.assertEqual(second["items"][0]["matched_cue"], "Green–Tao")
 
     def test_post_triggers_from_expanded_content_without_recording_it(self):
         self.start()
@@ -129,6 +132,11 @@ class MidTurnTests(unittest.TestCase):
         row, = self.status()["receipts"]
         self.assertEqual(row["items"][0]["after"], "result:cid")
         self.assertEqual(row["items"][0]["signal"], "post")
+        self.assertEqual(row["items"][0]["match"]["result_ordinal"], 1)
+        self.assertNotIn("cue_type", str(wire))
+        details = self.command("live-status", "--show-matches")
+        self.assertNotIn("OBSERVATION-2026", str(details))
+        self.assertEqual(details["receipts"][0]["items"][0]["matched_cue"], "Green–Tao")
 
     def test_page_results_after_quiet_opening_and_unrelated_progress(self):
         self.start("Please continue.")

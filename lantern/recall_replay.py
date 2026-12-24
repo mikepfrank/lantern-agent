@@ -10,6 +10,7 @@ from .history_vectors import SemanticUnavailable
 from . import recall_index as index
 from . import recall_sources as sources
 from . import recall_threads
+from .recall_diagnostics import match_details
 from .recall_rank import rank, terms
 
 
@@ -112,6 +113,8 @@ def lead(row, query, oldest, *, event=None, edge=False):
                 phase="encounter" if event else "opening", oldest=oldest, preview=line)
     if event and event.get("ref"):
         item["after"] = event["ref"]
+    if details := match_details(row, event):
+        item["match"] = details
     return item
 
 

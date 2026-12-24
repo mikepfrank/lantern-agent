@@ -2,7 +2,9 @@
 
 ## Development branch · automatic recall
 
-**Stage 1 candidate, December 23, 2026.** The branch now distinguishes earlier work from a visible topic mention, verifies published notification cues, and uses local semantic fallback for paraphrases. See [the trial guide](RECALL.md#mid-turn-reminders) for evidence rules, cache refresh and diagnostics. Maintain the existing trial limits and keep this branch separate from main. Check the installed worker revision before interpreting trial results. Earlier admissions have no diagnostic codes.
+**Branch work, December 24, 2026 UTC.** The [private match diagnostics](RECALL.md#inspecting-a-match) have not been deployed. Selection and delivery rules stay unchanged. The [retrieval and relevance trial](RECALL.md#proposed-retrieval-and-relevance-trial) is a design proposal. Do not reuse an earlier embedding pilot's permission for a new hosted experiment.
+
+**Stage 1 deployment, December 23, 2026.** Release `949d6c0` entered service after turn 980. All 143 package members matched the tested release. The local index was refreshed through turn 980. Trial 2 continued without a reset. The worker distinguishes earlier work from a visible topic mention, verifies published notification cues, and uses local semantic fallback for paraphrases. See [the trial guide](RECALL.md#mid-turn-reminders). Keep this branch separate from main and check the worker revision before interpreting results. Pre-Stage 1 checks lack diagnostic codes.
 
 **Live mid-turn trial, December 23, 2026.** Mike approved release `61bf7e6` from this branch. The idle guard admitted the worker after turn 964. All 140 package members matched the tested release. The Linux suite passed 1,074 tests with 10 skips. Trial 2 opened at 17:29:13 UTC with [mid-turn checking enabled](RECALL.md#mid-turn-reminders) starting at turn 965. It ends after 20 reminder-bearing turns or at 17:29:13 UTC on December 25, whichever comes first. No plan notes designated. The prior release was `94cb164`.
 

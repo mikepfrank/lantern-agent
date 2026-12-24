@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
-from .recall_rank import _fold, terms
+from .recall_rank import _fold, terms, word_match
 
 
 _GENERIC = frozenset("""
@@ -40,6 +40,7 @@ class _Evidence:
     corrected: bool
     pending: bool
     coverage: int
+    project: tuple = ()
 
     @property
     def priority(self):
@@ -142,6 +143,8 @@ def _finding(row, subject, *, slug=None):
             hit.update(re.findall(r"\b(?:\d+|no)\b", _fold(excerpt)))
             evidence = _Evidence(row, excerpt, hit, corrected, pending, len(overlap))
             if not best or evidence.priority > best.priority:
+                if repo:
+                    evidence.project = (slug or scoped).search(_fold(excerpt)).span()
                 best = evidence
     return best
 
@@ -222,7 +225,11 @@ def milestones(query, rows, *, oldest):
         if hit.row["kind"] == "question":
             break  # An unmarked operator correction can retire, never promote, a claim.
         if not any(hit.repeats(other) for other in visible):
-            selected.append(dict(hit.row, reason="milestone", anchor=hit.excerpt))
+            trace = word_match(hit.excerpt, subject[1], subject[2])
+            if hit.project:
+                start, stop = hit.project
+                trace.update(cue_type="project", cue_offset=start, cue_length=stop-start)
+            selected.append(dict(hit.row, reason="milestone", anchor=hit.excerpt, match=trace))
             visible.append(hit)
         if hit.corrected or len(selected) == 2:
             break

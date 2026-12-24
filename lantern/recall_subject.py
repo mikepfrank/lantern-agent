@@ -117,8 +117,9 @@ def repository_leads(event, rows, *, first=True, oldest=None):
             hits.append(dict(r, reason="identifier" if landing else "subject", landing=landing))
         elif r["kind"] == "report" or r.get("is_report_chunk"):
             for evidence, cue, pattern in matches.get(r["turn"], ()):
-                if pattern.search(_fold(r["text"])):
-                    hits.append(dict(r, reason="subject", related_ref=evidence["ref"], cue=cue))
+                if m := pattern.search(_fold(r["text"])):
+                    hits.append(dict(r, reason="subject", related_ref=evidence["ref"], cue=cue,
+                                     match=dict(cue_type="path", cue_offset=m.start(), cue_length=len(m[0]))))
                     break
     # A real finding is preferable to a page link. Within each class prefer
     # the most recent record, even when that choice will be suppressed.

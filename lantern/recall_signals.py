@@ -74,7 +74,7 @@ def _search(args, result):
             or result.get("source") not in ("mwmbl", "wikipedia", "crossref")
             or result.get("source") != args.get("source", "mwmbl")):
         return
-    for hit in hits:
+    for ordinal, hit in enumerate(hits, 1):
         if not isinstance(hit, dict) or not isinstance(hit.get("url"), str):
             continue
         url = hit["url"]
@@ -86,7 +86,7 @@ def _search(args, result):
         if isinstance(title, str) and isinstance(snippet, str) and not sources.sensitive(key):
             text = _cue(title + "\n" + snippet)
             if text:
-                yield dict(kind="search", key=key, text=text)
+                yield dict(kind="search", key=key, text=text, result_ordinal=ordinal)
 
 
 def _page(args, result):
@@ -121,7 +121,7 @@ def _posts(tool, args, result):
             return
     expanded = result.get("post_content") == "current_turn"
     matched = False
-    for post in posts:
+    for ordinal, post in enumerate(posts, 1):
         if not isinstance(post, dict) or not _id(post.get("id")):
             continue
         if expanded and not _matches(post, relation, anchor, args):
@@ -132,7 +132,7 @@ def _posts(tool, args, result):
         if expanded and not text:
             continue
         matched = True
-        yield dict(kind="post", key=post["id"], text=text)
+        yield dict(kind="post", key=post["id"], text=text, result_ordinal=ordinal)
     if matched and relation == "timeline" and (account := sources._account(args, result)):
         yield account
 

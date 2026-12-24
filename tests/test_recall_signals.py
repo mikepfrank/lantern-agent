@@ -117,6 +117,10 @@ class SignalTests(unittest.TestCase):
             {"title": "Internal", "url": "https://127.0.0.1/"}]}
         hit, = signals(pair("web_search", {"query": "unrelated"}, result), 0)
         self.assertEqual((hit["kind"], hit["key"], hit["text"]), ("search", URL, "Comet orbit " + BODY))
+        self.assertEqual(hit["result_ordinal"], 1)
+        result["untrusted_search_results"].reverse()
+        hit, = signals(pair("web_search", {"query": "unrelated"}, result), 0)
+        self.assertEqual(hit["result_ordinal"], 3)
         self.assertFalse(signals(pair("web_search", {"query": "x", "source": "crossref"}, result), 0))
         result = {"source": "crossref", "untrusted_search_results": [{"title": "Orbit", "url": URL}]}
         hit, = signals(pair("web_search", {"query": "x", "source": "crossref"}, result), 0)

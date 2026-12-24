@@ -16,7 +16,7 @@ _HEARTBEAT = "Scheduled heartbeat. You may pursue your own priorities or finish 
 _RESULT = re.compile(r"result:([A-Za-z0-9_-]{1,512})")
 
 
-def _opening(state, thread, turn):
+def _opening(state, thread, turn, diagnostics=None):
     """Reject mixed batches, approval deliveries and late steering, even after ranking."""
     with read_only(state / "chat.sqlite") as chat:
         events = chat.execute("""SELECT e.id,e.role,e.text,i.steered,a.event_id AS approval
@@ -29,7 +29,13 @@ def _opening(state, thread, turn):
         return
     if all(e["role"] == "operator" for e in events):
         body = "\n".join(e["text"] for e in events)
-        if body.strip() and not sources.sensitive(body) and not restricted(body):
+        if sources.sensitive(body):
+            return
+        if restricted(body):
+            if diagnostics is not None:
+                diagnostics.add("authority_language")
+            return
+        if body.strip():
             return "operator", body[-1600:], tuple(e["id"] for e in events)
     elif len(events) == 1 and events[0]["role"] == "system" and events[0]["text"] == _HEARTBEAT:
         return "heartbeat", "", (events[0]["id"],)
@@ -120,7 +126,7 @@ def select(state, thread, turn, oldest, recent, plan_notes, *, capture=None, dia
     diagnostics = diagnostics if diagnostics is not None else set()
     try:
         state = Path(state)
-        opening = _opening(state, thread, turn)
+        opening = _opening(state, thread, turn, diagnostics)
         if not opening:
             diagnostics.add("opening_excluded")
             return []

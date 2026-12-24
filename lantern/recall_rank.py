@@ -37,6 +37,19 @@ def terms(text):
             if (len(w) >= 3 or len(w) == 2 and w.isdigit()) and w not in _COMMON}
 
 
+def word_match(text, words, required):
+    """Record positions in the historical tokens, never the query or the spellings."""
+    first, mandatory = {}, {}
+    for i, token in enumerate(_WORD.findall(_fold(text))):
+        if token in words:
+            first.setdefault(token, i)
+        # A short number or acronym may be required even when omitted from scoring.
+        if token in required:
+            mandatory.setdefault(token, i)
+    return dict(query_terms=len(words), shared_terms=len(first), required_count=len(mandatory),
+                indices=list(first.values())[:64], required=list(mandatory.values())[:64])
+
+
 def _url_key(url):
     try:
         parts = urlsplit(url)
@@ -178,6 +191,8 @@ def rank(query, passages, *, encounter=False, limit=12):
         refs.add(row["ref"])
         if resource:
             resources.add(resource)
+        if row["reason"] in ("lexical", "semantic"):
+            row["match"] = word_match(row["text"], words, names | {w for w in words if w.isdigit()})
         results.append(row)
         if len(results) == limit:
             break

@@ -6,7 +6,7 @@ from . import recall_similar
 from .recall_authority import AUTHORITY
 from .recall_continuity import _FINDING, _GENERIC, _REVISION
 from .recall_match import _ACQUIRED, _ACTIVITY_ERROR, _KNOWN, _STUDY, _UNCERTAIN, _about_lantern, _subjects, recalled
-from .recall_rank import _fold, terms
+from .recall_rank import _fold, terms, word_match
 from .recall_sources import sensitive
 
 
@@ -114,5 +114,6 @@ def related(state, thread, query, rows, oldest, diagnostics, deadline):
         diagnostics.add("visible_work")
         return
     if best:
+        best["match"] = word_match(best["anchor"], words, required)
         diagnostics.add("semantic")
     return best

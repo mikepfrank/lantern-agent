@@ -10,6 +10,7 @@ import re
 import sqlite3
 
 from .recall_index import now
+from .recall_diagnostics import explain, validated
 
 
 _REF = re.compile(r"(?:room|annotation):[1-9][0-9]*|ruling:[1-9][0-9]*:[1-9][0-9]*|"
@@ -26,7 +27,7 @@ _LABELS = {
 # Keep the original timing schema readable by the previous branch release.
 # No free-form strings, identifiers, prompts or snippets enter this table.
 _CODES = frozenset("""
-    opening_excluded no_snapshot no_signal no_match no_subject restricted
+    opening_excluded authority_language no_snapshot no_signal no_match no_subject restricted
     visible_subject visible_work correction known duplicate recent repeated_read visible unchanged
     no_evidence unsafe stale manual_lookup prior_work receipt semantic
     vector_offline vector_deadline vector_scored vector_empty
@@ -44,6 +45,8 @@ def add_commands(commands):
     status = commands.add_parser("live-status", help="Check live admissions and usable requests")
     status.add_argument("--trial", type=int)
     status.add_argument("--results", action="store_true", help="Include references and request IDs without text")
+    status.add_argument("--show-matches", action="store_true",
+                        help="Include results and private matched terms from verified historical sources")
 
 
 def _setup(db):
@@ -206,6 +209,8 @@ def _metadata(item):
     for k in ("edge_lookup", "tentative", "pointer_only"):
         if item.get(k) is True:
             data[k] = True
+    if match := validated(item.get("match")):
+        data["match"] = match
     if "ref" not in data or "fingerprint" not in data:
         raise ValueError("Missing history reference or fingerprint.")
     return data
@@ -407,4 +412,8 @@ def run(state, thread, args):
                 window = _window(db, thread)
         elif operation != "live-status":
             raise ValueError("Unknown live recall command.")
-        return _report(db, window, instant, getattr(args, "results", False))
+        show = operation == "live-status" and getattr(args, "show_matches", False)
+        report = _report(db, window, instant, show or getattr(args, "results", False))
+    if show:
+        explain(state, thread, report.get("receipts", ()))
+    return report
