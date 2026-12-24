@@ -16,7 +16,7 @@ def validated(trace):
         return {}
     data = {}
     for key in ("offset", "cue_offset", "cue_length", "query_terms", "shared_terms", "required_count",
-                "result_ordinal"):
+                "result_ordinal", "rank", "pool"):
         value = trace.get(key)
         if type(value) is int and 0 <= value < 2**31:
             data[key] = value
@@ -53,6 +53,9 @@ def match_details(row, event):
 
 def _resolve(item, row, text):
     trace = validated(item["match"])
+    if "rank" in trace:
+        item["match_status"] = "source_verified"
+        return
     details = {}
     # Excerpts may start inside a URL. Locate private parameters before slicing.
     hidden = {word for url in _URL.findall(text) for suffix in re.split("[?#]", url, 1)[1:]

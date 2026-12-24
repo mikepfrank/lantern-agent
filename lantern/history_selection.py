@@ -27,6 +27,48 @@ _EXACT_RESULTS = frozenset({
 _DIAGNOSTICS = frozenset({"error", "error_code", "judgment", "question", "review_id"})
 
 
+def hosted_safe_text(text):
+    from .recall_sources import sensitive
+    return not sensitive(text) and "view_pdf_page" not in text.casefold()
+
+
+def hosted_private_turns(db, through="9999"):
+    """Locate private archive turns in the same snapshot used for passage selection."""
+    from .history_vectors import SemanticUnavailable
+    if not db.execute("SELECT 1 FROM sqlite_temp_master WHERE name='native_turn_links'").fetchone():
+        raise SemanticUnavailable("Cannot check private sources without tool history. Use history_search.")
+    # Use the next completed turn (or in live mode the current turn) for
+    # unlinked archive calls only to exclude records, never for attribution.
+    calls = db.execute("""SELECT h.source,h.tool,h.text,coalesce(h.turn, (SELECT b.id FROM chat.batches b
+        WHERE b.finished_at IS NOT NULL AND stamp(b.finished_at)>=h.at ORDER BY b.id LIMIT 1),
+        (SELECT id FROM chat.batches WHERE status='active' AND ?='9999')) AS turn
+        FROM history h WHERE h.source='call' AND h.tool IN ('read_heritage','view_pdf_page')
+        AND h.at<=?""", (through, through))
+    private = set()
+    for row in calls:
+        if row["tool"] == "view_pdf_page":
+            # A public PDF need not exclude a whole turn. Treat missing source
+            # paths conservatively. Decode JSON escapes before checking the path.
+            try:
+                path = json.loads(_visible_text(row))["path"]
+            except (ValueError, TypeError, KeyError, RecursionError):
+                path = None
+            if isinstance(path, str) and path and "heritage" not in path.casefold():
+                continue
+        private.add(row["turn"])
+    return private
+
+
+def _hosted_record(row, private_turns):
+    # Screen the whole source before applying offsets or splitting into passages.
+    # An unlinked native call might belong to an archive turn. Keep its
+    # diagnostics in exact lookup when we cannot prove the separation.
+    if private_turns and row["turn"] is None and row["source"] in ("call", "result"):
+        return False
+    return (row["tool"] not in {"read_heritage", "view_pdf_page"}
+            and row["turn"] not in private_turns and hosted_safe_text(row["text"]))
+
+
 def _mark_path(db, thread):
     binding = db.execute("SELECT thread_id FROM chat.room WHERE id=1").fetchone()
     if not thread or not binding or binding[0] != thread:
@@ -117,7 +159,7 @@ def _eligible_ranges(row, *, manual):
     return [(0, len(text))]
 
 
-def mark_passage(db, thread, args, cutoff):
+def mark_passage(db, thread, args, cutoff, *, private_turns=None):
     """Store a span and its fingerprint. Retries return the original selection time."""
     if cutoff != "9999":
         return {"error": "Passages can only be marked in the current room history."}
@@ -125,6 +167,8 @@ def mark_passage(db, thread, args, cutoff):
     row = db.execute("SELECT * FROM history WHERE ref=? AND at<=?", (args["ref"], cutoff)).fetchone()
     if row is None:
         return {"error": "This reference is missing. Open an original history record and retry."}
+    if private_turns is not None and not _hosted_record(row, private_turns):
+        return {"error": "This record is excluded from hosted semantic search. Use history_search or history_open."}
     offset = args.get("offset", 0)
     limit = args.get("length", MAX_PASSAGE)
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_PASSAGE:
@@ -182,7 +226,7 @@ def approved_file_import_passages(db, since, through):
         yield _passage(row, 0, len(summary))
 
 
-def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", until="9999"):
+def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", until="9999", private_turns=None):
     """Filter by original event date. Historical replays also bound the date of the mark."""
     marked = _marked_ranges(_mark_path(db, thread), thread, cutoff)
     db.execute("CREATE TEMP TABLE IF NOT EXISTS selected_refs(ref TEXT PRIMARY KEY)")
@@ -220,6 +264,8 @@ def candidate_passages(db, thread, cutoff, *, include_messages=False, since="", 
         WHERE at BETWEEN ? AND ? AND (auto_candidate OR ref IN (SELECT ref FROM selected_refs))
         ORDER BY at,kind,seq,ref"""
     for row in db.execute(sql, (thread, through, *sorted(_GRANTS), since, through)):
+        if private_turns is not None and not _hosted_record(row, private_turns):
+            continue
         spans = set()
         if row["auto_candidate"]:
             for a, b in _eligible_ranges(row, manual=False):

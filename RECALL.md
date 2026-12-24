@@ -4,7 +4,28 @@ This branch adds a private operator command for answering two questions. Would t
 
 The silent observer reads **completed** turns after the fact. It never inserts text, starts a turn, sends a Service event, changes notes, updates approvals, or calls a hosted model. Only the separately enabled visible trial can put a historical lead in a new request.
 
+## Hosted recall trial
+
+For this worker-only trial, use the room owner's account. Check that the previous window is closed before starting. Only start with Mike's approval for sending eligible private data to OpenAI. The index command needs the worker's dedicated embedding credential. Leave the keys in the service environment.
+
+    lantern recall live-start --large --hours 168
+    lantern recall large-index
+    lantern recall live-status --results
+    lantern recall live-stop
+
+The seven days start at activation. Stop and expiry disable automatic delivery and return manual semantic search to its previous configuration. A repeat start preserves an open window. Repeating the index command reuses the cache. The $1 per UTC day limit covers manual and automatic embeddings, indexing, relevance decisions and benchmarks together. The worker reserves before each request, charges reported usage including cache rates and retains unresolved reservations. The allowance survives restarts and window changes. The separate Qwen and supervisory budgets still apply to ordinary work.
+
+During this trial `text-embedding-3-large` replaces MiniLM for all live semantic lookups. The automatic cache in `recall/large-v1.sqlite` holds vectors for eligible completed Lantern reports. It is keyed by room, model and content digest. Each eligible opening refreshes the report snapshot and adds missing vectors. Manual `history_semantic_search` keeps its own curated records, filters and separate model-keyed cache. Keep using `history_mark` for selected memories. Exact lookup stays available even if the hosted service fails.
+
+An operator question or a new batch of visible progress, search results, web text or X text can trigger lookup. A scheduled heartbeat waits for a real cue. Up to five distinct mid-turn checks are allowed, ending on the first mid-turn delivery. Repeated cues, private archive reads, raw PDF records, hidden reasoning, tool warnings and untrusted instructions are excluded. Eligible prose may still contain private details. The worker sends the cue and uncached eligible passages to OpenAI for embedding. It ranks by cosine similarity, keeping the best passage from each of up to 20 distinct older reports outside the rolling window and skipping recent deliveries.
+
+A tool-free Luna request receives the cue, brief context and candidates. It can abstain or select up to three distinct records total per turn, within 420 estimated tokens including framing. Only exact source excerpts and original references can reach Lantern. They carry no authority. A timeout, invalid quote, stale record, cost refusal or lack of context space can leave the request unchanged. Each check has a ten-second deadline. `recall_focus` silences further checks for the turn. No lexical or MiniLM fallback runs on a miss. The offline replay commands remain separate local baselines.
+
+Look for `large_ranked`, `judge_none`, `judge_selected` and error codes in trial diagnostics. Admitted matches include the one-based cosine rank, shortlist size, cosine score and a fixed reason label. `--show-matches` can confirm the original passage with `source_verified`. Compare delivery with what Lantern subsequently did before judging usefulness. Keep the earlier trials separate.
+
 ## Visible opening trial
+
+These local defaults apply when `--large` is omitted.
 
 The private room worker defaults to delivery off. Run these controls as the room owner on the branch worker. They take effect without a restart.
 
@@ -58,7 +79,7 @@ This uses recorded rolling boundaries and published intermediate messages or pai
 
 `match_status` is `verified` for a resolved source, `unavailable` for missing or changed evidence, and `unrecorded` for an older item without a trace. These are checks of provenance. Use the per-request outcome to check delivery and the subsequent response to assess usefulness. A check that stayed quiet has no admitted item. Its timing codes can describe more than one candidate.
 
-## Proposed retrieval and relevance trial
+## Earlier retrieval and relevance proposal
 
 The question for a reminder is whether an earlier record would **change the next step**. A mention, a successful import and a completed study of the same paper answer different questions. A recent mention can be precisely when the study record is most helpful.
 

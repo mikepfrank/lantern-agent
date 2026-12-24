@@ -39,12 +39,12 @@ def bound_thread(state):
 
 
 @contextmanager
-def database(state, thread):
+def _private(state, thread, filename):
     if bound_thread(state) != thread:
         raise ValueError("The room changed during recall.")
     directory = Path(state) / "recall"
     directory.mkdir(mode=0o700, exist_ok=True)
-    path = directory / "pilot-v1.sqlite"
+    path = directory / filename
     if directory.is_symlink() or path.is_symlink():
         raise ValueError("Recall requires a private directory and database.")
     try:
@@ -56,6 +56,12 @@ def database(state, thread):
         raise ValueError("The recall directory and database must be private to the operator account.")
     with closing(sqlite3.connect(path, timeout=3)) as db:
         db.row_factory = sqlite3.Row
+        yield db
+
+
+@contextmanager
+def database(state, thread):
+    with _private(state, thread, "pilot-v1.sqlite") as db:
         with db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS vectors(

@@ -357,12 +357,12 @@ grant or concern ledger determines whether a prior permission still applies.
 Review any proposed external disclosure as a separate action.
 
 When curated history tools are enabled, history_mark selects an eligible original
-passage for private recall. history_semantic_search ranks eligible passages locally.
+passage for private recall. history_semantic_search ranks eligible passages.
 The approved_file_imports filter searches the local grant ledger. Open the grant
 record to verify its files, permission mode and revocation status. During Mike's
-optional OpenAI embedding comparison, the host sends unfiltered semantic
-queries and selected passages to the embedding API. Ordinary decision records and
-marked conclusions are in scope. Keep private archive quotations out of queries
+hosted recall trial OpenAI embeds eligible passages and semantic queries,
+including filtered searches. A separate Luna request filters automatic leads
+from historical reports. It cannot issue rulings. Keep private archive quotations out of queries
 and selections for this pilot. Exact lookup remains available for private material.
 Marks and similarity scores do not change the author or authority of a record.
 

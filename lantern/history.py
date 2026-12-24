@@ -4,12 +4,13 @@ from datetime import date, datetime, time
 from pathlib import Path
 import re
 import sqlite3
-from time import perf_counter
+from time import monotonic, perf_counter
 from zoneinfo import ZoneInfo
 
 from . import history_shadow
 from .history_records import history_records, record_metadata, utc_stamp
-from .history_selection import MAX_PASSAGE, approved_file_import_passages, candidate_passages, mark_passage
+from .history_selection import (MAX_PASSAGE, approved_file_import_passages, candidate_passages,
+                                hosted_private_turns, hosted_safe_text, mark_passage)
 from .history_vectors import SemanticUnavailable, search_passages
 from .local_time import CENTRAL_ZONE
 
@@ -53,15 +54,16 @@ HISTORY_TOOLS = [
 
 CURATED_HISTORY_TOOLS = [
     _tool("history_mark", "Select a passage from an existing room record for later meaning-based search. "
-          "Copy its original ref and an optional character offset from history_open. During the operator's "
-          "hosted comparison, selected passages may also go to OpenAI. Keep private archive quotations out.", {
+          "Copy its original ref and an optional character offset from history_open. During hosted trials, "
+          "eligible marked text can go to OpenAI. Keep secrets and private archive quotations out.", {
               "ref": _REF, "offset": _integer(0, 2**31-1), "length": _integer(1, MAX_PASSAGE)}, ["ref"]),
     _tool("history_semantic_search", "Find related passages among selected memories and important receipts. "
-          "Open a match with history_open to verify the original. During the hosted comparison, OpenAI also "
-          "receives unfiltered queries. Use history_search for private archive quotations or exact lookup.", {
+          "Open a match with history_open to verify the original. Hosted trials can send queries and eligible "
+          "passages to OpenAI, including filtered searches during the Large trial. Keep secrets out. "
+          "Use history_search for private archive material or exact lookup.", {
               "query": {"type": "string", "minLength": 1, "maxLength": 512},
               "filter": {"type": "string", "enum": ["approved_file_imports"], "maxLength": 21,
-                         "description": "Search local operator-approved file imports, one result per grant. "
+                         "description": "Search operator-approved file imports, one result per grant. "
                          "Use this to check which files were approved and whether permission was once or standing."},
               "since": _DATE, "until": _DATE, "limit": _integer(1, 20)}, ["query"]),
 ]
@@ -230,29 +232,51 @@ def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None,
             since = _date_bound(arguments["since"], False) if "since" in arguments else ""
             if since > until:
                 raise _BadLookup("since must be on or before until.")
+        live = cutoff is None and index_dir is None and not include_messages
+        hosted = False
+        if live and name in ("history_mark", "history_semantic_search"):
+            from .recall_meter import enabled
+            hosted = enabled(state, thread)
+            if hosted and name == "history_semantic_search" and not hosted_safe_text(arguments["query"]):
+                raise _BadLookup("This query is excluded from hosted search. Use history_search.")
         filtered = arguments.get("filter") == "approved_file_imports"
         open_grant = name == "history_open" and arguments["ref"].startswith("file-grant:")
         with history_records(state, thread, index_dir, annotation_cutoff=min(through, until),
                              include_file_grants=filtered or open_grant) as (db, warnings):
+            private_turns = hosted_private_turns(db) if hosted else None
+            if hosted and private_turns:
+                links = db.execute("""SELECT turn FROM turn_links WHERE call_id=? UNION
+                                      SELECT id FROM chat.batches WHERE status='active'""", (call_id,))
+                if any(link[0] in private_turns for link in links):
+                    raise _BadLookup("Use history_search or history_open during a private archive turn.")
             if filtered:
-                passages = list(approved_file_import_passages(db, since, min(through, until)))
+                passages = [p for p in approved_file_import_passages(db, since, min(through, until))
+                            if not hosted or hosted_safe_text(p["text"])]
             elif name == "history_semantic_search":
                 passages = list(candidate_passages(db, thread, through, since=since, until=until,
-                                                   include_messages=include_messages))
+                                                   include_messages=include_messages, private_turns=private_turns))
             else:
                 if name == "history_mark":
-                    result = mark_passage(db, thread, arguments, through)
+                    result = mark_passage(db, thread, arguments, through, private_turns=private_turns)
                 else:
                     handler = _search if name == "history_search" else _open
                     result = handler(db, arguments, through)
                 return {"notice": NOTICE, "warnings": warnings, **result}
-        # Release the room snapshot before running local inference.
+        # Release the room snapshot before any inference. Historical replay stays offline.
         directory = Path(index_dir) if index_dir is not None else Path(state) / "history-index"
         query, limit = arguments["query"], arguments.get("limit", 8)
         ticket = None
-        if not filtered and cutoff is None and index_dir is None and not include_messages:
+        if live and not hosted and not filtered:
             ticket = history_shadow.start_comparison(state, thread, query, passages, limit, call_id=call_id)
-        if ticket is None:
+        if hosted:
+            from .recall_large import LargeEncoder
+            encoder = LargeEncoder(state, thread, purpose="manual", deadline=monotonic() + 45)
+            if passages:
+                result = search_passages(directory, thread, query, passages, limit, embedder=encoder)
+            else:
+                result = {"matches": [], "semantic": {"model": encoder.identity, "candidate_passages": 0,
+                                                       "new_vectors": 0, "reused_passages": 0}}
+        elif ticket is None:
             result = search_passages(directory, thread, query, passages, limit)
         else:
             # Rank the shared subset in the same scoring pass. Lantern still receives every eligible local hit.
@@ -269,7 +293,7 @@ def history_tool(state, thread, name, arguments, *, cutoff=None, index_dir=None,
             finally:
                 history_shadow.finish_comparison(ticket, comparison, perf_counter() - started)
         if filtered:
-            result["semantic"].update(filter="approved_file_imports", comparison="local_only")
+            result["semantic"].update(filter="approved_file_imports", comparison="hosted_only" if hosted else "local_only")
         return {"notice": NOTICE, "warnings": warnings, **result}
     except (_BadLookup, SemanticUnavailable) as exc:
         return {"notice": NOTICE, "error": str(exc)}

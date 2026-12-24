@@ -5,7 +5,7 @@ import re
 
 from .clone_fetch import normalize_repository
 from .history_records import utc_stamp
-from .history_selection import _digest, _mark_path, _marked_ranges, _visible_text
+from .history_selection import _digest, _mark_path, _marked_ranges, _visible_text, hosted_private_turns
 from .page_fetch import _checked_url, _CREDENTIAL_VALUE
 from .x_api import _id, valid_username
 
@@ -221,15 +221,7 @@ def _read(db, thread, cutoff, turn, *, include_posts=False, include_imports=Fals
     marks = _marked_ranges(path, thread, through) if turn is None else {}
     # Source context is stronger than keyword matching. Reports about a
     # private archive read need not contain the word "heritage".
-    private_turns = set()
-    if turn is None:
-        # For an old call without a turn join, conservatively exclude the next
-        # completed batch by time. Never use this inference to *attribute* a fact.
-        private = db.execute("""SELECT DISTINCT coalesce(h.turn, (SELECT b.id FROM chat.batches b
-            WHERE b.finished_at IS NOT NULL AND stamp(b.finished_at)>=h.at
-            ORDER BY b.id LIMIT 1)) FROM history h
-            WHERE h.source='call' AND h.tool='read_heritage' AND h.at<=?""", (through,))
-        private_turns = {r[0] for r in private}
+    private_turns = hosted_private_turns(db, through) if turn is None else set()
     names = _TOOLS + (("x_read_post",) if include_posts and turn is not None else ())
     if include_imports and turn is None:
         names += ("import_file",)

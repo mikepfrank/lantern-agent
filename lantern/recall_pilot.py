@@ -11,6 +11,7 @@ def add_commands(parser):
     from . import recall_live_trial
     commands = parser.add_subparsers(dest="operation", required=True)
     recall_live_trial.add_commands(commands)
+    commands.add_parser("large-index", help="Cache eligible reports during an authorized Large trial")
     build = commands.add_parser("index", help="Build local vectors and source manifest from eligible history")
     replay = commands.add_parser("replay", help="Reconstruct one completed room turn privately")
     replay.add_argument("--turn", required=True, type=int)
@@ -201,6 +202,9 @@ def run(state, args):
 
     try:
         thread = index.bound_thread(state)
+        if args.operation == "large-index":
+            from .recall_semantic import warm
+            return warm(state, thread)
         if args.operation.startswith("live-"):
             from . import recall_live_trial
             return recall_live_trial.run(state, thread, args)

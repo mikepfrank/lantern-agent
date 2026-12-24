@@ -31,7 +31,7 @@ from .chat_worker import MESSAGE_TOOL, RoomReplyDelivery, serve, worker_online
 from .diagnostics import DIAGNOSTICS_TOOL, read_diagnostics
 from .heritage import HERITAGE_TOOL, read_heritage
 from .history import CURATED_HISTORY_TOOLS, HISTORY_TOOLS, history_tool
-from . import history_shadow
+from . import history_shadow, recall_meter
 from .github_tools import GITHUB_TOOLS, draft_evidence, github_tool
 from .file_grants import FileGrants
 from .clone_grants import CloneGrants
@@ -611,7 +611,9 @@ async def main(args):
             context += (
                 "\n\nUse history_mark with an original ref, offset and length to remember a useful passage. "
                 "On a later turn you can mark the conclusion of a delivered report. Keep archive excerpts "
-                "out of your selections. Your workspace notes remain available for your own summaries. "
+                "out of your selections and semantic queries. During the hosted recall trial, OpenAI "
+                "embeds eligible passages and queries, and Luna filters potential automatic reminders. "
+                "Your workspace notes remain available for your own summaries. "
                 "Use history_semantic_search for a paraphrased question about marked passages, rulings, "
                 "denials, grants or errors. For file-import permission, use filter='approved_file_imports', "
                 "open the grant, and read its filenames, mode, and revocation status. "
@@ -950,7 +952,7 @@ async def main(args):
         def background_idle():
             return (not any(thread.is_alive() for thread in settlement_threads)
                     and (room_trial.pool is None or room_trial.pool.wait(0))
-                    and history_shadow.is_idle())
+                    and history_shadow.is_idle() and recall_meter.idle())
 
         def prepare_room():
             # Register the superset once. The per-turn registry only offers

@@ -17,8 +17,9 @@ _REF = re.compile(r"(?:room|annotation):[1-9][0-9]*|ruling:[1-9][0-9]*:[1-9][0-9
                   r"(?:call|result):[A-Za-z0-9_-]{1,512}")
 _HASH = re.compile("[0-9a-f]{64}")
 _LABELS = {
+    "judge_reason": {"prior_work", "finding", "correction", "next_step"},
     "phase": {"opening", "encounter"},
-    "signal": {"thought", "search", "page", "post", "repository", "account"},
+    "signal": {"thought", "search", "page", "post", "repository", "account", "batch"},
     "kind": {"report", "mark", "question", "page", "account", "repository", "thread"},
     "reason": {"url", "account", "account_prefix", "repository", "identifier", "subject", "milestone",
                "lexical", "semantic", "prior_work", "post_reference", "page_reference", "pending"},
@@ -31,13 +32,17 @@ _CODES = frozenset("""
     visible_subject visible_work correction known duplicate recent repeated_read visible unchanged
     no_evidence unsafe stale manual_lookup prior_work receipt semantic
     vector_offline vector_deadline vector_scored vector_empty
+    large_ranked large_offline large_indexed judge_none judge_selected judge_deadline
+    judge_offline judge_http judge_input judge_response judge_incomplete judge_quote
+    paused repeated_cue
 """.split())
 
 
 def add_commands(commands):
     start = commands.add_parser("live-start", help="Enable a bounded trial of model-visible history reminders")
-    start.add_argument("--turns", type=int, default=20, help="At most 20 reminder-bearing turns")
-    start.add_argument("--hours", type=int, default=48, help="At most 48 hours")
+    start.add_argument("--turns", type=int, help="Reminder-bearing turns (default 20 for a local trial)")
+    start.add_argument("--hours", type=int, help="Local trial up to 48 hours, hosted up to 168 hours")
+    start.add_argument("--large", action="store_true", help="Opt in to hosted Large + Luna, including manual search")
     start.add_argument("--mid-turn", action="store_true",
                        help="Also allow one encounter reminder per turn in a new trial")
     start.add_argument("--plan-note", action="append", help="Optional designated notes/NAME.md for NEXT cues")
@@ -67,6 +72,8 @@ def _setup(db):
     # and request keys intact for a rollback to an opening-only worker.
     if "mid_turn" not in {r["name"] for r in db.execute("PRAGMA table_info(windows)")}:
         db.execute("ALTER TABLE windows ADD COLUMN mid_turn INTEGER NOT NULL DEFAULT 0")
+    if "large" not in {r["name"] for r in db.execute("PRAGMA table_info(windows)")}:
+        db.execute("ALTER TABLE windows ADD COLUMN large INTEGER NOT NULL DEFAULT 0")
     db.execute("""CREATE TABLE IF NOT EXISTS encounters(
         trial INTEGER, turn INTEGER, at TEXT NOT NULL, items TEXT NOT NULL,
         estimated_tokens INTEGER NOT NULL, position INTEGER, PRIMARY KEY(trial,turn)) WITHOUT ROWID""")
@@ -113,7 +120,8 @@ def _window(db, thread, trial_id=None):
         FROM windows w WHERE thread=? AND (? IS NULL OR id=?) ORDER BY id DESC LIMIT 1""",
                       (thread, trial_id, trial_id)).fetchone()
     if row:
-        return {**row, "mid_turn": "mid_turn" in row.keys() and bool(row["mid_turn"])}
+        return {**row, "mid_turn": "mid_turn" in row.keys() and bool(row["mid_turn"]),
+                "large": "large" in row.keys() and bool(row["large"])}
 
 
 def _status(window, instant):
@@ -147,9 +155,10 @@ def _eligible(db, thread, turn, *, phase, retry=False):
     if (prior and prior["trial"] != window["id"]) or (not prior and status == "filled"):
         return None
     opening = json.loads(prior["items"]) if prior else []
+    window["remaining_items"] = (3 if window["large"] else 2) - len(opening)
     window["seen_refs"] = {item["ref"] for item in opening}
     window["seen"] = {item["fingerprint"] for item in opening}
-    window["remaining_tokens"] = 250 - (prior["estimated_tokens"] if prior else 0)
+    window["remaining_tokens"] = (420 if window["large"] else 250) - (prior["estimated_tokens"] if prior else 0)
     if phase == "opening":
         # A first admission during an encounter seals the empty opening too.
         if retry:
@@ -158,7 +167,8 @@ def _eligible(db, thread, turn, *, phase, retry=False):
     claimed = db.execute("SELECT 1 FROM encounters WHERE trial=? AND turn=?", (window["id"], turn)).fetchone()
     if retry:
         return window if claimed else None
-    return window if not claimed and window["remaining_tokens"] > 0 else None
+    return window if not claimed and window["remaining_tokens"] > 0 and (
+        not window["large"] or window["remaining_items"] > 0) else None
 
 
 def active(state, thread, turn, *, phase="opening"):
@@ -174,7 +184,8 @@ def active(state, thread, turn, *, phase="opening"):
             return dict(id=window["id"], turn=turn, until_at=window["until_at"], plan_notes=json.loads(window["notes"]),
                         recent={i["fingerprint"] for i in recent} | window["seen"],
                         recent_refs={i["ref"] for i in recent}, seen_refs=window["seen_refs"],
-                        mid_turn=window["mid_turn"], remaining_tokens=window["remaining_tokens"])
+                        mid_turn=window["mid_turn"], large=window["large"], remaining_items=window["remaining_items"],
+                        remaining_tokens=window["remaining_tokens"])
     except (OSError, sqlite3.Error, ValueError):
         return None
 
@@ -222,8 +233,8 @@ def _position(value):
 
 def claim(state, thread, turn, trial_id, items, estimated_tokens, *, phase="opening", position=None):
     """Each phase spends its full framed cost, both together consume one turn slot."""
-    if (type(trial_id) is not int or type(estimated_tokens) is not int or not 1 <= estimated_tokens <= 250
-            or not isinstance(items, (list, tuple)) or not 1 <= len(items) <= 2
+    if (type(trial_id) is not int or type(estimated_tokens) is not int or not 1 <= estimated_tokens <= 420
+            or not isinstance(items, (list, tuple)) or not 1 <= len(items) <= 3
             or not _position(position)):
         return False
     try:
@@ -235,7 +246,10 @@ def claim(state, thread, turn, trial_id, items, estimated_tokens, *, phase="open
         with _ledger(state, thread, write=True) as db:
             window = _eligible(db, thread, turn, phase=phase)
             if (not window or window["id"] != trial_id or window["remaining_tokens"] < estimated_tokens
-                    or (phase == "encounter" and len(items) > 1 and window["seen_refs"])
+                    or (window["large"] and (len(items) > window["remaining_items"]
+                                             or any("judge_reason" not in item for item in sources)))
+                    or (not window["large"] and (len(items) > 2 or
+                        (phase == "encounter" and len(items) > 1 and window["seen_refs"])))
                     or refs & window["seen_refs"] or fingerprints & window["seen"]):
                 return False
             receipt = json.dumps([dict(i, phase=phase) for i in sources], separators=(",", ":"))
@@ -351,6 +365,9 @@ def _report(db, window, instant, results):
                   usable_reminders=sum(len(r["items"]) for r in receipts if r["usable"]),
                   failed_attempts=sum(not a["usable"] for r in receipts for a in r["attempts"]),
                   unsettled_turns=len({r["turn"] for r in receipts if not r["attempts"]}))
+    if window["large"]:
+        from .recall_meter import report as usage
+        report.update(large=True, hosted=usage(db, window))
     openings = [dict(row) for row in db.execute(
         "SELECT turn,result,elapsed_ms FROM openings WHERE trial=? ORDER BY turn", (window["id"],))]
     report["openings"] = dict(Counter(r["result"] for r in openings))
@@ -385,7 +402,12 @@ def run(state, thread, args):
         from .recall_sources import sensitive
         from .workspace import _parts
 
-        if not 1 <= args.turns <= 20 or not 1 <= args.hours <= 48:
+        large = getattr(args, "large", False)
+        hours = args.hours if args.hours is not None else (168 if large else 48)
+        turns = args.turns if args.turns is not None else (10000 if large else 20)
+        if large and (not 1 <= turns <= 10000 or not 1 <= hours <= 168 or args.plan_note):
+            raise ValueError("Choose up to 168 hours of hosted recall without private plan notes.")
+        if not large and (not 1 <= turns <= 20 or not 1 <= hours <= 48):
             raise ValueError("Choose 1 to 20 reminder-bearing turns and 1 to 48 hours.")
         notes = list(dict.fromkeys(args.plan_note or ()))
         if len(notes) > 8 or any(not _NOTE.fullmatch(n) or "heritage" in n.casefold() or sensitive(n) for n in notes):
@@ -399,12 +421,14 @@ def run(state, thread, args):
         if trial_id is not None and not window:
             raise ValueError("Unknown live trial for the current room.")
         if create:
+            if _status(window, instant) in ("open", "filled") and large != window["large"]:
+                raise ValueError("Stop the previous window before changing the recall model.")
             if _status(window, instant) not in ("open", "filled"):
                 first = db.execute("SELECT coalesce(max(id),0)+1 FROM chat.batches").fetchone()[0]
-                end = (datetime.fromisoformat(instant) + timedelta(hours=args.hours)).isoformat(timespec="microseconds")
-                db.execute("""INSERT INTO windows(thread,started_at,until_at,first_turn,turn_limit,notes,mid_turn)
-                            VALUES(?,?,?,?,?,?,?)""",
-                           (thread, instant, end, first, args.turns, json.dumps(notes), bool(getattr(args, "mid_turn", False))))
+                end = (datetime.fromisoformat(instant) + timedelta(hours=hours)).isoformat(timespec="microseconds")
+                db.execute("""INSERT INTO windows(thread,started_at,until_at,first_turn,turn_limit,notes,mid_turn,large)
+                            VALUES(?,?,?,?,?,?,?,?)""",
+                           (thread, instant, end, first, turns, json.dumps(notes), large or bool(args.mid_turn), large))
                 window = _window(db, thread)
         elif operation == "live-stop":
             if _status(window, instant) in ("open", "filled"):
