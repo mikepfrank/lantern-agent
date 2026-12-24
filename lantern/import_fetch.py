@@ -86,7 +86,13 @@ def _copy_body(response, output, limit):
     def header(name, default=None):
         values = response.headers.get_all(name, [])
         if len(values) > 1:
-            raise ImportFetchError("The data server returned ambiguous response headers.")
+            # Zenodo repeats Content-Type. Compare the full value including
+            # parameters, ignoring only outer HTTP whitespace. Framing and
+            # encoding headers must still occur at most once.
+            first = values[0].strip(" \t")
+            if (name != "Content-Type" or not first or any(c in first for c in ",\r\n")
+                    or any(value.strip(" \t") != first for value in values[1:])):
+                raise ImportFetchError("The data server returned ambiguous response headers.")
         return values[0].strip() if values else default
 
     if header("Content-Encoding", "identity").lower() != "identity":

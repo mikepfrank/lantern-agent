@@ -101,6 +101,40 @@ class ImportFetchTests(unittest.TestCase):
                 imports._fetch(URL, paths[:3], io.BytesIO(), 4)
             self.assertNotIsInstance(caught.exception, imports.ImportRedirectNeeded)
 
+    def test_zenodo_repeats_content_type_with_either_transfer_format(self):
+        for framing, repeated in (({"Content-Length": "4"}, "application/octet-stream"),
+                                  ({"Transfer-Encoding": "chunked"}, " application/octet-stream\t")):
+            with self.subTest(framing=framing), patch.object(imports, "_PublicConnection") as conn:
+                response = mock_response(**framing)
+                response.headers["content-type"] = "application/octet-stream"
+                response.headers["Content-Type"] = repeated
+                conn.return_value.getresponse.return_value = response
+                output = io.BytesIO()
+                self.assertEqual(imports._fetch(URL, [], output, 4), URL)
+                self.assertEqual(output.getvalue(), b"data")
+
+    def test_repeated_headers_keep_type_and_framing_guards(self):
+        for name, values, reason in (
+            ("Content-Type", ["application/pdf", "text/html"], "ambiguous"),
+            ("Content-Type", ["text/html", "application/pdf"], "ambiguous"),
+            ("Content-Type", ["application/pdf"] * 2 + ["text/plain"], "ambiguous"),
+            ("Content-Type", ["text/plain; charset=utf-8", "text/plain; charset=ascii"], "ambiguous"),
+            ("Content-Type", [""] * 2, "ambiguous"),
+            ("Content-Type", ["application/pdf, text/html"] * 2, "ambiguous"),
+            ("Content-Type", ["text/html; charset=utf-8"] * 2, "active document"),
+            ("Content-Length", ["4"] * 2, "ambiguous"),
+            ("Transfer-Encoding", ["chunked"] * 2, "ambiguous"),
+            ("Content-Encoding", ["identity"] * 2, "ambiguous"),
+            ("Content-Range", ["bytes 0-3/4"] * 2, "ambiguous"),
+        ):
+            with self.subTest(name=name, values=values):
+                response = mock_response()
+                for value in values:
+                    response.headers[name] = value
+                with self.assertRaisesRegex(imports.ImportFetchError, reason):
+                    imports._copy_body(response, io.BytesIO(), 4)
+                response.read.assert_not_called()
+
     def test_status_framing_and_size(self):
         ambiguous = mock_response(**{"Content-Length": "4"})
         ambiguous.headers["Content-Length"] = "4"
