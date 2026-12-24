@@ -76,7 +76,9 @@ class NativeProviderRouting(unittest.TestCase):
                     "output": [{"type": "message", "role": "assistant", "status": "completed",
                                 "content": [{"type": "output_text", "text": json.dumps(report)}]}]}
 
-        async def one_batch(state, store, turn, route, *, on_start, heartbeat_minutes, budget_check, background_idle):
+        async def one_batch(state, store, turn, route, *, on_start, heartbeat_minutes, budget_check,
+                            background_idle, on_idle):
+            self.assertEqual(callable(on_idle), os.environ.get("LANTERN_RECALL_RESIDENT") == "1")
             on_start()
             store.initialize_heartbeat(heartbeat_minutes)
             batch = store.claim(budget_check=budget_check)
@@ -128,12 +130,14 @@ class NativeProviderRouting(unittest.TestCase):
                 return elapsed / 1000
 
             gateway_clock.monotonic.side_effect = measured_time
-            boot()
+            with patch.dict(os.environ, LANTERN_RECALL_RESIDENT="0"):
+                boot()
             tid = store.status()["thread_id"]
             self.assertTrue(tid)
             self.assertIn("Scheduled heartbeat.", store.events()[0].text)
             store.submit("Use the faster routing preference for this conversation.")
-            boot()
+            with patch.dict(os.environ, LANTERN_RECALL_RESIDENT="1"):
+                boot()
             self.assertEqual(store.status()["thread_id"], tid)
 
         self.assertEqual([q["provider"]["sort"] for q in requests],

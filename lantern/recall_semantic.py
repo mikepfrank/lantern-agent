@@ -46,17 +46,28 @@ def _pack(vector):
     return data.tobytes()
 
 
-def _vectors(state, thread, rows, encoder, *, warming=False):
+def _cached(db, thread, model, keys):
+    if keys is None:
+        yield from db.execute("SELECT digest,data FROM vectors WHERE thread=? AND model=?", (thread, model))
+    else:
+        for key in keys:
+            yield from db.execute("SELECT digest,data FROM vectors WHERE thread=? AND model=? AND digest=?",
+                                  (thread, model, key))
+
+
+def _vectors(state, thread, rows, encoder, *, warming=False, resident=None):
     # Only the current verified manifest supplies candidates. A cached vector
     # can never make an edited, retired or cross-room report eligible.
-    texts = {recall_index.digest(r["text"]): r["text"] for r in rows}
+    texts = {recall_index.digest(r["text"]): r["text"] for r in rows
+             if resident is None or r["text"] not in resident}
+    if not texts:
+        return {}, 0
     vectors = {}
     with recall_index._private(state, thread, "large-v1.sqlite") as db:
         db.execute("""CREATE TABLE IF NOT EXISTS vectors(
             thread TEXT, model TEXT, digest TEXT, data BLOB NOT NULL,
             PRIMARY KEY(thread,model,digest)) WITHOUT ROWID""")
-        for key, data in db.execute("SELECT digest,data FROM vectors WHERE thread=? AND model=?",
-                                    (thread, encoder.identity)):
+        for key, data in _cached(db, thread, encoder.identity, texts if resident else None):
             if key not in texts or not isinstance(data, bytes) or len(data) != 4 * recall_large.DIMENSIONS:
                 continue
             vector = array("f", data)
@@ -100,8 +111,8 @@ def _context(rows, oldest):
 
 
 class SemanticIndex:
-    def __init__(self, rows, vectors, trigger):
-        self.rows, self.vectors, self.trigger = rows, vectors, trigger
+    def __init__(self, rows, rank, trigger):
+        self.rows, self.rank, self.trigger = rows, rank, trigger
         self.seen = set()
         self.checks = 0
 
@@ -115,7 +126,7 @@ class SemanticIndex:
         try:
             model = recall_large.LargeEncoder(state, thread, purpose=purpose, deadline=window["deadline"])
             target, = model.encode([query])
-            ranked = recall_large.rank(eligible, self.vectors, target)
+            ranked = self.rank(eligible, target)
             diagnostics.add("large_ranked")
             for rank, row in enumerate(ranked, 1):
                 row["match"] = dict(rank=rank, pool=len(ranked))
@@ -197,7 +208,7 @@ class SemanticIndex:
         return selected, max(s["index"] for s in cues) + 1
 
 
-def opening(state, thread, turn, oldest, window):
+def opening(state, thread, turn, oldest, window, *, resident=None):
     state = Path(state)
     diagnostics = window["diagnostics"]
     trigger = recall_live_select._opening(state, thread, turn, diagnostics)
@@ -205,14 +216,21 @@ def opening(state, thread, turn, oldest, window):
         diagnostics.add("opening_excluded")
         return [], None
     try:
-        rows = _snapshot(state, thread, turn, oldest)
-        encoder = recall_large.LargeEncoder(state, thread, purpose="index", deadline=window["deadline"])
-        vectors, _ = _vectors(state, thread, rows, encoder)
+        if resident is None:
+            rows = _snapshot(state, thread, turn, oldest)
+            encoder = recall_large.LargeEncoder(state, thread, purpose="index", deadline=window["deadline"])
+            vectors, _ = _vectors(state, thread, rows, encoder)
+
+            def rank(eligible, target):
+                return recall_large.rank(eligible, vectors, target)
+        else:
+            rows, rank = resident.prepare(thread, turn, oldest, window["deadline"])
+            diagnostics.add("resident_" + resident.backend)
     except (ValueError, OSError, sqlite3.Error):
         diagnostics.add("large_offline")
         return [], None
     diagnostics.add("large_indexed")
-    index = SemanticIndex(rows, vectors, trigger)
+    index = SemanticIndex(rows, rank, trigger)
     if trigger[1]:
         selected = index.select(state, thread, trigger[1], oldest, window)
     else:

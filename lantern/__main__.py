@@ -432,6 +432,10 @@ async def main(args):
         directory.mkdir(exist_ok=True, mode=0o700)
     store = ChatStore(state) if args.command == "worker" else None
     room_trial = RoomPolicyTrial(state, store, key) if store is not None else None
+    resident = None
+    if independent and private_chat and os.environ.get("LANTERN_RECALL_RESIDENT") == "1":
+        from .recall_resident import ResidentIndex
+        resident = ResidentIndex(state)
     settlement_threads = WeakSet()
     # Codex reports its effective window in usage notifications. Keep only the
     # latest observation for this worker's bound room and fixed model.
@@ -528,7 +532,7 @@ async def main(args):
         if (trial and trial.rolling and context_trial.mode != "parallel" and in_room
                 and private_chat and independent and thread and trigger in {"operator", "heartbeat"}):
             from .recall_delivery import LiveRecall
-            live_recall = LiveRecall(state, thread, batch_id)
+            live_recall = LiveRecall(state, thread, batch_id, resident=resident)
             trial.rolling.recall = live_recall
         tools = tool_registry(notify, focus=live_recall is not None and live_recall.offers_focus())
         x_turn = XTurnContent() if x_config else None
@@ -952,7 +956,8 @@ async def main(args):
         def background_idle():
             return (not any(thread.is_alive() for thread in settlement_threads)
                     and (room_trial.pool is None or room_trial.pool.wait(0))
-                    and history_shadow.is_idle() and recall_meter.idle())
+                    and history_shadow.is_idle() and recall_meter.idle()
+                    and (resident is None or resident.idle()))
 
         def prepare_room():
             # Register the superset once. The per-turn registry only offers
@@ -965,7 +970,8 @@ async def main(args):
         try:
             await serve(state, store, turn, args.route, heartbeat_minutes=heartbeat_minutes,
                         budget_check=partial(can_start_request, ledger, vendors) if independent else None,
-                        on_start=prepare_room, background_idle=background_idle)
+                        on_start=prepare_room, background_idle=background_idle,
+                        on_idle=partial(resident.schedule, store) if resident is not None else None)
         finally:
             room_trial.close()
         return

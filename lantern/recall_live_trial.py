@@ -34,7 +34,7 @@ _CODES = frozenset("""
     vector_offline vector_deadline vector_scored vector_empty
     large_ranked large_offline large_indexed judge_none judge_selected judge_deadline
     judge_offline judge_http judge_input judge_response judge_incomplete judge_quote
-    paused repeated_cue
+    paused repeated_cue resident_numpy resident_scalar
 """.split())
 
 

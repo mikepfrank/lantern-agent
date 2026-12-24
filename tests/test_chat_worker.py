@@ -78,6 +78,8 @@ class ChatWorkerTests(unittest.TestCase):
         self.store = ChatStore(self.state)
 
     def test_restart_readiness_waits_for_background_work_and_allows_a_parked_helper(self):
+        idle_intervals = []
+
         def recorded_batch():
             db = sqlite3.connect(self.store.path)
             try:
@@ -101,14 +103,17 @@ class ChatWorkerTests(unittest.TestCase):
                 drained.clear()
                 return SimpleNamespace(text="Done"), []
 
-            worker = asyncio.create_task(serve(self.state, self.store, turn, "fastest", background_idle=drained.is_set))
+            worker = asyncio.create_task(serve(self.state, self.store, turn, "fastest",
+                background_idle=drained.is_set, on_idle=lambda: idle_intervals.append(len(helpers))))
             try:
                 await until(lambda: recorded_batch() == 0)
+                self.assertEqual(idle_intervals, [0])
                 self.store.submit("One room turn")
                 await until(lambda: helpers and self.store.status()["active_batch"] is None)
                 self.assertNotEqual(recorded_batch(), 1)
                 drained.set()
                 await until(lambda: recorded_batch() == 1)
+                self.assertEqual(idle_intervals, [0, 1])
                 self.assertTrue(helpers[0].is_alive())
             finally:
                 worker.cancel()

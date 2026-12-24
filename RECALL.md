@@ -23,6 +23,16 @@ A tool-free Luna request receives the cue, brief context and candidates. It can 
 
 Look for `large_ranked`, `judge_none`, `judge_selected` and error codes in trial diagnostics. Admitted matches include the one-based cosine rank, shortlist size, cosine score and a fixed reason label. `--show-matches` can confirm the original passage with `source_verified`. Compare delivery with what Lantern subsequently did before judging usefulness. Keep the earlier trials separate.
 
+### Optional resident index
+
+On the feature branch, set `LANTERN_RECALL_RESIDENT=1` in the worker service environment to enable this optimization at the next guarded worker start. The default remains off. This flag does not enable or renew hosted processing. It only affects automatic reminders during an authorized Large trial with a pinned rolling policy. Leave manual search, reviewer settings and the spending limit unchanged. Remove the flag and restart at idle to use the original path again.
+
+The worker prepares the next snapshot in the background when the queue first goes idle, including at startup. A new turn can start while preparation runs. The optional lookup shares its existing deadline with any wait for preparation. Restart readiness waits for background work. Missing embeddings use the existing `index` meter, so some charges can now appear just after a turn completes. No extra relevance calls run during warm-up.
+
+* The exact history index tracks the native log position. The private `recall/reports-v1.sqlite` catalogue saves source references, dates, fingerprints and passage ranges without copying report bodies. New or changed reports are split again. All completed report fingerprints, marks and private-turn links are rechecked at refresh, including earlier turns. This still takes time proportional to history size.
+* The resident matrix keeps one packed float32 vector per distinct eligible passage, loaded from `recall/large-v1.sqlite` or embedded once when missing. Each new turn checks the current sources before use. Its mid-turn lookups reuse that view. Startup and every 64 turns also compare the catalogue against the original full snapshot. Missing privacy evidence or a discrepancy suppresses that lookup.
+* The Lightsail launcher uses the existing history Python environment for NumPy when available. Matrix scoring screens the candidates, then the original scorer rechecks possible winners, including close ties, before choosing up to 20 distinct reports. Without NumPy the resident index uses the original scalar scorer. Check `lantern recall live-status --results` for `resident_numpy` or `resident_scalar` after an eligible opening.
+
 ## Visible opening trial
 
 These local defaults apply when `--large` is omitted.

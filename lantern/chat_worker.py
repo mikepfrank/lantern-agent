@@ -201,7 +201,7 @@ def worker_process_identity():
 
 
 async def serve(state, store, turn, route, *, heartbeat_minutes=None, budget_check=None, on_start=None,
-                background_idle=None):
+                background_idle=None, on_idle=None):
     with worker_lock(state):
         store.recover()
         if on_start is not None:
@@ -210,12 +210,17 @@ async def serve(state, store, turn, route, *, heartbeat_minutes=None, budget_che
             store.initialize_heartbeat(heartbeat_minutes)
         identity = worker_process_identity() if background_idle is not None else None
         reported_idle = False
+        entering_idle = True
         while True:
             batch = store.claim(budget_check=budget_check, include_scheduled=heartbeat_minutes is not None)
             if batch is None:
+                if entering_idle and on_idle is not None:
+                    on_idle()
+                entering_idle = False
                 if identity is not None and not reported_idle and background_idle():
                     reported_idle = store.record_restart_ready(identity)
                 await asyncio.sleep(.35)
             else:
                 reported_idle = False
+                entering_idle = True
                 await process_batch(store, batch, turn, route)

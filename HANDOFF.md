@@ -2,6 +2,8 @@
 
 ## Development branch · automatic recall
 
+**Resident recall index, staged only.** The [incremental catalogue and matrix](RECALL.md#optional-resident-index) are off by default. The live hosted trial keeps its original code, expiry and allowance. The offline Lightsail replay of the turn 1007 candidate set matched all 2,577 passages and all seven cached-vector probes, including the top 20 order and scores. Before activation, check the current trial, worker and idle guard. Notify Mike before any change to live behavior. Keep this branch separate from main.
+
 **Zenodo file imports, December 24, 2026 UTC.** The branch worker accepts repeated matching Content-Type fields on downloads. Conflicting types, repeated framing fields and HTML previews remain blocked. Use the record's direct download link or the file's `links.self` from Zenodo's record API. A different URL still needs its own approval.
 
 **Hosted trial, December 24, 2026 UTC.** Mike authorized one seven-day [Large and Luna trial](RECALL.md#hosted-recall-trial) with a separate $1 UTC daily ceiling. Keep this worker on `codex/automatic-recall`. Check the running revision and `lantern recall live-status --results` for actual activation, cutoff, receipts and spend. Preserve trial 2 for comparison. Leave MiniLM installed. Do not renew hosted processing without a new decision.

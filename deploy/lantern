@@ -25,7 +25,13 @@ if [ -L /opt/lantern/worker-current ] && uses_worker_release "$@"; then
 fi
 # Pin the immutable archive before zipimport so later symlink switches are safe.
 archive=$(realpath -e -- "$release/lantern.pyz")
-exec /usr/bin/python3.12 -I "$archive" \
+python=/usr/bin/python3.12
+if [ "${1:-}" = worker ] && [ "${LANTERN_RECALL_RESIDENT:-}" = 1 ] &&
+        [ -x /opt/lantern/runtime/history-venv/bin/python ]; then
+    python=/opt/lantern/runtime/history-venv/bin/python
+    export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+fi
+exec "$python" -I "$archive" \
     --private-lightsail-cli \
     --heritage-dir /home/lantern/.local/state/lantern/heritage \
     --state /home/lantern/.local/state/lantern \

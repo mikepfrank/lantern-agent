@@ -50,7 +50,7 @@ def _limited(callback, *args, future=None, timeout=None):
 def _rank(state, thread, turn, oldest, window):
     if window.get("large"):
         from .recall_semantic import opening
-        return opening(state, thread, turn, oldest, window)
+        return opening(state, thread, turn, oldest, window, resident=window.get("resident"))
     rows = []
     options = dict(diagnostics=window["diagnostics"], deadline=window["deadline"],
                    recent_refs=window["recent_refs"])
@@ -80,8 +80,9 @@ def _variants(items, phase):
 class LiveRecall:
     """Transient state for one pinned batch. Admissions run under the rolling arm lock."""
 
-    def __init__(self, state, thread, turn):
+    def __init__(self, state, thread, turn, *, resident=None):
         self.key = (state, thread, turn)
+        self.resident = resident
         self.attempted = False
         self.admission = self.request_id = None
         self._requests = {}
@@ -130,6 +131,8 @@ class LiveRecall:
                 if not window:
                     return original
                 self._trial, self._native, self._through = window["id"], current.key, size
+                if self.resident is not None and window.get("large"):
+                    window["resident"] = self.resident
                 timeout = _HOSTED_TIMEOUT if window.get("large") else _TIMEOUT
                 window.update(diagnostics=set(), deadline=start + timeout - .1)
                 if window["mid_turn"]:
