@@ -2,7 +2,7 @@
 
 ## Development branch · automatic recall
 
-**Resident recall index, staged only.** The [incremental catalogue and matrix](RECALL.md#optional-resident-index) are off by default. The live hosted trial keeps its original code, expiry and allowance. The offline Lightsail replay of the turn 1007 candidate set matched all 2,577 passages and all seven cached-vector probes, including the top 20 order and scores. Before activation, check the current trial, worker and idle guard. Notify Mike before any change to live behavior. Keep this branch separate from main.
+**Resident recall index, December 24, 2026 UTC.** Worker `24588d2` entered service after turn 1007. The worker service enables the [incremental catalogue and matrix](RECALL.md#optional-resident-index) with `70-resident-recall.conf`. All 151 package members matched the tested release. NumPy loaded and warm-up completed with 2,580 passages from 902 reports. Trial 3 retained its original deadline and allowance. The offline replay of turn 1007 used only earlier reports and matched all 2,577 passages and all seven probes, including the top 20 order and scores. Check for `resident_numpy` on the next eligible opening. Keep this branch separate from main.
 
 **Zenodo file imports, December 24, 2026 UTC.** The branch worker accepts repeated matching Content-Type fields on downloads. Conflicting types, repeated framing fields and HTML previews remain blocked. Use the record's direct download link or the file's `links.self` from Zenodo's record API. A different URL still needs its own approval.
 
