@@ -69,6 +69,15 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(self.status()["receipts"][0]["items"][0]["signal"], "thought")
         self.local.assert_not_called()
 
+    def test_legacy_completed_outcome_without_finish_time_and_unlinked_archive(self):
+        from test_history_calls import call
+        with self.store._connect(write=True) as db:
+            db.execute("UPDATE batches SET finished_at=NULL")
+        self.assertEqual(len(semantic._snapshot(self.state, self.thread)), 3)
+        with self.log.open("ab") as out:
+            out.write(call("arch", "read_heritage", '{"filename":"private log"}'))
+        self.assertEqual([r["turn"] for r in semantic._snapshot(self.state, self.thread)], [2, 3])
+
     def test_quiet_on_failure_and_stop(self):
         self.judge.side_effect = semantic.recall_judge.JudgeUnavailable("judge_quote")
         self.assertNotIn("untrusted_history", str(self.start(mid.QUERY)))

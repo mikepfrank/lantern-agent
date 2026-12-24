@@ -16,7 +16,7 @@ def candidate(i):
 
 
 def pick(i):
-    return dict(id=i, reason="finding", quote=candidate(i)["text"])
+    return dict(id=i, reason="finding", excerpt=1)
 
 
 def reply(picks):
@@ -74,7 +74,7 @@ class JudgeTests(unittest.TestCase):
         self.assertTrue(data["text"]["format"]["strict"])
         self.assertEqual(data["input"][0]["role"], "user")
         packet = json.loads(data["input"][0]["content"])
-        self.assertEqual(packet["candidates"][0]["text"], self.rows[0]["text"])
+        self.assertEqual(packet["candidates"][0]["excerpts"], {"1": self.rows[0]["text"]})
         self.assertEqual(len(packet["candidates"]), 20)
         self.assertNotIn(b"never send", body)
         self.assertNotIn(b"room:20", body)
@@ -105,9 +105,10 @@ class JudgeTests(unittest.TestCase):
 
     def test_unrecognized_picks_reject_the_whole_batch_but_usage_is_settled(self):
         for bad in ([pick(1), pick(1)], [pick(1), pick(2), pick(3)], [pick(0)], [pick(21)],
-                    [dict(pick(1), id=True)], [pick(1), dict(pick(2), quote=pick(3)["quote"])],
+                    [dict(pick(1), id=True)], [pick(1), dict(pick(2), excerpt=2)],
                     [dict(pick(2), reason="fabricated authority")], [dict(pick(1), summary="private")],
-                    [dict(pick(2), quote="")], [dict(pick(2), quote="study 2 found no interstellar dust.")]):
+                    [dict(pick(2), excerpt="1")], [dict(pick(2), excerpt=True)], [dict(pick(2), excerpt=0)],
+                    [dict(pick(2), quote="study 2 found no interstellar dust.")]):
             with self.subTest(bad=bad), self.assertRaises(judge.JudgeUnavailable):
                 self.respond(reply(bad))
                 self.choose(limit=2)
@@ -121,12 +122,23 @@ class JudgeTests(unittest.TestCase):
                               ("aaaa", "aaa"), ("...", "."), ("Hello", None),
                               ("F"*161, "F"*161), ("I did not find dust.", "I found dust.")):
             with self.subTest(source=source), self.assertRaises(judge.JudgeUnavailable):
-                self.respond(reply([dict(pick(1), quote=quote)]))
-                self.choose(rows=[dict(candidate(1), text=source)])
+                judge._anchor(source, quote)
+
+    def test_long_verbatim_picks_return_exact_short_passages(self):
+        text = "Several lines of past research were checked carefully. " * 5
+        rows = [dict(candidate(i), text=text + f"\nEvidence {i} was found.") for i in range(1, 4)]
+        picks = []
+        for i, row in enumerate(rows, 1):
+            excerpts = judge._excerpts(row["text"])
+            self.assertTrue(all(len(v) <= 160 and v in row["text"] for v in excerpts.values()))
+            picks.append(dict(pick(i), excerpt=len(excerpts)))
+        self.respond(reply(picks))
+        self.assertEqual([r["anchor"] for r in self.choose(rows=rows)],
+                         [f"Evidence {i} was found." for i in range(1, 4)])
 
     def test_selected_excerpt_is_copied_with_unicode_and_negation(self):
         quote = "We did not observe α particles."
-        self.respond(reply([dict(pick(1), quote=quote)]))
+        self.respond(reply([dict(pick(1), excerpt=2)]))
         row, = self.choose(rows=[dict(candidate(1), text=f"Experiment 7.\n{quote}\nEnd.")])
         self.assertEqual(row["anchor"], quote)
 

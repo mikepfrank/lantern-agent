@@ -15,6 +15,7 @@ from .history_vectors import SemanticUnavailable
 from .recall_authority import AUTHORITY
 from .recall_encounter import current_report
 from .recall_replay import lead
+from .recall_sources import passages
 
 
 def _snapshot(state, thread, turn=None, oldest=None):
@@ -23,12 +24,19 @@ def _snapshot(state, thread, turn=None, oldest=None):
         if turn is None:
             turn, = history.execute("SELECT coalesce(max(id),0)+1 FROM chat.batches").fetchone()
             oldest = turn
-        evidence = recall_live_select._evidence(history, state, thread, turn, oldest, cutoff, ())
-    if not evidence:
-        raise SemanticUnavailable("No verified report snapshot.")
-    rows = [r for r in evidence[0] if r["source"] == r["author"] == "lantern"
-            and r["kind"] in ("report", "mark") and hosted_safe_text(r["text"]) and r["text"].strip()]
-    return rows
+        # Legacy batches predate finished_at. Only a recorded completed
+        # outcome with its own timestamp can substitute for that field.
+        prior = {b["id"]: b for b in history.execute("""SELECT b.id,'room:' || e.id AS ref,
+            stamp(coalesce(b.finished_at,e.at)) AS finished FROM chat.batches b
+            JOIN chat.events e ON e.id=b.outcome WHERE b.id<? AND b.status='complete'
+            AND e.role='lantern' AND stamp(coalesce(b.finished_at,e.at))<?""", (turn, cutoff))}
+        if not prior or (oldest != turn and oldest not in prior):
+            raise SemanticUnavailable("No verified report snapshot.")
+        # passages already excludes private turns and private source records.
+        return [r for r in passages(history, thread, cutoff)
+                if r["source"] == r["author"] == "lantern" and r["kind"] in ("report", "mark")
+                and r["turn"] in prior and r["ref"] == prior[r["turn"]]["ref"]
+                and r["at"] <= prior[r["turn"]]["finished"] and hosted_safe_text(r["text"]) and r["text"].strip()]
 
 
 def _pack(vector):

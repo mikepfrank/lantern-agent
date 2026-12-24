@@ -40,7 +40,9 @@ def hosted_private_turns(db, through="9999"):
     # Use the next completed turn (or in live mode the current turn) for
     # unlinked archive calls only to exclude records, never for attribution.
     calls = db.execute("""SELECT h.source,h.tool,h.text,coalesce(h.turn, (SELECT b.id FROM chat.batches b
-        WHERE b.finished_at IS NOT NULL AND stamp(b.finished_at)>=h.at ORDER BY b.id LIMIT 1),
+        LEFT JOIN chat.events e ON e.id=b.outcome
+        WHERE coalesce(b.finished_at,e.at) IS NOT NULL AND stamp(coalesce(b.finished_at,e.at))>=h.at
+        ORDER BY b.id LIMIT 1),
         (SELECT id FROM chat.batches WHERE status='active' AND ?='9999')) AS turn
         FROM history h WHERE h.source='call' AND h.tool IN ('read_heritage','view_pdf_page')
         AND h.at<=?""", (through, through))

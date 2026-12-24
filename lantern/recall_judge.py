@@ -28,10 +28,10 @@ An earlier mention or download does not establish completed study. A passing men
 can make a past study valuable, but skip work already acknowledged in the current context.
 Prefer one record. Only add distinct complementary evidence, strongest first, up to the limit.
 Use prior_work to prevent duplicated work, finding for a concrete earlier result, correction
-for a revision, next_step for an unresolved relevant question. For each pick copy exactly
-one self-contained single-line passage of at most 160 characters from that candidate's text, preserving
-qualifiers, negation, spelling and punctuation. No new wording, ellipses or joined fragments.
-Skip a record if no such passage is available."""
+for a revision, next_step for an unresolved relevant question. Each candidate has numbered
+excerpts in reading order. Select its most useful, self-contained excerpt by number. Read
+neighboring excerpts to check qualifiers and negation. Skip a record if no excerpt is suitable.
+Return only the record id, excerpt number and reason label."""
 
 
 class JudgeUnavailable(RuntimeError):
@@ -45,6 +45,28 @@ class JudgeUnavailable(RuntimeError):
 def _check_deadline(deadline):
     if type(deadline) not in (float, int) or not math.isfinite(deadline) or deadline <= monotonic():
         raise JudgeUnavailable("judge_deadline")
+
+
+def _excerpts(text):
+    """Give Luna addresses into the original. It never has to reproduce prose."""
+    result = {}
+    for line in text.splitlines():
+        line = line.strip()
+        while line:
+            end = len(line)
+            if end > 160:
+                # Favor sentence boundaries, otherwise split between words.
+                cut = max(line.rfind(c + " ", 0, 161) for c in ".!?")
+                end = cut + 1 if cut >= 48 else line.rfind(" ", 0, 161)
+                if end <= 0:
+                    # A very long single token cannot fit. Keep it in the
+                    # candidate for context, but _anchor cannot display it.
+                    end = line.find(" ")
+                    if end < 0:
+                        end = len(line)
+            result[str(len(result)+1)] = line[:end].strip()
+            line = line[end:].lstrip()
+    return result
 
 
 def _packet(query, context, rows, limit):
@@ -62,16 +84,16 @@ def _packet(query, context, rows, limit):
                 or checked(row.get("ref"), 1024) in refs):
             raise JudgeUnavailable("judge_input")
         refs.add(row["ref"])
-        candidates.append(dict(id=i, turn=row["turn"], text=checked(row.get("text"), 4096),
+        candidates.append(dict(id=i, turn=row["turn"], excerpts=_excerpts(checked(row.get("text"), 4096)),
                                **{k: checked(row.get(k), 64) for k in ("at", "author", "kind")}))
     return dict(cue=checked(query, 4096), recent=checked(context, 8192) if context else "",
                 limit=limit, candidates=candidates)
 
 
 def _body(packet):
-    pick = {"type": "object", "additionalProperties": False, "required": ["id", "reason", "quote"],
+    pick = {"type": "object", "additionalProperties": False, "required": ["id", "reason", "excerpt"],
             "properties": {"id": {"type": "integer", "enum": list(range(1, len(packet["candidates"])+1))},
-                           "reason": {"type": "string", "enum": list(REASONS)}, "quote": {"type": "string"}}}
+                           "reason": {"type": "string", "enum": list(REASONS)}, "excerpt": {"type": "integer"}}}
     schema = {"type": "object", "additionalProperties": False, "required": ["picks"],
               "properties": {"picks": {"type": "array", "items": pick}}}
     payload = dict(model=MODEL, service_tier="default", store=False, truncation="disabled",
@@ -184,12 +206,13 @@ def choose(state, thread, query, context, rows, *, limit, deadline, purpose="aut
         _check_deadline(deadline)
         chosen, ids, quotes = [], set(), set()
         for pick in _picks(response, limit):
-            if (not isinstance(pick, dict) or set(pick) != {"id", "reason", "quote"}
+            if (not isinstance(pick, dict) or set(pick) != {"id", "reason", "excerpt"}
                     or type(pick["id"]) is not int or not 1 <= pick["id"] <= len(rows)
-                    or pick["id"] in ids or pick["reason"] not in REASONS):
+                    or pick["id"] in ids or pick["reason"] not in REASONS or type(pick["excerpt"]) is not int):
                 raise JudgeUnavailable("judge_response")
             row = rows[pick["id"] - 1]
-            anchor = _anchor(row["text"], pick["quote"])
+            excerpts = packet["candidates"][pick["id"] - 1]["excerpts"]
+            anchor = _anchor(row["text"], excerpts.get(str(pick["excerpt"])))
             if anchor.casefold() in quotes:
                 raise JudgeUnavailable("judge_quote")
             ids.add(pick["id"])
