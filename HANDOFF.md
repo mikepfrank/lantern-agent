@@ -2,6 +2,10 @@
 
 ## Development branch · automatic recall
 
+**Coding image, December 25, 2026 UTC.** The [offline shell](deploy/README.md#coding-environment) now has NumPy 2.5.5, Matplotlib 3.11.2 and Pillow 13.0.0. The coding service switched at idle to image `d8fae0c42849` with the prior image retained as `lantern-code:before-science-97366a1b0d62`. Only the coding service restarted. The live broker passed a matrix calculation and PNG plot read-back. The separate renderer passed PNG, JPEG, GIF and WebP checks in the candidate. Both interpreters omit Pillow's optional ImageMath binary pending a reviewed fix.
+
+All 11 [wheel hashes](deploy/coding/science.lock) matched PyPI and deps.dev. The newest upload was November 25. Publisher attestations verified for eight wheels including all three direct requests. ContourPy, cycler and pyparsing lacked attestations. Check advisories again before updates.
+
 **Resident recall index, December 24, 2026 UTC.** Worker `24588d2` entered service after turn 1007. The worker service enables the [incremental catalogue and matrix](RECALL.md#optional-resident-index) with `70-resident-recall.conf`. All 151 package members matched the tested release. NumPy loaded and warm-up completed with 2,580 passages from 902 reports. Trial 3 retained its original deadline and allowance. The offline replay of turn 1007 used only earlier reports and matched all 2,577 passages and all seven probes, including the top 20 order and scores. Check for `resident_numpy` on the next eligible opening. Keep this branch separate from main.
 
 **Zenodo file imports, December 24, 2026 UTC.** The branch worker accepts repeated matching Content-Type fields on downloads. Conflicting types, repeated framing fields and HTML previews remain blocked. Use the record's direct download link or the file's `links.self` from Zenodo's record API. A different URL still needs its own approval.

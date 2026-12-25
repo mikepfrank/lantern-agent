@@ -37,6 +37,7 @@ fi
 # resulting content-addressed image ID, not a mutable tag, is used in production.
 install -m 0600 "$src/deploy/coding/Dockerfile" "$temp/Dockerfile"
 install -m 0600 "$src/deploy/coding/.dockerignore" "$temp/.dockerignore"
+install -m 0644 "$src/deploy/coding/science.lock" "$temp/science.lock"
 install -m 0644 "$src/deploy/coding/render_pdf.py" "$temp/render_pdf.py"
 install -m 0644 "$src/deploy/coding/verify_extracts.py" "$temp/verify_extracts.py"
 install -m 0644 "$src/deploy/coding/render_image.py" "$temp/render_image.py"

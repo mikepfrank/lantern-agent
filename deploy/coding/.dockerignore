@@ -1,5 +1,6 @@
 *
 !Dockerfile
+!science.lock
 !render_pdf.py
 !verify_extracts.py
 !render_image.py

@@ -314,6 +314,22 @@ For generation, provide the worker’s `OPENAI_API_KEY` with access to `gpt-imag
 
 ## Coding environment
 
+The coding shell's `python` and `python3` use Python 3.12 with NumPy, Matplotlib and
+Pillow (`from PIL import Image`). Use `savefig` for plots. The default backend is
+Agg, Matplotlib caches only in the command's temporary directory and OpenBLAS
+defaults to one thread. Use `python3 -m pip list` for the shell environment. The
+broker's absolute interpreter paths keep its helpers separate.
+
+[science.lock](coding/science.lock) pins one Linux x86-64 wheel per dependency.
+For updates, check the exact files are at least 14 days old, have not been
+withdrawn and match PyPI and deps.dev. Check OSV and upstream advisories, verify
+available publisher attestations against the expected repositories and review
+any gaps. The build checks hashes and installs offline. Keep Pillow's optional
+`ImageMath` extension out of each interpreter until its build includes the
+[upstream fix](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9).
+Before activation, test a NumPy plot with Pillow read-back and the separate
+room renderer under the broker's limits.
+
 For a PDF viewer upgrade, install the coding broker and image first, then update the chat worker with `deploy/install.sh --worker-only FULL_GIT_REVISION` at an idle boundary. The existing browser connection stays available.
 
 The PDF text verification upgrade also requires this order. Install the matching image and broker with `sudo bash deploy/install-coding.sh PATH_TO_SEED_BUNDLE FULL_GIT_REVISION` before activating the worker. The helper runs offline with a read-only workspace, a 16 MiB file limit and a 30-second broker deadline for both pairs together. A missing helper yields an unavailable check. In the worker's private `supervision.sqlite`, `pdf_extract_checks` holds the time and evidence by thread and call ID. Check the recorded paths, grant ID, digest and status when diagnosing a review. No document body is stored in that table. A prior check is historical evidence only.
