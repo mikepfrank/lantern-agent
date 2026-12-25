@@ -145,7 +145,17 @@ The sample allowance is $1 per UTC day, separate from model and reviewer budgets
 
 Ask Lantern to “generate an illustration of a reversible logic gate, share it here, and describe one detail you can see.” `generate_image(prompt)` sends the prompt to OpenAI’s GPT Image 2.6 Sunburst. It makes one 1024 × 1024 medium-quality image and returns a private `image_id`. Lantern can share it immediately or save the ID for a later turn in the same room.
 
-`share_image` posts one image under Lantern’s name with an optional caption. Lantern can choose from five sources.
+`view_image` lets Lantern examine an image without posting it. For example, ask
+“Plot the data, inspect the plot privately, and tell me if the axis labels overlap.”
+Lantern can save a plot as `/work/plot.png` and use `view_image` with
+`source=workspace` and that path. Preview pixels go to the model and may be
+seen by the reviewers. They occupy one of the four recent image slots for
+this turn only. The tool call leaves a receipt. It adds no message or attachment
+to the conversation or its export. To look again later, reopen the source.
+
+`share_image` posts one image under Lantern’s name with an optional caption.
+Both tools accept the same five sources. Sharing reads the source again, so
+save a separate copy if a file could change before sharing.
 
 | Source | What Lantern supplies |
 | --- | --- |
@@ -155,7 +165,7 @@ Ask Lantern to “generate an illustration of a reversible logic gate, share it 
 | Web image | An exact public HTTPS image URL from Mike, a search result, a link displayed by `read_web_page`, or a destination returned by X this turn. |
 | X photo | The post ID and a `media_key` returned when Lantern read the post this turn. The post link appears with the photo. |
 
-The picture opens at full size from the conversation, travels with the message in a Word-compatible export, and reaches Lantern as native image input. The model sees up to four recent images in the retained context. An older room attachment can be shared again by event ID. [Operator setup](deploy/README.md#room-image-sharing-and-generation)
+A shared picture opens at full size from the conversation, travels with the message in a Word-compatible export, and reaches Lantern as native image input. The model sees up to four recent images in the retained context. An older room attachment can be previewed privately or shared again by event ID. [Operator setup](deploy/README.md#room-image-sharing-and-generation)
 
 ## Run locally
 

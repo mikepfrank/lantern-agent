@@ -199,6 +199,8 @@ def recent_messages(context: dict) -> str:
                 role = "untrusted external X post tool result"
             elif source == "share_image":
                 role = "Lantern image shared to the room"
+            elif source == "view_image":
+                role = "private image preview tool result"
             elif source in ("history_search", "history_open", "history_semantic_search", "history_mark"):
                 role = "quoted private room history (historical tool result)"
         elif item.get("role") in ("assistant", "user"):
@@ -207,6 +209,7 @@ def recent_messages(context: dict) -> str:
             continue
         if isinstance(content, list):
             image_label = {"tool result": "[Rendered PDF page from tool]",
+                           "private image preview tool result": "[Untrusted private image preview]",
                            "Lantern image shared to the room": "[Image shared by Lantern]",
                            "untrusted external X post tool result": "[Untrusted photo from X post]"}.get(
                                role, "[Operator image attached]")

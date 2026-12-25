@@ -17,9 +17,9 @@ class RoomImageRegistry(unittest.TestCase):
             on_start()
 
         for private, independent, key, limit, expected in (
-                (True, True, "fixture", "2", {"generate_image", "share_image"}),
-                (True, True, "fixture", "0", {"share_image"}),
-                (True, True, "", "2", {"share_image"}),
+                (True, True, "fixture", "2", {"generate_image", "share_image", "view_image"}),
+                (True, True, "fixture", "0", {"share_image", "view_image"}),
+                (True, True, "", "2", {"share_image", "view_image"}),
                 (False, True, "fixture", "2", set()),
                 (True, False, "fixture", "2", set())):
             with self.subTest(private=private, independent=independent, key=bool(key), limit=limit), \
@@ -32,4 +32,4 @@ class RoomImageRegistry(unittest.TestCase):
                                        heartbeat_minutes=60 if independent else None)
                 asyncio.run(main(args))
                 names = {tool["name"] for tool in install.call_args.args[2]}
-                self.assertEqual(names & {"generate_image", "share_image"}, expected)
+                self.assertEqual(names & {"generate_image", "share_image", "view_image"}, expected)

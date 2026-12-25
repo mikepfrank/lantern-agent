@@ -29,7 +29,7 @@ set_provider_route provider_stats web_search read_web_page x_read_post x_search_
 github_sync github_preview github_open_draft request_file_import file_import_status import_file
 request_repository_clone repository_clone_status clone_repository browse_repository import_repository_files
 history_search history_open history_mark history_semantic_search recall_focus
-harness_logs view_pdf_page generate_image share_image unregistered""".split())
+harness_logs view_pdf_page generate_image view_image share_image unregistered""".split())
 STATUSES = set("""complete failed interrupted deferred pending completed incomplete upstream_http_error
 invalid_upstream_response settled unconfirmed rejected metered ambiguous archive_error context_unavailable
 context_flagged context_clear tool_flagged tool_clear tool_review_unreadable tool_review_unavailable

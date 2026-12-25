@@ -21,7 +21,7 @@ _GRANTS = frozenset({
 _EXACT_RESULTS = frozenset({
     "budget_status", "provider_stats", "chess_analyze", "web_search", "read_web_page",
     "x_read_post", "x_search_recent", "x_user_posts", "x_related_posts", "x_view_image",
-    "generate_image", "share_image", "browse_repository", "import_repository_files",
+    "generate_image", "view_image", "share_image", "browse_repository", "import_repository_files",
     "workspace_list", "harness_logs", "read_heritage", "view_pdf_page", "coding_run",
 })
 _DIAGNOSTICS = frozenset({"error", "error_code", "judgment", "question", "review_id"})
@@ -67,7 +67,7 @@ def _hosted_record(row, private_turns):
     # diagnostics in exact lookup when we cannot prove the separation.
     if private_turns and row["turn"] is None and row["source"] in ("call", "result"):
         return False
-    return (row["tool"] not in {"read_heritage", "view_pdf_page"}
+    return (row["tool"] not in {"read_heritage", "view_pdf_page", "view_image"}
             and row["turn"] not in private_turns and hosted_safe_text(row["text"]))
 
 

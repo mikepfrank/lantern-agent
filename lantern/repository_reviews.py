@@ -11,7 +11,9 @@ def action_grant(facts, tool, args):
     grant = facts.get("repository_grant")
     if grant:
         return grant if repository_key(grant) else None
-    if tool not in ("coding_run", "workspace_read", "workspace_list", "view_pdf_page"):
+    if tool not in ("coding_run", "workspace_read", "workspace_list", "view_pdf_page", "view_image"):
+        return None
+    if tool == "view_image" and args.get("source") != "workspace":
         return None
     text = args.get("command" if tool == "coding_run" else "path")
     if not isinstance(text, str):

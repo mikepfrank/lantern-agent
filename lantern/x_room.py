@@ -1,4 +1,4 @@
-"""Worker-only configuration and per-turn content for supervised X reads."""
+"""Worker-only X configuration and per-turn content for X reads and private images."""
 
 import base64
 from decimal import Decimal, InvalidOperation
@@ -37,17 +37,19 @@ def x_credentials():
     return token, limit
 
 
-class XPhotoPart(dict):
-    """An in-process image part minted from a reviewed public post attachment."""
+class TurnImagePart(dict):
+    """In-process pixels bound to the supervised call that loaded them."""
 
-    def __init__(self, post_id, image):
+    def __init__(self, call_id, tool, label, image):
         url = "data:image/png;base64," + base64.b64encode(image.data).decode("ascii")
         super().__init__(type="input_image", image_url=url, detail="auto")
-        self.post_id = post_id
+        self.call_id = call_id
+        self.tool = tool
+        self.label = label
 
 
-class XTurnContent:
-    """Receipts keep source references and posting times. Post bodies live in turn memory."""
+class TurnContent:
+    """Expand compact receipts only while their source turn is active."""
 
     def __init__(self):
         self.pages = {}
@@ -96,23 +98,37 @@ class XTurnContent:
                                      if photo["media_key"] == media_key), None)
         return None
 
-    def remember_image(self, call_id, post_id, media_key, image):
-        if not isinstance(image, ImageAttachment):
-            raise ValueError("Expected a validated X photo.")
+    def remember_image(self, call_id, post_id, media_key, image, *, tool="x_view_image"):
+        if tool not in ("x_view_image", "view_image"):
+            raise ValueError("Expected an image inspection tool.")
         receipt = {"post": post_id, "media_key": media_key, "url": f"https://x.com/i/web/status/{post_id}",
                    "image_content": "reference_only", "trust": "untrusted_external_content",
                    "notice": "Photo available during the viewing turn. Open the source post again to revisit it."}
+        return self._remember_pixels(call_id, tool, f"X photo from post {post_id}", receipt, image)
+
+    def remember_preview(self, call_id, source, image):
+        if source not in ("room", "workspace", "url", "generated") or not isinstance(image, ImageAttachment):
+            raise ValueError("Expected a validated image and preview source.")
+        receipt = {"source": source, "width": image.width, "height": image.height,
+                   "sha256": image.sha256, "image_content": "reference_only", "trust": "untrusted_image",
+                   "notice": "Private preview only. Pixels expire after this turn. Reopen the source to inspect again."}
+        return self._remember_pixels(call_id, "view_image", f"private {source} preview", receipt, image)
+
+    def _remember_pixels(self, call_id, tool, label, receipt, image):
+        if not isinstance(image, ImageAttachment):
+            raise ValueError("Expected a validated image.")
+        pixels = TurnImagePart(call_id, tool, label, image)
         with self.lock:
             if len(self.images) >= MAX_TURN_IMAGES and call_id not in self.images:
                 del self.images[next(iter(self.images))]
-            self.images[call_id] = receipt.copy(), XPhotoPart(post_id, image)
+            self.images[call_id] = receipt.copy(), pixels
         return receipt
 
     def viewed_image(self, post_id, media_key):
         """Reuse the exact rendition Lantern saw when sharing it to the room."""
         with self.lock:
             for receipt, pixels in reversed(self.images.values()):
-                if (receipt["post"], receipt["media_key"]) == (post_id, media_key):
+                if "post" in receipt and (receipt["post"], receipt["media_key"]) == (post_id, media_key):
                     encoded = pixels["image_url"].split(",", 1)[1]
                     return parse_image({"mime_type": "image/png", "data": encoded})
         return None
@@ -151,3 +167,7 @@ class XTurnContent:
         # Preserve the supervisor's ruling attached after the tool was executed.
         text = json.dumps({**value, "posts": posts, "post_content": "current_turn"}, ensure_ascii=False)
         return {**item, "output": [{**output[0], "text": text}] if parts else text}
+
+
+# Existing X-only callers use the same per-turn storage and image limit.
+XTurnContent = TurnContent

@@ -32,6 +32,7 @@ _SELECTED = {
     "github_preview": ({"commit"}, {"base", "base_branch", "paths", "proposal_id", "repository", "source_commit"}),
     "message_operator": (set(), {"delivered_to", "event_id"}),
     "generate_image": (set(), {"image_id", "model", "width", "height", "sha256"}),
+    "view_image": ({"source"}, {"source", "width", "height", "image_content"}),
     "share_image": ({"source", "event_id", "position", "image_id", "post", "media_key"},
                     {"event_id", "room_image", "delivered_to"}),
     "set_alarm": ({"at_utc"}, {"at_utc", "alarm_id", "status"}),
@@ -88,7 +89,15 @@ def _body(name, source, value):
     if name in _SELECTED:
         call_fields, result_fields = _SELECTED[name]
         keep = call_fields if source == "call" else result_fields | _ERROR_FIELDS
-        selected = {k: v for k, v in obj.items() if k in keep}
+        if name == "view_image":
+            # Private previews leave only a bounded receipt. Denial text and
+            # malformed arguments can themselves include a private path or URL.
+            selected = {k: v for k, v in obj.items() if k in keep and (
+                (k == "source" and v in ("workspace", "generated", "room", "url", "x"))
+                or (k == "image_content" and v in ("current_turn", "reference_only"))
+                or (k in ("width", "height", "review_id") and type(v) is int))}
+        else:
+            selected = {k: v for k, v in obj.items() if k in keep}
     else:
         selected = obj
     if len(selected) == len(obj) and not omitted:

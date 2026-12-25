@@ -358,7 +358,7 @@ class NativeIndependentWorker(unittest.TestCase):
         for request in requests[1:]:
             tools = {tool["name"] for tool in request["tools"]}
             self.assertEqual(tools, previous | {"workspace_write", "workspace_append", "workspace_replace",
-                                                "workspace_list", "workspace_read", "heartbeat", "share_image",
+                                                "workspace_list", "workspace_read", "heartbeat", "share_image", "view_image",
                                                 "set_alarm", "cancel_alarm", "schedule_status", "web_search", "read_web_page", "budget_status",
                                                 "harness_logs", "set_provider_route", "provider_stats",
                                                 "history_search", "history_open"})
