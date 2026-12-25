@@ -2,6 +2,10 @@
 
 ## Development branch · automatic recall
 
+**Private image inspection, December 25, 2026 UTC.** Worker `ca1a544` entered service after turn 1033. The supervised `view_image` tool accepts the same five sources as `share_image` without a caption. It adds no room event or export attachment. Preview pixels reach the current turn's model and may reach reviewers. They share the four-image window with other pictures. Reopen the source to inspect again on another turn. Only `share_image` posts the picture.
+
+Lightsail ran 1,192 tests with 10 skips. The isolated native worker received preview pixels and resumed with only the receipt using simulated providers. The live release matched the archive, registered the new tool and preserved the prior 53,472 records apart from tool declarations. All 1,033 turn indexes checked out. Pending live exercise for Mike and Lantern — plot a curve in Python, inspect the saved picture with `view_image`, and describe the axes without sharing the plot. The coding service and web room did not restart.
+
 **Coding image, December 25, 2026 UTC.** The [offline shell](deploy/README.md#coding-environment) now has NumPy 2.5.5, Matplotlib 3.11.2 and Pillow 13.0.0. The coding service switched at idle to image `d8fae0c42849` with the prior image retained as `lantern-code:before-science-97366a1b0d62`. Only the coding service restarted. The live broker passed a matrix calculation and PNG plot read-back. The separate renderer passed PNG, JPEG, GIF and WebP checks in the candidate. Both interpreters omit Pillow's optional ImageMath binary pending a reviewed fix.
 
 All 11 [wheel hashes](deploy/coding/science.lock) matched PyPI and deps.dev. The newest upload was November 25. Publisher attestations verified for eight wheels including all three direct requests. ContourPy, cycler and pyparsing lacked attestations. Check advisories again before updates.
