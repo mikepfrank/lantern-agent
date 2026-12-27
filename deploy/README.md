@@ -2,6 +2,24 @@
 
 The systemd worker serves the private `lantern` account over its local SQLite chat queue. The private SSH room and the optional administrator HTTPS room use that same queue.
 
+## One Codex thread per rolling turn
+
+The optional worker setting `LANTERN_TURN_THREADS=1` applies to rooms pinned to max-fit or batched rolling. An established room retains its original thread ID as its durable identity. The worker validates and seals the original native log before consuming queued input at startup. If a room is first created or switches into pinned mode during operation, the first new child binding also locks in the change. The registration persists even if the environment setting is later removed.
+
+Each batch gets one new persistent Codex thread. Its follow-up requests, steering, tools and replies stay together. The gateway authenticates the active turn, removes only the verified per-session environment preamble, reads a suffix of the original logs and applies the existing rolling selector. The local 32 MiB request limit still applies to a single active exchange. Provider context limits and any allowed request retry are separate.
+
+The original room ID still owns the persona, approvals, reviews, tool receipts, history, recall, image references, budgets and cursors. The chat database binds a batch to the physical thread and turn. The worker checks the binding before dispatch. Earlier tool results remain addressable by their original call IDs. An input requeued before the first paid dispatch stays out of subsequent windows. An interrupted turn with possible effects retains its evidence.
+
+### Deployment and recovery
+
+1. Keep the worker stopped during migration. Preserve the room databases and native sessions together, including a consistent snapshot of any SQLite write-ahead logs. Preserve the worker release. A workspace-independent snapshot does not undo later file or external actions.
+2. Use the tested feature revision. The main-only updater and the older rolling trial script below target other branches. Exercise `tests/test_turn_threads_native.py` with `LANTERN_TEST_CODEX=1` and the pinned binary. Test the existing room separately on a private, network-isolated copy with simulated providers.
+3. After operator approval, enable the setting for the worker and start it with a pinned policy. Verify that the logical room stays unchanged, the next batch gets one distinct thread, the visible boundary is credible, and an older tool receipt still opens. No failed batch should be replayed automatically.
+4. Keep every original session file and the Codex registry. The private `codex/lantern-index/turns-v1.sqlite` cache holds ranges, fingerprints, IDs and size estimates. The first build scans the archive. Later requests add closed turns and read the suffix needed for selection and cursor validation. File identities can change after a restore. Rebuild derived indexes from the restored originals with the worker stopped. Never transplant a rehearsal index.
+5. If a registration, sealed log or tool pair cannot be verified, inspect the affected batch and its receipts before recovery. Do not drop the log or retry an uncertain action. A native request size error occurs before history selection and has its own diagnostic code.
+
+After migration, `/context off`, `/context compaction` and `/context parallel` are unavailable until a compatible compaction baseline can include the new turns. Use the room inbox for messages. The standalone `say --thread` command refuses archived room IDs. To revert, stop the worker, preserve the newer state, and reconcile later messages, charges, approvals and side effects before restoring the matching pre-migration state and release. Switching the executable alone would strand the newer turns.
+
 ## Rolling-context trial on the development branch
 
 Use a checkout of `codex/rolling-context` for trial commands. To check the gateway, the native runtime and the return to ordinary compaction on Lightsail, run `bash deploy/test-rolling-branch FULL_REVIEWED_SHA` as `ec2-user`. It stages a temporary release and runs the test suite with loopback networking. The normal worker can continue serving the room.

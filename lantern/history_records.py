@@ -32,6 +32,71 @@ def _attach(db, path, alias):
     db.execute(f"ATTACH DATABASE ? AS {alias}", (path.resolve().as_uri() + "?mode=ro",))
 
 
+def _index_stream(db, stream, position, native_turn, *, base=0, expected=None):
+    """Use byte positions in the logical concatenation so same-time ties retain their order."""
+    def lookup_tool(call_id):
+        row = db.execute("SELECT tool,native_turn FROM native_records WHERE ref=?", ("call:" + call_id,)).fetchone()
+        if expected and row and row["native_turn"] != expected:
+            raise ValueError("A tool result cannot refer to a call in a different segment.")
+        return row["tool"] if row else None
+
+    for position, event in stream.read(position, lookup_tool, native_turn, expected_turn=expected):
+        if event is None:
+            continue
+        if event["source"] == "anchor":
+            # Native message IDs are scoped to a batch. Only the original
+            # multi-turn thread needs to infer turns from these anchors.
+            if expected is None:
+                db.execute("INSERT OR IGNORE INTO message_anchors VALUES(?,?)",
+                           (event["native_turn"], event["item_id"]))
+        else:
+            # Public references are call:<id> / result:<id>. Never silently
+            # merge two distinct calls sharing the same ID across threads.
+            db.execute("""INSERT INTO native_records(ref,at,source,tool,text,call_id,seq,native_turn)
+                VALUES (?,?,?,?,?,?,?,?)""", (event["ref"], utc_stamp(event["at"]), event["source"],
+                    event["tool"], event["text"], event["call_id"], base + position, event["native_turn"]))
+    return position
+
+
+def _refresh_segments(db, home, room, base):
+    from .turn_threads import history_segments
+
+    # Only the last file can still grow. Reopen it and any new segments,
+    # never enumerate unrelated Codex threads or walk the sessions tree.
+    tail = db.execute("SELECT * FROM segment_checkpoint ORDER BY batch DESC LIMIT 1").fetchone()
+    entries = history_segments(home, room, after_batch=tail["batch"] - 1 if tail else 0)
+    if tail and (not entries or entries[0] != (tail["batch"], tail["thread"], tail["turn"])):
+        # A room restored to an earlier point must not retain future evidence.
+        db.execute("DELETE FROM native_records WHERE seq>?", (base,))
+        db.execute("DELETE FROM segment_checkpoint")
+        entries = history_segments(home, room)
+        tail = None
+    for index, (batch, thread, turn) in enumerate(entries):
+        if not turn or not thread or thread == room:
+            raise ValueError("A history segment needs a distinct bound native thread and turn.")
+        position, current = 0, None
+        with call_event_stream(home, thread) as stream:
+            if tail and index == 0:
+                base = tail["base"]
+                if (tail["identity"] == stream.identity and tail["position"] <= stream.size
+                        and (tail["position"] != stream.size or tail["modified"] == stream.modified)):
+                    position = tail["position"]
+                    current = turn if tail["active"] else None
+                else:
+                    db.execute("DELETE FROM native_records WHERE seq>?", (base,))
+            if not position and (db.execute("SELECT 1 FROM native_records WHERE native_turn=?", (turn,)).fetchone()
+                    or db.execute("SELECT 1 FROM message_anchors WHERE native_turn=?", (turn,)).fetchone()):
+                raise ValueError("A native history turn cannot belong to multiple segments.")
+            position = _index_stream(db, stream, position, current, base=base, expected=turn)
+            if index + 1 < len(entries) and (stream.native_turn or position < stream.size):
+                raise ValueError("Incomplete earlier native history segment.")
+            db.execute("""INSERT INTO segment_checkpoint VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(batch) DO UPDATE SET identity=excluded.identity,position=excluded.position,
+                    modified=excluded.modified,active=excluded.active""",
+                (batch, thread, turn, stream.identity, base, position, stream.modified, bool(stream.native_turn)))
+            base += position
+
+
 def _refresh_calls(db, state, thread):
     db.execute("""CREATE TABLE IF NOT EXISTS native_records (
         ref TEXT PRIMARY KEY, at TEXT NOT NULL, source TEXT NOT NULL, tool TEXT NOT NULL,
@@ -40,34 +105,32 @@ def _refresh_calls(db, state, thread):
         native_turn TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY(native_turn,item_id))""")
     db.execute("""CREATE TABLE IF NOT EXISTS checkpoint (
         id INTEGER PRIMARY KEY CHECK(id=1), thread TEXT, identity TEXT, position INTEGER, native_turn TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS segment_checkpoint (
+        batch INTEGER PRIMARY KEY, thread TEXT NOT NULL UNIQUE, turn TEXT NOT NULL UNIQUE,
+        identity TEXT NOT NULL, base INTEGER NOT NULL, position INTEGER NOT NULL,
+        modified INTEGER NOT NULL, active INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS by_native_turn ON native_records(native_turn)")
     db.execute("BEGIN IMMEDIATE")
     with call_event_stream(state / "codex", thread) as stream:
         previous = db.execute("SELECT thread,identity,position,native_turn FROM checkpoint").fetchone()
         position = 0
         native_turn = None
+        segmented = db.execute("SELECT 1 FROM segment_checkpoint LIMIT 1").fetchone()
         if (previous and previous["thread"] == thread and previous["identity"] == stream.identity
-                and previous["position"] <= stream.size):
+                and previous["position"] <= stream.size and (not segmented or previous["position"] == stream.size)):
             position = previous["position"]
             native_turn = previous["native_turn"]
         else:
             db.execute("DELETE FROM native_records")
             db.execute("DELETE FROM message_anchors")
-
-        def lookup_tool(call_id):
-            row = db.execute("SELECT tool FROM native_records WHERE ref=?", ("call:" + call_id,)).fetchone()
-            return row["tool"] if row else None
-
-        for position, event in stream.read(position, lookup_tool, native_turn):
-            if event is None:
-                continue
-            if event["source"] == "anchor":
-                db.execute("INSERT OR IGNORE INTO message_anchors VALUES(?,?)", (event["native_turn"], event["item_id"]))
-            else:
-                db.execute("""INSERT OR IGNORE INTO native_records(ref,at,source,tool,text,call_id,seq,native_turn)
-                    VALUES (?,?,?,?,?,?,?,?)""", (event["ref"], utc_stamp(event["at"]), event["source"],
-                        event["tool"], event["text"], event["call_id"], position, event["native_turn"]))
+            db.execute("DELETE FROM segment_checkpoint")
+        position = _index_stream(db, stream, position, native_turn)
         db.execute("INSERT OR REPLACE INTO checkpoint VALUES(1,?,?,?,?)",
                    (thread, stream.identity, position, stream.native_turn))
+        _refresh_segments(db, state / "codex", thread, position)
+        if (position < stream.size or stream.native_turn) and db.execute(
+                "SELECT 1 FROM segment_checkpoint LIMIT 1").fetchone():
+            raise ValueError("Incomplete original history before registered segments.")
     db.commit()
 
 
@@ -104,15 +167,31 @@ _RULINGS = """SELECT 'ruling:' || c.id || ':' || r.version, stamp(r.at), 'ruling
     WHERE c.thread=(SELECT thread_id FROM chat.room WHERE id=1)"""
 
 _CALLS = """SELECT n.ref,n.at,n.source,CASE n.source WHEN 'call' THEN 'lantern' ELSE 'tool' END,
-    n.tool,n.text,COALESCE(links.turn,group_links.turn),n.call_id,2,n.seq,NULL,NULL
+    n.tool,n.text,COALESCE(segment.batch,links.turn,group_links.turn),n.call_id,2,n.seq,NULL,NULL
     FROM native_records n LEFT JOIN turn_links links ON links.call_id=n.call_id
+        AND links.turn NOT IN (SELECT batch FROM registered_batches)
     LEFT JOIN native_turn_links group_links ON group_links.native_turn=n.native_turn
+    LEFT JOIN segment_checkpoint segment ON segment.turn=n.native_turn
     WHERE (SELECT thread FROM checkpoint WHERE id=1)=(SELECT thread_id FROM chat.room WHERE id=1)"""
 
 _ANNOTATIONS = """SELECT 'annotation:' || a.id,stamp(a.occurred_at),'service','service',NULL,
     annotation_text(a.occurred_at),NULL,NULL,3,a.id,NULL,NULL,stamp(a.recorded_at)
     FROM chat.compaction_annotations a WHERE a.thread_id=(SELECT thread_id FROM chat.room WHERE id=1)
     AND stamp(a.recorded_at)<=annotation_cutoff()"""
+
+
+def _same_segments(db, thread):
+    """Match the catalogue to the same room snapshot as the operator messages."""
+    if not db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='room_native_turns'").fetchone():
+        return not db.execute("SELECT 1 FROM segment_checkpoint LIMIT 1").fetchone()
+    return not db.execute("""SELECT 1 FROM segment_checkpoint s
+        LEFT JOIN chat.room_native_turns r ON r.batch_id=s.batch AND r.room_thread=? AND r.excluded=0
+            AND r.native_thread=s.thread AND r.native_turn=s.turn
+        WHERE r.batch_id IS NULL
+        UNION ALL SELECT 1 FROM chat.room_native_turns r
+        LEFT JOIN segment_checkpoint s ON s.batch=r.batch_id
+        WHERE r.room_thread=? AND r.excluded=0 AND r.native_turn IS NOT NULL AND s.batch IS NULL LIMIT 1""",
+        (thread, thread)).fetchone()
 
 
 @contextmanager
@@ -156,6 +235,11 @@ def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999", 
         db.execute("BEGIN")
         if db.execute("SELECT thread_id FROM chat.room WHERE id=1").fetchone()[0] != thread:
             raise ValueError("The private room changed during lookup. Retry in the current room.")
+        if _CALLS in sources and not _same_segments(db, thread):
+            if snapshot:
+                raise ValueError("Native history registrations changed during lookup.")
+            sources.remove(_CALLS)
+            warnings.append("Native tool history changed during lookup. Retry the lookup.")
         # Allow exact lookup on read-only room snapshots from before Service recorded compactions.
         has_compactions = db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='compaction_items'").fetchone()
         if has_compactions:
@@ -182,11 +266,20 @@ def history_records(state, thread, index_dir=None, *, annotation_cutoff="9999", 
             WHERE call_id IS NOT NULL AND batch_id IS NOT NULL GROUP BY call_id
             HAVING count(DISTINCT batch_id)=1""")
         if _CALLS in sources:
+            # Legacy ID-only joins must not claim newer batches, even if an
+            # unstarted or excluded registration has an overlapping receipt.
+            db.execute("CREATE TEMP TABLE registered_batches(batch INTEGER PRIMARY KEY)")
+            if db.execute("SELECT 1 FROM chat.sqlite_master WHERE type='table' AND name='room_native_turns'").fetchone():
+                db.execute("INSERT INTO registered_batches SELECT batch_id FROM chat.room_native_turns")
             db.execute("""CREATE TEMP TABLE native_turn_links(native_turn TEXT PRIMARY KEY,turn INTEGER)""")
+            db.execute("INSERT INTO native_turn_links SELECT turn,batch FROM segment_checkpoint")
             db.execute("""INSERT INTO native_turn_links SELECT native_turn,min(turn) FROM (
                 SELECT n.native_turn,l.turn FROM native_records n JOIN turn_links l USING(call_id)
+                    WHERE n.native_turn NOT IN (SELECT turn FROM segment_checkpoint)
+                    AND l.turn NOT IN (SELECT batch FROM registered_batches)
                 UNION ALL SELECT m.native_turn,r.batch_id FROM message_anchors m
-                    JOIN chat.reply_blocks r ON r.item_id=m.item_id)
+                    JOIN chat.reply_blocks r ON r.item_id=m.item_id
+                    WHERE r.batch_id NOT IN (SELECT batch FROM registered_batches))
                 WHERE native_turn IS NOT NULL GROUP BY native_turn HAVING count(DISTINCT turn)=1""")
         originals = " UNION ALL ".join(sources)
         records = f"SELECT *,NULL AS recorded_at FROM ({originals})"

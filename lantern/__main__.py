@@ -31,7 +31,7 @@ from .chat_worker import MESSAGE_TOOL, RoomReplyDelivery, serve, worker_online
 from .diagnostics import DIAGNOSTICS_TOOL, read_diagnostics
 from .heritage import HERITAGE_TOOL, read_heritage
 from .history import CURATED_HISTORY_TOOLS, HISTORY_TOOLS, history_tool
-from . import history_shadow, recall_meter
+from . import history_shadow, recall_meter, turn_threads
 from .github_tools import GITHUB_TOOLS, draft_evidence, github_tool
 from .file_grants import FileGrants
 from .clone_grants import CloneGrants
@@ -431,6 +431,7 @@ async def main(args):
     for directory in (codex_home, workspace):
         directory.mkdir(exist_ok=True, mode=0o700)
     store = ChatStore(state) if args.command == "worker" else None
+    new_threads = os.environ.get("LANTERN_TURN_THREADS") == "1"
     room_trial = RoomPolicyTrial(state, store, key) if store is not None else None
     resident = None
     if independent and private_chat and os.environ.get("LANTERN_RECALL_RESIDENT") == "1":
@@ -523,8 +524,12 @@ async def main(args):
     async def turn(prompt, route, thread=None, *, on_thread=None, take_input=None, return_input=None,
                    notify=None, on_message=None, scheduled=False, batch_id=None, trigger=None, input_parts=None,
                    context_trial=None):
+        fresh = turn_threads.uses_segments(store, thread, batch_id, context_trial, new_threads)
+        if not fresh:
+            turn_threads.protect_resume(codex_home, thread)
         persona = personas.select(thread, supplied)
-        trial = (await asyncio.to_thread(room_trial.start_turn, context_trial, codex_home, persona, thread, ledger, batch_id)
+        trial = (await asyncio.to_thread(room_trial.start_turn, context_trial, codex_home, persona, thread, ledger,
+                                         batch_id, fresh=fresh)
                  if context_trial else None)
         positions = []
         in_room = store is not None and batch_id is not None
@@ -834,6 +839,11 @@ async def main(args):
             return result
 
         def record_thread(tid):
+            if fresh:
+                turn_threads.register(store, thread, batch_id, tid)
+                # The child is an execution detail. Only the stable identity
+                # can own the persona, reviews, approvals and usage records.
+                tid = thread
             personas.bind(tid, persona)
             supervisor.bind(tid)
             if on_thread is not None:
@@ -848,6 +858,9 @@ async def main(args):
                 reviewing_tool.reset(token)
 
         def dispatch(cid, name, arguments):
+            if fresh:
+                from .turn_index import assert_new_call
+                assert_new_call(codex_home, thread, cid)
             return for_tool(name, cid, supervisor.dispatch, cid, name, arguments, partial(execute, cid))
 
         delivery = RoomReplyDelivery(on_message) if on_message is not None else None
@@ -907,9 +920,9 @@ async def main(args):
                     provider="lantern", base_url=gateway.base_url, persona=persona, prompt=prompt, input_parts=input_parts,
                     # Persist the same superset on thread/start as on upgrade. The
                     # gateway and supervisor use only the current turn's tools.
-                    tools=tool_registry(notify, focus=True) if in_room and not thread else tools,
+                    tools=tool_registry(notify, focus=True) if in_room and (fresh or not thread) else tools,
                     dispatch=dispatch,
-                    thread_id=thread,
+                    thread_id=None if fresh else thread,
                     on_thread=record_thread, take_input=take_input, return_input=return_input,
                     on_turn_started=trial.history.on_turn_started if trial else None, rolling_input=pinned_rolling,
                     restore_native=restore_native,
@@ -947,7 +960,8 @@ async def main(args):
                                       reset_at=datetime.combine(tomorrow, time.min, timezone.utc)) from exc
             last = gateway.evidence[-1] if gateway.evidence else {}
             if last.get("status") == "rejected" and last.get("error_code") in (
-                    "rolling_input_limit", "rolling_native_window", "rolling_tool_free"):
+                    "rolling_input_limit", "rolling_native_window", "rolling_tool_free",
+                    "native_request_size", "rolling_archive"):
                 raise CodexError(last["error"] + " This request stopped before dispatch to Qwen. "
                                  "Continue in a new turn after checking which actions completed.") from exc
             if isinstance(exc, CodexError) and last.get("status") == "incomplete" and (last.get("output_limit_reached")
@@ -969,7 +983,25 @@ async def main(args):
         def prepare_room():
             # Register the superset once. The per-turn registry only offers
             # recall_focus when the operator enabled mid-turn delivery.
-            install_room_tools(state, store.status()["thread_id"], tool_registry(True, focus=True))
+            room = store.status()["thread_id"]
+            with store._connect() as db:
+                using_segments = turn_threads.segmented(db)
+            policy = store.context_trial()
+            if using_segments and policy.mode not in turn_threads.PINNED:
+                raise ValueError("Refusing to resume a pre-migration room. Select a rolling policy first.")
+            if room and (using_segments or new_threads and policy.mode in turn_threads.PINNED):
+                # Preflight the archive before consuming the first queued wake.
+                # New tool declarations go on future threads, never on archived logs.
+                from .compaction_annotations import room_compaction_notices
+                from .turn_index import warm_index
+                from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
+                with store._connect() as db:
+                    cutoff = db.execute("SELECT COALESCE(MAX(id),0)+1 FROM batches").fetchone()[0]
+                warm_index(codex_home, room, before_batch=cutoff, notices=room_compaction_notices(store.path, room),
+                           bytes_per_token=float(os.environ.get("LANTERN_TRIAL_BYTES_PER_TOKEN", DEFAULT_BYTES_PER_TOKEN)))
+                turn_threads.seal_room(store, room)
+            else:
+                install_room_tools(state, room, tool_registry(True, focus=True))
             restore_boundary(state)
             if operator_room:
                 operator_room.recover_finals()

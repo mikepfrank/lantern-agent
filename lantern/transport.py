@@ -20,7 +20,8 @@ from .image_ref import PAGE_TAG, SHARED_TAG, TAG, parse_reference
 from .local_time import central_time
 from .routing import ROUTES, TOOL_PROVIDER_EXCLUSIONS, safe_provider
 from .rolling_window import (
-    RollingCapacityError, RollingNativeWindowError, RollingToolFreeError, RollingWindowError, StaleRollingCursor,
+    RollingArchiveError, RollingCapacityError, RollingNativeWindowError, RollingToolFreeError,
+    RollingWindowError, StaleRollingCursor,
 )
 from .workspace import WORKSPACE_EDITS
 from .x_room import TurnImagePart
@@ -732,10 +733,10 @@ class OpenRouterGateway:
                 self.end_headers()
                 self.wfile.write(data)
 
-            def reject_unread(self, status, message):
+            def reject_unread(self, status, message, code=None):
                 # The client may already be sending its request body. On
                 # Windows an immediate close can discard the response via RST.
-                self.fail(status, message)
+                self.fail(status, message, code)
                 self.close_connection = True
                 deadline = time.monotonic() + .25
                 try:
@@ -767,9 +768,12 @@ class OpenRouterGateway:
                     return self.reject_unread(503, evidence["error"])
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
+                    evidence["native_request_bytes"] = length
                     if not 0 < length <= gateway.native_byte_limit:
-                        evidence["error"] = "invalid request size"
-                        return self.reject_unread(413, "invalid request size")
+                        evidence.update(error_code="native_request_size", native_byte_limit=gateway.native_byte_limit,
+                                        error=f"Local Codex request size rejected before selection. "
+                                              f"Received {length:,} bytes, allowed 1 to {gateway.native_byte_limit:,}.")
+                        return self.reject_unread(413, evidence["error"], evidence["error_code"])
                     native = json.loads(self.rfile.read(length))
                     expand = (gateway.x_content.snapshot()
                               if gateway.x_content and isinstance(native, dict) and native.get("tools") else None)
@@ -844,7 +848,7 @@ class OpenRouterGateway:
                             control_wire["input"] = _with_request_context(control_wire["input"], current_tools, compacted)
                         prepared, body, reservation = rolling.admit(
                             prepared, native["input"], reserve=gateway._reserve, **wire_options)
-                except (RollingCapacityError, RollingNativeWindowError, RollingToolFreeError) as exc:
+                except (RollingCapacityError, RollingNativeWindowError, RollingToolFreeError, RollingArchiveError) as exc:
                     evidence.update(error_code=exc.code, error=str(exc))
                     return self.fail(400, evidence["error"], evidence["error_code"])
                 except StaleRollingCursor as exc:

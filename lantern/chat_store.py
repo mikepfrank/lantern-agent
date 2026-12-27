@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 
 from .attachments import ImageAttachment, MAX_TURN_IMAGES
-from . import operator_release, room_context_boundary, room_trial_settings
+from . import operator_release, room_context_boundary, room_trial_settings, turn_threads
 from .chat_text import trim_reply_segment
 from .compaction_annotations import live_compaction_text
 from .local_time import central_time
@@ -133,7 +133,8 @@ class ChatStore:
                     batch_id INTEGER NOT NULL REFERENCES batches(id), thread_id TEXT NOT NULL,
                     item_id TEXT NOT NULL, event_id INTEGER UNIQUE REFERENCES events(id),
                     PRIMARY KEY(batch_id, item_id));
-            """ + SCHEMA + operator_release.SCHEMA + room_trial_settings.SCHEMA + room_context_boundary.SCHEMA)
+            """ + SCHEMA + operator_release.SCHEMA + room_trial_settings.SCHEMA + room_context_boundary.SCHEMA
+                + turn_threads.SCHEMA)
             # Another process can open the room during an upgrade.
             db.execute("BEGIN IMMEDIATE")
             room_trial_settings.upgrade(db)
@@ -561,6 +562,9 @@ class ChatStore:
                 db.execute("INSERT INTO inbox(event_id) VALUES(?)", (event_id,))
             else:
                 db.execute("UPDATE inbox SET batch_id=NULL,steered=0 WHERE batch_id=?", (batch_id,))
+                # The requeued input will have a new batch. Never project the
+                # unsubmitted copy a second time as if Qwen had received it.
+                db.execute("UPDATE room_native_turns SET excluded=1 WHERE batch_id=?", (batch_id,))
             receipt = self._append(db, "system", f"Turn {batch_id} is waiting for the daily budget reset at {central_time(until)}.")
             db.execute("UPDATE batches SET status='deferred',outcome=?,finished_at=? WHERE id=?",
                        (receipt, self.clock().isoformat(), batch_id))

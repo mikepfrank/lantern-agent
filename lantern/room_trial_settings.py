@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import re
 from uuid import uuid4
 
+from .turn_threads import PINNED, segmented
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS room_trial_changes (
@@ -18,6 +20,7 @@ USAGE = ("Use /context compaction, max-fit, or batched to choose who replies. "
          "Use /context parallel or single to change participation, /context off to end the trial, "
          "or /context status to check.")
 _MODE = re.compile(r"/context(?:[ \t]+(status|off|compaction|max[-_]fit|batched|parallel|single))?[ \t]*")
+SEGMENTED_USAGE = "Use /context max-fit, /context batched or /context status."
 
 
 @dataclass(frozen=True)
@@ -90,14 +93,23 @@ def process_commands(store, db):
     for row in rows:
         if row["text"].split(maxsplit=1)[0] != "/context":
             continue
+        restricted = segmented(db)
+        usage = SEGMENTED_USAGE if restricted else USAGE
         match = _MODE.fullmatch(row["text"].rstrip("\r\n"))
         if not match or row["image"] is not None:
-            notice = f"Context command at event #{row['id']} was declined. Send the command on its own line without an attachment. {USAGE}"
+            notice = f"Context command at event #{row['id']} was declined. Send the command on its own line without an attachment. {usage}"
         else:
             wanted = (match[1] or "status").replace("-", "_")
             previous = selected(db)
             mode, speaker = _choice(previous, wanted)
             choice = previous
+            if mode not in PINNED and restricted:
+                store._append(db, "system",
+                    "This room now stores a separate Codex thread per turn. Compaction and parallel mode "
+                    "need a rebuilt baseline before they can resume. The current policy is unchanged. "
+                    + SEGMENTED_USAGE)
+                db.execute("DELETE FROM inbox WHERE event_id=? AND batch_id IS NULL", (row["id"],))
+                continue
             if (mode, speaker) != (previous.mode, previous.speaker):
                 epoch, scope = ((row["id"], uuid4().hex) if previous.mode == "off"
                                 else (previous.epoch, previous.scope))
@@ -110,6 +122,6 @@ def process_commands(store, db):
                 current = batch_selection(db, active["id"])
                 notice += f" Turn {active['id']} is using {_description(current)}."
             if wanted == "status":
-                notice += f" {USAGE}"
+                notice += f" {usage}"
         store._append(db, "system", notice)
         db.execute("DELETE FROM inbox WHERE event_id=? AND batch_id IS NULL", (row["id"],))

@@ -10,7 +10,7 @@ from .compaction_annotations import room_compaction_notices
 from .luna import Luna
 from .review_vendors import ReviewerVendors
 from .rolling_catalog import CARRIER_EFFECTIVE_WINDOW
-from .rolling_gateway import NativeTrialHistory, RollingArm
+from .rolling_gateway import NativeTrialHistory, RollingArm, TurnHistory
 from .rolling_notice import latest_batch_scroll
 from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
 from .rolling_turn_numbers import room_turn_numbers
@@ -40,7 +40,7 @@ class RoomPolicyTrial:
         selected = self.store.context_trial()
         return selected.mode == "parallel" and selected.scope == scope
 
-    def start_turn(self, selection, codex_home, persona, thread, ledger, batch_id=None):
+    def start_turn(self, selection, codex_home, persona, thread, ledger, batch_id=None, *, fresh=False):
         if self.pool and self.previous != selection and not self.pool.wait(600):
             raise RuntimeError("The preceding context comparison has not finished switching speakers.")
         self.previous = selection
@@ -50,9 +50,14 @@ class RoomPolicyTrial:
         policy = selection.speaker
         identity = TrialIdentity(selection.scope, policy, endpoint)
         expected_window = CARRIER_EFFECTIVE_WINDOW if selection.mode in ("max_fit", "batched") else None
-        history = NativeTrialHistory(codex_home, persona,
-                                     notice_source=partial(room_compaction_notices, self.store.path),
-                                     expected_window=expected_window)
+        if fresh:
+            if not thread or not batch_id or expected_window is None:
+                raise ValueError("Fresh native sessions require a pinned rolling room.")
+            history = TurnHistory(codex_home, persona, self.store, thread, batch_id, expected_window=expected_window)
+        else:
+            history = NativeTrialHistory(codex_home, persona,
+                                         notice_source=partial(room_compaction_notices, self.store.path),
+                                         expected_window=expected_window)
         window = int(os.environ.get("LANTERN_TRIAL_WINDOW_TOKENS", "258400"))
         batch_size = int(os.environ.get("LANTERN_TRIAL_BATCH_SIZE", "4"))
         bytes_per_token = float(os.environ.get("LANTERN_TRIAL_BYTES_PER_TOKEN", DEFAULT_BYTES_PER_TOKEN))

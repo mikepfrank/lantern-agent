@@ -1,5 +1,13 @@
 # Lantern project handoff
 
+## Development branch · rolling turn threads
+
+**December 27, 2026 UTC.** `codex/rolling-turn-threads` branches from `codex/automatic-recall` at `4acc30f`. Keep both separate from main. The worker is suspended after turn 1057 on the previous release. Mike confirmed private image inspection worked. He wants to be present for the next start. **Wait for his go-ahead before live activation.** No failed turn should be resubmitted automatically.
+
+The old worker resumed a growing native session on every turn. A local 32 MiB input check ran before the rolling selector. [Per-turn Codex threads](deploy/README.md#one-codex-thread-per-rolling-turn) keep the local input scoped to the active turn while preserving the original logical room ID and reading earlier evidence from registered logs. The archive is independent of the semantic recall index. Activation is opt-in for a pinned rolling policy and persists in the room. Compaction, parallel mode and reverting the executable alone would omit newer segments.
+
+A verified private rollback snapshot covers the stopped agent state and previous release, excluding working files. A network-isolated rehearsal on a disposable copy used the pinned native binary and simulated providers. Across a cold restart, the first two selections matched full scans of 1,057 and 1,058 prior turns respectively, including a start at turn 1047. The live trial and operator acceptance remain pending.
+
 ## Development branch · automatic recall
 
 **Private image inspection, December 25, 2026 UTC.** Worker `ca1a544` entered service after turn 1033. The supervised `view_image` tool accepts the same five sources as `share_image` without a caption. It adds no room event or export attachment. Preview pixels reach the current turn's model and may reach reviewers. They share the four-image window with other pictures. Reopen the source to inspect again on another turn. Only `share_image` posts the picture.

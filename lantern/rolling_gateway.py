@@ -1,12 +1,13 @@
 """Admission state for a single isolated rolling comparison arm."""
 
 import json
+import sqlite3
 from threading import Event, Lock
 
 from .attachments import MAX_IMAGE_BASE64, MAX_TURN_IMAGES
 from .rolling_history import DispatchSources
 from .rolling_sizing import DEFAULT_BYTES_PER_TOKEN
-from .rolling_window import RollingToolFreeError
+from .rolling_window import RollingArchiveError, RollingNativeWindowError, RollingToolFreeError
 from .transport import MAX_REQUEST_BYTES, ProtocolError
 
 
@@ -40,6 +41,52 @@ class NativeTrialHistory:
                                      persona=self.persona, notices=notices, expected_window=self.expected_window)
 
 
+class TurnHistory(NativeTrialHistory):
+    """Read only the active child from Codex. History belongs to its room."""
+
+    def __init__(self, home, persona, store, room, batch, *, expected_window):
+        super().__init__(home, persona, expected_window=expected_window)
+        self.store, self.room, self.batch = store, room, batch
+
+    def on_turn_started(self, thread, turn):
+        from .turn_threads import started
+        started(self.store, self.room, self.batch, thread, turn)
+        super().on_turn_started(thread, turn)
+
+    def for_rolling(self, native_input, arm):
+        try:
+            return self._verified_sources(native_input, arm)
+        except RollingNativeWindowError:
+            raise
+        except (ValueError, OSError, sqlite3.Error, TypeError, KeyError, StopIteration) as exc:
+            raise RollingArchiveError("Rolling history validation failed. Check the native session logs "
+                                      "and their room bindings before resuming.") from exc
+
+    def _verified_sources(self, native_input, arm):
+        from .compaction_annotations import room_compaction_notices
+        from .rolling_history import without_environment
+        from .rolling_request import _host_item, _wire_item
+        from .turn_index import indexed_prior
+        from .rolling_window import RollingWindowError
+
+        live = self()
+        # Authenticate the whole exchange *before* projecting Codex's initial
+        # environment item away. Keep the independent scaffold check below.
+        raw = [_wire_item(i) for i in native_input if not _host_item(i)]
+        if live.sealed or raw != [_wire_item(i) for i in live.current.model_items()]:
+            raise RollingWindowError("The new native thread must contain only the authenticated current turn.")
+        current = without_environment(live.current)
+        if len(current.items) != len(live.current.items):
+            native_input = list(native_input)
+            del native_input[next(i for i, item in enumerate(native_input) if not _host_item(item))]
+        prior = indexed_prior(self.home, self.room, before_batch=self.batch, current=current,
+                              notices=room_compaction_notices(self.store.path, self.room),
+                              window_tokens=arm.window_tokens, previous_oldest=arm.cursor[0],
+                              previous_newest=arm.cursor[1], last_scroll=arm.last_scroll,
+                              image_tokens=arm.image_tokens, bytes_per_token=arm.bytes_per_token)
+        return DispatchSources(prior, current, live.trusted_scaffold), native_input
+
+
 class RollingArm:
     def __init__(self, *, history_source, mode, window_tokens, batch_size=1, image_tokens=2048,
                  trusted_scaffold=(), previous_oldest=None, previous_newest=None, text_token_count=None,
@@ -68,7 +115,10 @@ class RollingArm:
             raise RollingToolFreeError("Rolling context blocked an unexpected tool-free request from Codex. "
                                        "Check the native compaction settings.")
         with self._lock:
-            snapshot = self.history_source()
+            if isinstance(self.history_source, TurnHistory):
+                snapshot, native_input = self.history_source.for_rolling(native_input, self)
+            else:
+                snapshot = self.history_source()
             if isinstance(snapshot, DispatchSources):
                 sealed, current, scaffold = snapshot.sealed, snapshot.current, snapshot.trusted_scaffold
             else:

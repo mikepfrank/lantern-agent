@@ -40,6 +40,56 @@ class DispatchSources:
     trusted_scaffold: tuple[dict, ...]
 
 
+def without_environment(turn: RawTurn) -> RawTurn:
+    """Remove a fresh session's setup item after authenticating its *full* input.
+
+    Codex gives this item a user role. Only native, part-level harness provenance
+    can identify it. An operator can legitimately type the same text. Preserve
+    all other original items, including user messages added while steering.
+    """
+    if not turn.items:
+        return turn
+    item = turn.items[0]
+    meta = item.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(meta, dict) or meta.get("content_item_kinds") != ["environments.environment_context"]:
+        return turn
+    parts = item.get("content")
+    tags = meta.get("content_item_metadata")
+    origin = (tags[0].get("provenance") if isinstance(tags, list) and len(tags) == 1
+              and isinstance(tags[0], dict) else None)
+    if not (item.get("type") == "message" and item.get("role") == "user"
+            and isinstance(origin, dict) and origin.get("type") == "harness"
+            and not origin.get("hook") and not origin.get("from_additional_requirements")
+            and isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+            and set(parts[0]) == {"type", "text"} and parts[0]["type"] == "input_text"
+            and isinstance(parts[0]["text"], str)):
+        raise ValueError("Unknown provenance for native environment setup.")
+    notices = {}
+    for offset, texts in turn.notices_after.items():
+        shifted = max(0, offset - 1)
+        notices[shifted] = (*notices.get(shifted, ()), *texts)
+    return RawTurn(turn.key, turn.items[1:], notices, {i - 1: n for i, n in turn.tool_output_limits.items()})
+
+
+@dataclass(frozen=True)
+class SealedRange:
+    """An original turn and its exact range in an immutable native log."""
+    turn: RawTurn
+    start: int
+    end: int
+    digest: bytes
+
+
+def sealed_ranges(path, thread_id, *, start_at=None, only_turn=None, notices=()):
+    """Read a closed archive or a known tail, checking each complete range.
+
+    The initial offset is taken only from the private index. A standalone
+    compaction before an original turn belongs to that turn's byte range.
+    A per-turn log must have exactly its registered native turn.
+    """
+    yield from _read_turns(path, thread_id, sealed=True, start_at=start_at, only_turn=only_turn, notices=notices)
+
+
 def iter_rollout_turns(path: Path, thread_id: str):
     """Yield only original conversation items, grouped by verified native turn boundaries.
 
@@ -133,7 +183,8 @@ def _discard_checkpoint_output(items, payload, receipt, visible_messages, notice
             notices_after[start] = (*notices_after.get(start, ()), *notices_after.pop(offset))
 
 
-def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=None, notices=(), expected_window=None):
+def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=None, notices=(), expected_window=None,
+                sealed=False, start_at=None, only_turn=None):
     if not isinstance(thread_id, str) or not thread_id:
         raise ValueError("An expected native thread ID is required.")
     with path.open("rb") as stream:
@@ -145,6 +196,12 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
         record = _record(header)
         if record["type"] != "session_meta" or record["payload"].get("id") != thread_id:
             raise ValueError("Native history belongs to a different thread.")
+        if sealed:
+            if start_at is not None:
+                if not len(header) <= start_at < size:
+                    raise ValueError("Invalid archived turn offset.")
+                stream.seek(start_at)
+            start, digest, buffered = stream.tell(), sha256(), None
         if persona is not None:
             base = record["payload"].get("base_instructions")
             saved = base.get("text") if isinstance(base, dict) else None
@@ -170,14 +227,18 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
             if len(line) > MAX_LINE:
                 raise ValueError("Native history contains an oversized record.")
             if not line.endswith(b"\n"):
-                if dispatch_turn is not None:
+                if dispatch_turn is not None or sealed:
                     raise ValueError("Native dispatch history ends in an incomplete record.")
                 break
+            if sealed:
+                digest.update(line)
             record = _record(line)
             kind, payload = record["type"], record.get("payload")
             if kind == "session_meta":
                 raise ValueError("Unexpected second thread header.")
             if kind == "compacted":
+                if only_turn is not None:
+                    raise ValueError("Unexpected compaction in a single rolling turn.")
                 _discard_checkpoint_output(items, payload, receipt, visible_messages, notices_after)
                 if historical:
                     if not isinstance(payload, dict):
@@ -210,6 +271,8 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                     visible_messages.add(item["id"])
                 if event == "task_started":
                     turn_id = payload.get("turn_id")
+                    if only_turn is not None and turn_id != only_turn:
+                        raise ValueError("Native turn differs from the registered room turn.")
                     if key is not None or not isinstance(turn_id, str) or not turn_id or turn_id in seen_turns:
                         raise ValueError("Missing, duplicate, or overlapping native turn boundary.")
                     if turn_id == dispatch_turn and expected_window is not None:
@@ -227,7 +290,14 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
                     if pending:
                         raise ValueError("Sealed native turn has an unmatched tool call.")
                     if items:
-                        yield RawTurn(key, tuple(items), notices_after, tool_output_limits)
+                        turn = RawTurn(key, tuple(items), notices_after, tool_output_limits)
+                        if sealed:
+                            if buffered is not None:
+                                yield buffered
+                            buffered = SealedRange(turn, start, stream.tell(), digest.digest())
+                            start, digest = stream.tell(), sha256()
+                        else:
+                            yield turn
                         notices_after = {}
                     # A standalone checkpoint can have no original items. Its
                     # room marker remains immediately before the next original.
@@ -278,6 +348,22 @@ def _read_turns(path, thread_id, *, dispatch_turn=None, persona=None, scaffold=N
             if item_type == "function_call_output" or payload.get("role") == "user":
                 output_start = len(items)
 
+        if sealed:
+            if key is not None:
+                raise ValueError("Archived native history ends in an open turn. Check its receipts before recovery.")
+            latest = path.stat()
+            if (not os.path.samestat(snapshot, latest) or latest.st_size != size
+                    or latest.st_mtime_ns != snapshot.st_mtime_ns):
+                raise ValueError("Archived native history changed during indexing.")
+            if buffered is not None:
+                # Place a trailing standalone Service checkpoint after the
+                # last original when there is no next turn in this file.
+                if notices_after:
+                    t = buffered.turn
+                    t.notices_after[len(t.items)] = (*t.notices_after.get(len(t.items), ()), *notices_after[0])
+                yield buffered
+            elif only_turn is not None or notices_after:
+                raise ValueError("Registered native history contains no completed original turn.")
         if dispatch_turn is not None:
             if key != dispatch_turn:
                 raise ValueError("Native history does not end in the expected open turn.")

@@ -285,6 +285,18 @@ class TransportTests(unittest.TestCase):
             due.return_value = False
             self.assertNotIn("notes/handoff.md", send(declared))
 
+    def test_native_input_limit_is_distinct_from_model_context_rejection(self):
+        with self.gateway("fastest", long_native_history=True) as gate:
+            self.assertEqual(gate.native_byte_limit, 32 * 1024 * 1024)
+            gate.native_byte_limit = 100
+            status, body = self.request(gate, input="private content")
+            self.assertEqual(status, 413)
+            self.assertEqual(json.loads(body)["error"]["code"], "native_request_size")
+            self.assertGreater(gate.evidence[-1]["native_request_bytes"], 100)
+            self.assertNotIn("private content", str(gate.evidence))
+        self.reserve.assert_not_called()
+        self.assertFalse(self.wire)
+
     def test_unexpected_pinned_checkpoint_has_a_specific_error_before_dispatch(self):
         history = Mock()
         arm = RollingArm(history_source=history, mode="max_fit", window_tokens=258400)

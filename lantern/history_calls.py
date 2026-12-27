@@ -155,9 +155,11 @@ def _record(line):
 class _CallStream:
     def __init__(self, file, thread_id):
         self.file = file
+        self.thread = thread_id
         self.native_turn = None
         stat = os.fstat(file.fileno())
         self.size = stat.st_size
+        self.modified = stat.st_mtime_ns
         header = file.readline(MAX_LINE + 1)
         if len(header) > MAX_LINE or not header.endswith(b"\n"):
             raise ValueError("Incomplete or oversized native history header.")
@@ -166,7 +168,7 @@ class _CallStream:
             raise ValueError("Native history belongs to a different thread.")
         self.identity = f"{stat.st_dev}:{stat.st_ino}:{hashlib.sha256(header).hexdigest()}"
 
-    def read(self, start_offset, lookup_tool, native_turn=None):
+    def read(self, start_offset, lookup_tool, native_turn=None, *, expected_turn=None):
         """Yield the committed byte offset and optionally one eligible event.
 
         lookup_tool reads the catalogue by native call ID, including rows added
@@ -174,13 +176,21 @@ class _CallStream:
         Preserve native_turn together with the offset across refreshes; assistant
         item IDs are anchor markers for exact joins to the room's reply blocks.
         The snapshot ends before an incomplete final record.
+
+        In a one-turn segment, only the manifest's turn may supply records.
+        A committed offset past the header means task_started was verified.
+        An empty native_turn at that point means the task has already ended.
         """
         if not 0 <= start_offset <= self.size:
             raise ValueError("Native history offset is outside the saved rollout.")
         file = self.file
         self.native_turn = native_turn
+        started = bool(start_offset)
+        if expected_turn and native_turn not in (None, expected_turn):
+            raise ValueError("History cursor belongs to another native turn.")
         file.seek(start_offset)
         while file.tell() < self.size:
+            first = file.tell() == 0
             line = file.readline(min(MAX_LINE + 1, self.size - file.tell()))
             if len(line) > MAX_LINE:
                 raise ValueError("Native history contains an oversized record.")
@@ -189,6 +199,25 @@ class _CallStream:
             record = _record(line)
             payload = record.get("payload")
             kind = record.get("type")
+            if kind == "session_meta" and not first:
+                raise ValueError("Unexpected second history header.")
+            if expected_turn:
+                event = payload.get("type") if kind == "event_msg" else None
+                if kind in ("turn_context", "event_msg") and (
+                        payload.get("thread_id") not in (None, self.thread)
+                        or payload.get("turn_id") not in (None, expected_turn)):
+                    raise ValueError("History record belongs to another native thread or turn.")
+                if event == "task_started":
+                    if started or payload.get("turn_id") != expected_turn:
+                        raise ValueError("Unexpected native turn in a registered history segment.")
+                    started = True
+                if kind == "turn_context" or event in ("task_complete", "turn_aborted"):
+                    if self.native_turn != expected_turn or payload.get("turn_id") != expected_turn:
+                        raise ValueError("Unmatched native history boundary.")
+                if kind == "response_item" and self.native_turn != expected_turn:
+                    raise ValueError("History item outside the bound turn.")
+                if kind == "compacted" or event == "thread_rolled_back":
+                    raise ValueError("Unexpected history change in a one-turn segment.")
             if kind == "turn_context" or (kind == "event_msg" and payload.get("type") == "task_started"):
                 value = payload.get("turn_id")
                 self.native_turn = value if isinstance(value, str) and value else None
@@ -196,6 +225,8 @@ class _CallStream:
                 if payload.get("turn_id") == self.native_turn:
                     self.native_turn = None
             yield file.tell(), _event(record, lookup_tool, self.native_turn)
+        if expected_turn and not started:
+            raise ValueError("The bound native turn has not yet been recorded.")
 
 
 @contextmanager

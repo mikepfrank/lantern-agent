@@ -8,6 +8,12 @@ class RollingWindowError(ValueError):
     """The available history and budget cannot produce a valid rolling request."""
 
 
+class RollingArchiveError(RollingWindowError):
+    """A rolling input could not be verified against its registered native log."""
+
+    code = "rolling_archive"
+
+
 class RollingCapacityError(RollingWindowError):
     """A locally estimated request exceeds the rolling input allowance."""
 
