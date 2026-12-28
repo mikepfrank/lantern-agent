@@ -32,27 +32,32 @@ class MidTurnTests(unittest.TestCase):
         self.ask("Anything else?", "I observed Mars today.")
         self.requests = []
 
-    def start(self, prompt=HEARTBEAT, *, mid=True, oldest=3):
+    def start(self, prompt=HEARTBEAT, *, mid=True, oldest=3, approval=None):
         self.command("live-start", "--turns", "1", *(["--mid-turn"] if mid else []))
-        if prompt == HEARTBEAT:
+        if prompt == HEARTBEAT or approval:
             with self.store._connect(write=True) as db:
                 event = self.store._append(db, "system", prompt)
+                if approval:
+                    db.execute("INSERT INTO import_approval_events VALUES(?,?,42,'once')", (event, approval))
                 db.execute("INSERT INTO inbox(event_id) VALUES(?)", (event,))
         else:
             self.store.submit(prompt)
-        self.turn = self.store.claim().id
+        batch = self.store.claim()
+        self.turn = batch.id
         self.active = [{"role": "user", "content": prompt}]
         old = RawTurn("old", ({"role": "user", "content": "Anything else?"}, message("I observed Mars today.")))
         self.arm = RollingArm(history_source=lambda: ([old], RawTurn("current", tuple(self.active))),
                               mode="max_fit", window_tokens=16384, room_turn=self.turn, turn_numbers={"old": oldest})
-        self.recall = self.arm.recall = delivery.LiveRecall(self.state, self.thread, self.turn)
-        self.assertEqual(self.recall.offers_focus(), mid)
+        self.recall = self.arm.recall = delivery.LiveRecall(self.state, self.thread, self.turn,
+                                                            approval=batch.import_approval)
+        self.assertEqual(self.recall.offers_focus(), mid and (not approval or self.status().get("large", False)))
         return self.send()
 
     def send(self, *items, expand=None):
         self.active.extend(items)
         tools = [dict(name=name, parameters={"type": "object"}) for name in
-                 ("web_search", "read_web_page", "history_open", "x_read_post", "read_heritage", "message_operator")]
+                 ("web_search", "read_web_page", "history_open", "x_read_post", "read_heritage",
+                  "message_operator", "import_file", "coding_run")]
 
         def reserve(wire, rolling_context):
             self.requests.append(rolling_context)
@@ -67,6 +72,11 @@ class MidTurnTests(unittest.TestCase):
 
     def status(self):
         return self.command("live-status", "--results")
+
+    def test_legacy_trial_does_not_check_approval_wakes(self):
+        self.start("File approved.", approval="file")
+        self.assertNotIn("untrusted_history", str(self.send(message(QUERY))))
+        self.assertFalse(self.status()["receipts"])
 
     def test_heartbeat_intermediate_question_triggers_once_on_next_request(self):
         with patch.object(recall_live_select, "history_records", wraps=recall_live_select.history_records) as snapshot:

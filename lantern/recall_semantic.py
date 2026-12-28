@@ -110,11 +110,47 @@ def _context(rows, oldest):
     return "\n".join(f"Lantern, turn {t}: {recent[t]}" for t in sorted(recent)[-3:])
 
 
+def _rank_passages(rank, eligible, targets):
+    """Keep a report's best cosine across all cue and report passages."""
+    if len(targets) == 1:
+        return rank(eligible, targets[0])
+    best = {}
+    for target in targets:
+        # The global top 20 distinct reports must occur in some local top 20.
+        for row in rank(eligible, target):
+            ref = row["ref"]
+            key = (-row["similarity"], ref, row.get("offset", 0))
+            if ref not in best or key < best[ref][0]:
+                best[ref] = key, row
+    return [row for _, row in sorted(best.values())[:recall_large.LIMIT]]
+
+
 class SemanticIndex:
-    def __init__(self, rows, rank, trigger):
-        self.rows, self.rank, self.trigger = rows, rank, trigger
+    def __init__(self, trigger, resident):
+        self.trigger, self.resident = trigger, resident
+        self.rows = self.rank = None
         self.seen = set()
         self.checks = 0
+
+    def prepare(self, state, thread, turn, oldest, window):
+        diagnostics = window["diagnostics"]
+        try:
+            if self.resident is None:
+                rows = _snapshot(state, thread, turn, oldest)
+                encoder = recall_large.LargeEncoder(state, thread, purpose="index", deadline=window["deadline"])
+                vectors, _ = _vectors(state, thread, rows, encoder)
+
+                def rank(eligible, target):
+                    return recall_large.rank(eligible, vectors, target)
+            else:
+                rows, rank = self.resident.prepare(thread, turn, oldest, window["deadline"])
+                diagnostics.add("resident_" + self.resident.backend)
+        except (ValueError, OSError, sqlite3.Error, SemanticUnavailable):
+            diagnostics.add("large_offline")
+            return False
+        diagnostics.add("large_indexed")
+        self.rows, self.rank = rows, rank
+        return True
 
     def select(self, state, thread, query, oldest, window, *, event=None, purpose="automatic"):
         diagnostics = window["diagnostics"]
@@ -125,8 +161,8 @@ class SemanticIndex:
             return []
         try:
             model = recall_large.LargeEncoder(state, thread, purpose=purpose, deadline=window["deadline"])
-            target, = model.encode([query])
-            ranked = self.rank(eligible, target)
+            targets = model.encode(query if isinstance(query, list) else [query])
+            ranked = _rank_passages(self.rank, eligible, targets)
             diagnostics.add("large_ranked")
             for rank, row in enumerate(ranked, 1):
                 row["match"] = dict(rank=rank, pool=len(ranked))
@@ -145,7 +181,8 @@ class SemanticIndex:
         diagnostics.add("judge_selected" if selected else "judge_none")
         items = []
         for row in selected:
-            item = lead(dict(row, reason="semantic", tentative=True), query, oldest, event=event)
+            # Luna's verified anchor identifies the quote for multi-passage queries.
+            item = lead(dict(row, reason="semantic", tentative=True), row["anchor"], oldest, event=event)
             if item["fingerprint"] in window["recent"]:
                 diagnostics.add("recent")
                 continue
@@ -182,7 +219,8 @@ class SemanticIndex:
             if i >= start and name.startswith("history_"):
                 diagnostics.add("manual_lookup")
                 return [], None
-        signals = recall_signals.signals(active, start, state=state, thread=thread, turn=window["turn"])
+        signals = recall_signals.signals(active, start, state=state, thread=thread, turn=window["turn"],
+                                         page_windows=True)
         cues = []
         for s in signals:
             text = s["text"]
@@ -198,12 +236,23 @@ class SemanticIndex:
         if not cues:
             diagnostics.add("no_signal")
             return [], None
-        # One request per new batch, with visible progress first. Spread the
-        # available text across search hits instead of always taking hit #1.
         self.checks += 1
-        width = 4000 // len(cues)
-        query = "\n".join(s["text"][:width] for s in cues).encode()[:8192].decode(errors="ignore")
-        event = cues[0] if len(cues) == 1 else {"kind": "batch"}
+        if self.trigger[0] == "encounter_only":
+            if recall_live_select._opening(state, thread, window["turn"], encounters=True) != self.trigger:
+                diagnostics.add("restricted")
+                return [], None
+            if self.rows is None and not self.prepare(state, thread, window["turn"], oldest, window):
+                return [], None
+        # Preserve each page window in a single embedding batch and one Luna
+        # decision. Concatenating and clipping here would lose the page tail.
+        if len(cues) > 1 and any(s["kind"] == "page" for s in cues):
+            query = [s["text"] for s in cues]
+            diagnostics.add("page_windows")
+        else:
+            width = 4000 // len(cues)
+            query = "\n".join(s["text"][:width] for s in cues).encode()[:8192].decode(errors="ignore")
+        one_page = cues[0]["kind"] == "page" and len({s["index"] for s in cues}) == 1
+        event = cues[0] if len(cues) == 1 or one_page else {"kind": "batch"}
         selected = self.select(state, thread, query, oldest, window, event=event)
         return selected, max(s["index"] for s in cues) + 1
 
@@ -211,31 +260,24 @@ class SemanticIndex:
 def opening(state, thread, turn, oldest, window, *, resident=None):
     state = Path(state)
     diagnostics = window["diagnostics"]
-    trigger = recall_live_select._opening(state, thread, turn, diagnostics)
+    encounters = window.get("mid_turn", False)
+    trigger = recall_live_select._opening(state, thread, turn, diagnostics, encounters=encounters)
     if not trigger or not hosted_safe_text(trigger[1]):
         diagnostics.add("opening_excluded")
         return [], None
-    try:
-        if resident is None:
-            rows = _snapshot(state, thread, turn, oldest)
-            encoder = recall_large.LargeEncoder(state, thread, purpose="index", deadline=window["deadline"])
-            vectors, _ = _vectors(state, thread, rows, encoder)
-
-            def rank(eligible, target):
-                return recall_large.rank(eligible, vectors, target)
-        else:
-            rows, rank = resident.prepare(thread, turn, oldest, window["deadline"])
-            diagnostics.add("resident_" + resident.backend)
-    except (ValueError, OSError, sqlite3.Error):
-        diagnostics.add("large_offline")
+    index = SemanticIndex(trigger, resident)
+    if trigger[0] == "encounter_only":
+        # No opening model calls, no authorization text in the stored trigger
+        # or in later judge context. Wait for an independently eligible cue.
+        diagnostics.add("encounter_only")
+        return [], index
+    if not index.prepare(state, thread, turn, oldest, window):
         return [], None
-    diagnostics.add("large_indexed")
-    index = SemanticIndex(rows, rank, trigger)
     if trigger[1]:
         selected = index.select(state, thread, trigger[1], oldest, window)
     else:
         diagnostics.add("no_signal")
         selected = []
-    if recall_live_select._opening(state, thread, turn) != trigger:
+    if recall_live_select._opening(state, thread, turn, encounters=encounters) != trigger:
         return [], None
     return selected, index

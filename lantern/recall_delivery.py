@@ -80,9 +80,10 @@ def _variants(items, phase):
 class LiveRecall:
     """Transient state for one pinned batch. Admissions run under the rolling arm lock."""
 
-    def __init__(self, state, thread, turn, *, resident=None):
+    def __init__(self, state, thread, turn, *, resident=None, approval=False):
         self.key = (state, thread, turn)
         self.resident = resident
+        self.approval = approval
         self.attempted = False
         self.admission = self.request_id = None
         self._requests = {}
@@ -90,9 +91,15 @@ class LiveRecall:
         self._through = 0
         self._focused = False
 
+    def _opening_window(self):
+        window = recall_live_trial.active(*self.key)
+        if self.approval and not (window and window.get("large") and window["mid_turn"]):
+            return None
+        return window
+
     def offers_focus(self):
         try:
-            window = recall_live_trial.active(*self.key)
+            window = self._opening_window()
             return bool(window and window["mid_turn"])
         except Exception:
             # A damaged optional ledger must not prevent normal tool setup.
@@ -127,7 +134,7 @@ class LiveRecall:
             if phase == "opening":
                 if size != 1:
                     return original
-                window = recall_live_trial.active(*self.key)
+                window = self._opening_window()
                 if not window:
                     return original
                 self._trial, self._native, self._through = window["id"], current.key, size

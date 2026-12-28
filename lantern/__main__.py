@@ -535,9 +535,9 @@ async def main(args):
         in_room = store is not None and batch_id is not None
         live_recall = None
         if (trial and trial.rolling and context_trial.mode != "parallel" and in_room
-                and private_chat and independent and thread and trigger in {"operator", "heartbeat"}):
+                and private_chat and independent and thread and trigger in {"operator", "heartbeat", "import_approval"}):
             from .recall_delivery import LiveRecall
-            live_recall = LiveRecall(state, thread, batch_id, resident=resident)
+            live_recall = LiveRecall(state, thread, batch_id, resident=resident, approval=trigger == "import_approval")
             trial.rolling.recall = live_recall
         tools = tool_registry(notify, focus=live_recall is not None and live_recall.offers_focus())
         turn_content = TurnContent() if x_config or (notify and independent and operator_room) else None

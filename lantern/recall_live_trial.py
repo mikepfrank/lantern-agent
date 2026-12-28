@@ -28,7 +28,8 @@ _LABELS = {
 # Keep the original timing schema readable by the previous branch release.
 # No free-form strings, identifiers, prompts or snippets enter this table.
 _CODES = frozenset("""
-    opening_excluded authority_language no_snapshot no_signal no_match no_subject restricted
+    opening_excluded authority_language approval_notice encounter_only page_windows
+    no_snapshot no_signal no_match no_subject restricted
     visible_subject visible_work correction known duplicate recent repeated_read visible unchanged
     no_evidence unsafe stale manual_lookup prior_work receipt semantic
     vector_offline vector_deadline vector_scored vector_empty

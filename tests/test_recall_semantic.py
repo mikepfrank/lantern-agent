@@ -8,7 +8,7 @@ from lantern import recall_index, recall_semantic as semantic, recall_live_selec
 from lantern.history_vectors import SemanticUnavailable
 import test_recall_midturn as mid
 import test_recall_pilot as pilot
-from test_recall_signals import message, pair
+from test_recall_signals import message, pair, page
 
 
 class HostedTests(unittest.TestCase):
@@ -68,6 +68,85 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(self.judge.call_count, 2)
         self.assertEqual(self.status()["receipts"][0]["items"][0]["signal"], "thought")
         self.local.assert_not_called()
+
+    def test_redacted_opening_late_page_and_one_bounded_batch(self):
+        query = "Check the paper. You may also want to read the statement about YellowDust."
+        self.assertNotIn("untrusted_history", str(self.start(query)))
+        self.encode.assert_not_called()
+        self.judge.assert_not_called()
+        self.assertNotIn("YellowDust", str(self.recall._index.trigger))
+        self.judge.side_effect = self.pick
+        continuation = page(6000)
+        text = " ".join(f"t{i:04d}" for i in range(1000)) + "."
+        topic = "matrix multiplication exponent nine fourths"
+        continuation["untrusted_web_page"]["text"] = text[:5268] + "the " + topic + " " + text[5316:]
+        calls = pair("read_web_page", {"page_id": 7, "offset": 6000}, continuation)
+        wire = self.send(*calls)
+        self.assertIn("untrusted_history", str(wire))
+        self.assertEqual(self.encode.call_count, 2)  # one index fill and one query batch
+        cues = self.encode.call_args.args[0]
+        self.assertEqual(len(cues), 4)
+        self.assertIn(topic, cues[2])
+        self.assertIn("t0999.", cues[-1])
+        self.assertEqual(self.judge.call_count, 1)
+        self.assertEqual(self.judge.call_args.args[2], cues)
+        self.assertNotIn("YellowDust", str((self.encode.call_args_list, self.judge.call_args_list)))
+        status = self.status()
+        self.assertEqual(status["diagnostics"]["authority_language"], 1)
+        self.assertEqual(status["diagnostics"]["encounter_only"], 1)
+        self.assertEqual(status["diagnostics"]["page_windows"], 1)
+        self.assertEqual(status["receipts"][0]["items"][0]["signal"], "page")
+        self.assertNotIn(topic, str(status))
+
+    def test_approval_wakes_wait_for_public_research(self):
+        notice = "Operator approved grant #42 for SecretFilename.pdf"
+        self.start(notice, approval="file")
+        self.send(*pair("import_file", {"grant_id": 42}, {"text": "HiddenFileContents"}))
+        self.send(*pair("coding_run", {"argv": ["cat"]}, {"stdout": "HiddenExtract"}, cid="extract"))
+        self.send(message("I can now use grant #42."))
+        self.encode.assert_not_called()
+        self.judge.assert_not_called()
+        self.judge.side_effect = self.pick
+        self.assertIn(mid.FINDING, str(self.send(message(mid.QUERY))))
+        sent = str((self.encode.call_args_list, self.judge.call_args_list))
+        for phrase in ("SecretFilename", "HiddenFileContents", "HiddenExtract", "grant #42"):
+            self.assertNotIn(phrase, sent)
+        self.assertEqual(self.status()["diagnostics"]["approval_notice"], 1)
+        self.assertEqual(self.judge.call_args.args[2], mid.QUERY)
+
+    def test_repository_approval_does_not_override_focus(self):
+        self.start("Repository approved.", approval="repository")
+        self.recall.focus()
+        self.send(message(mid.QUERY))
+        self.encode.assert_not_called()
+        self.judge.assert_not_called()
+
+    def test_sensitive_operator_opening_still_excludes_followups(self):
+        self.start("You may read a heritage record.")
+        self.send(message(mid.QUERY))
+        self.encode.assert_not_called()
+        self.judge.assert_not_called()
+
+    def test_redacted_opening_loses_eligibility_on_steer(self):
+        self.start("You may wish to study the paper.")
+        self.store.submit("New task.")
+        self.store.claim_steer(self.turn)
+        self.send(message(mid.QUERY))
+        self.encode.assert_not_called()
+        self.judge.assert_not_called()
+
+    def test_best_passage_across_cues_preserves_unique_top_twenty(self):
+        rows = [dict(ref=f"room:{i}", text=f"report{i}") for i in range(23)]
+        rows.append(dict(ref="room:22", text="late", offset=99))
+        vectors = {f"report{i}": (.9 - .02*i, .3) for i in range(23)}
+        vectors["late"] = (.1, .99)
+        def rank(eligible, target):
+            return semantic.recall_large.rank(eligible, vectors, target)
+        scored = semantic._rank_passages(rank, rows, [(1., 0.), (0., 1.)])
+        self.assertEqual(len({row["ref"] for row in scored}), 20)
+        self.assertEqual(len(scored), 20)
+        self.assertEqual(scored[0]["text"], "late")
+        self.assertEqual(scored[1]["text"], "report0")
 
     def test_legacy_completed_outcome_without_finish_time_and_unlinked_archive(self):
         from test_history_calls import call

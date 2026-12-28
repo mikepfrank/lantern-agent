@@ -6,6 +6,7 @@ import sqlite3
 
 from . import recall_sources as sources
 from .history_records import history_records
+from .history_selection import hosted_safe_text
 from .recall_authority import AUTHORITY as _AUTHORITY, restricted
 from .recall_cues import note_plans
 from .recall_index import now, read_only
@@ -16,8 +17,8 @@ _HEARTBEAT = "Scheduled heartbeat. You may pursue your own priorities or finish 
 _RESULT = re.compile(r"result:([A-Za-z0-9_-]{1,512})")
 
 
-def _opening(state, thread, turn, diagnostics=None):
-    """Reject mixed batches, approval deliveries and late steering, even after ranking."""
+def _opening(state, thread, turn, diagnostics=None, *, encounters=False):
+    """Only the hosted encounter path can accept a redacted, cue-free opening."""
     with read_only(state / "chat.sqlite") as chat:
         events = chat.execute("""SELECT e.id,e.role,e.text,i.steered,a.event_id AS approval
             FROM inbox i JOIN events e ON i.event_id=e.id
@@ -25,15 +26,23 @@ def _opening(state, thread, turn, diagnostics=None):
             LEFT JOIN import_approval_events a ON a.event_id=e.id
             WHERE b.id=? AND b.status='active'
             AND (SELECT thread_id FROM room WHERE id=1)=? ORDER BY e.id""", (turn, thread)).fetchall()
-    if not events or any(e["steered"] or e["approval"] is not None for e in events):
+    if not events or any(e["steered"] for e in events):
+        return
+    if any(e["approval"] is not None for e in events):
+        if encounters and len(events) == 1 and events[0]["role"] == "system":
+            if diagnostics is not None:
+                diagnostics.add("approval_notice")
+            return "encounter_only", "", (events[0]["id"],)
         return
     if all(e["role"] == "operator" for e in events):
         body = "\n".join(e["text"] for e in events)
-        if sources.sensitive(body):
+        if sources.sensitive(body) or encounters and not hosted_safe_text(body):
             return
         if restricted(body):
             if diagnostics is not None:
                 diagnostics.add("authority_language")
+            if encounters:
+                return "encounter_only", "", tuple(e["id"] for e in events)
             return
         if body.strip():
             return "operator", body[-1600:], tuple(e["id"] for e in events)

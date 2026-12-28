@@ -10,9 +10,11 @@ import re
 import sqlite3
 
 from . import recall_sources as sources
+from .history_selection import hosted_safe_text
 from .page_fetch import _checked_url
+from .recall_authority import AUTHORITY
 from .recall_index import read_only
-from .web_reader import _DIRECTIVE, _upgrade_search_url
+from .web_reader import CHUNK, _DIRECTIVE, _upgrade_search_url
 from .x_api import _X_DIRECTIVE, _id
 from .x_browsing import _matches, _selection
 
@@ -26,6 +28,7 @@ _PROMPT = re.compile(r"\b(?:automated readers?|sign your reply|(?:use|invoke|cal
                      r"(?:the\s+)?history_(?:open|search|mark|semantic_search))\b", re.I)
 _MAX_SIGNALS = 12
 _MAX_TEXT = 2048
+_PAGE_OVERLAP = 256
 
 
 def _object(value):
@@ -35,16 +38,19 @@ def _object(value):
     return obj if isinstance(obj, dict) and "error" not in obj and "error_code" not in obj else {}
 
 
-def _cue(text, *, tail=False):
-    # Reject a sensitive passage before clipping it. Never join unrelated
-    # fragments or match a URL/identifier cut off by this local size bound.
+def _normalized(text):
+    # Screen the entire source before clipping or splitting it.
     if (not isinstance(text, str) or len(text) > 65536 or sources.sensitive(text)
             or _DIRECTIVE.search(text) or _X_DIRECTIVE.search(text) or _PROMPT.search(text)
             or _TRUNCATED.search(text)):
         return ""
     text = " ".join(text.split())
-    if not text.isprintable():
-        return ""
+    return text if text.isprintable() else ""
+
+
+def _cue(text, *, tail=False):
+    # Never match a URL or identifier cut off by this local size bound.
+    text = _normalized(text)
     if len(text) > _MAX_TEXT:
         if tail:
             return text[-_MAX_TEXT:].partition(" ")[2]
@@ -89,7 +95,29 @@ def _search(args, result):
                 yield dict(kind="search", key=key, text=text, result_ordinal=ordinal)
 
 
-def _page(args, result):
+def _page_passages(raw):
+    text = _normalized(raw)
+    if not text or len(text) > CHUNK or AUTHORITY.search(text) or not hosted_safe_text(text):
+        return
+    passage = ""
+    for word in text.split():
+        if len(word) > _MAX_TEXT:
+            # Never send a partial identifier or join text across a skipped word.
+            if passage:
+                yield passage
+            passage = ""
+            continue
+        if passage and len(passage) + 1 + len(word) > _MAX_TEXT:
+            yield passage
+            # Carry whole words forward only when the next new word also fits.
+            overlap = min(_PAGE_OVERLAP, _MAX_TEXT - len(word) - 1)
+            passage = passage[-(overlap + 1):].partition(" ")[2] if overlap > 0 else ""
+        passage = passage + " " + word if passage else word
+    if passage:
+        yield passage
+
+
+def _page(args, result, *, page_windows=False):
     page, offset = result.get("untrusted_web_page"), result.get("offset")
     if not isinstance(page, dict) or type(offset) is not int or offset < 0:
         return
@@ -103,9 +131,12 @@ def _page(args, result):
         return
     _checked_url(page.get("requested_url"))
     key = _checked_url(page.get("source_url"))
-    text = _cue(page.get("text"))
-    if text and not sources.sensitive(key):
-        yield dict(kind="page", key=key, text=text, offset=offset)
+    if sources.sensitive(key):
+        return
+    raw = page.get("text")
+    for text in _page_passages(raw) if page_windows else (_cue(raw),):
+        if text:
+            yield dict(kind="page", key=key, text=text, offset=offset)
 
 
 def _posts(tool, args, result):
@@ -158,7 +189,7 @@ def _notification(state, thread, turn, cid, result):
         yield dict(kind="thought", key="", ref=f"room:{event}", text=text)
 
 
-def _tool(call, item, state, thread, turn):
+def _tool(call, item, state, thread, turn, *, page_windows=False):
     tool = call.get("name")
     if (tool not in _ALLOWED or item.get("status") not in (None, "completed")
             or call.get("status") not in (None, "completed")):
@@ -181,7 +212,7 @@ def _tool(call, item, state, thread, turn):
     if tool == "web_search":
         yield from _search(args, result)
     elif tool == "read_web_page":
-        yield from _page(args, result)
+        yield from _page(args, result, page_windows=page_windows)
     elif tool in _X:
         yield from _posts(tool, args, result)
     else:
@@ -190,7 +221,7 @@ def _tool(call, item, state, thread, turn):
             yield repo
 
 
-def signals(items, start, *, state=None, thread=None, turn=None):
+def signals(items, start, *, state=None, thread=None, turn=None, page_windows=False):
     """Inspect only the new suffix. Older entries supply call pairing and privacy checks."""
     if not isinstance(items, (list, tuple)) or type(start) is not int or not 0 <= start < len(items):
         return []
@@ -220,7 +251,7 @@ def signals(items, start, *, state=None, thread=None, turn=None):
         if index < start or (len(external) >= _MAX_SIGNALS and call.get("name") != "message_operator"):
             continue
         try:
-            for cue in list(_tool(call, item, state, thread, turn)):
+            for cue in list(_tool(call, item, state, thread, turn, page_windows=page_windows)):
                 if cue["kind"] == "thought":
                     thoughts.append(dict(cue, index=index))
                     continue
