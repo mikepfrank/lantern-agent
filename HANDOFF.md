@@ -2,11 +2,13 @@
 
 ## Development branch · rolling turn threads
 
-**December 27, 2026 UTC.** `codex/rolling-turn-threads` branches from `codex/automatic-recall` at `4acc30f`. Keep both separate from main. The worker is suspended after turn 1057 on the previous release. Mike confirmed private image inspection worked. He wants to be present for the next start. **Wait for his go-ahead before live activation.** No failed turn should be resubmitted automatically.
+**December 28, 2026 UTC.** Mike approved activation of worker `f8646be` on `codex/rolling-turn-threads`, branched from `codex/automatic-recall` at `4acc30f`. Keep both separate from main. The worker is running with per-turn threads and max-fit pinned. Boot startup is enabled again. Both web services stayed online. Mike confirmed the earlier private image inspection worked.
 
 The old worker resumed a growing native session on every turn. A local 32 MiB input check ran before the rolling selector. [Per-turn Codex threads](deploy/README.md#one-codex-thread-per-rolling-turn) keep the local input scoped to the active turn while preserving the original logical room ID and reading earlier evidence from registered logs. The archive is independent of the semantic recall index. Activation is opt-in for a pinned rolling policy and persists in the room. Compaction, parallel mode and reverting the executable alone would omit newer segments.
 
-A verified private rollback snapshot covers the stopped agent state and previous release, excluding working files. A network-isolated rehearsal on a disposable copy used the pinned native binary and simulated providers. Across a cold restart, the first two selections matched full scans of 1,057 and 1,058 prior turns respectively, including a start at turn 1047. The live trial and operator acceptance remain pending.
+A verified private rollback snapshot covers the stopped agent state and previous release, excluding working files. A network-isolated rehearsal on a disposable copy used the pinned native binary and simulated providers. Across a cold restart, the first two selections matched full scans of 1,057 and 1,058 prior turns respectively, including a start at turn 1047. The candidate passed the Lightsail suite with 1,215 tests and 10 skips. All 153 installed package members matched staging.
+
+The first live heartbeat completed as turn 1058 in a separate native thread under the same room identity. Both Qwen receipts were usable. The local requests were 50,151 and 72,623 bytes and the reported input counts were 182,990 and 186,438 tokens. The visible boundary advanced from turn 1047 to 1048. Turns 1055–1057 remain recorded as failed and were not retried. Keep using a compatible feature release while the main-only updater lacks per-turn history support.
 
 ## Development branch · automatic recall
 
