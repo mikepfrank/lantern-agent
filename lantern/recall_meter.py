@@ -57,6 +57,7 @@ def _reserve(state, thread, purpose, kind, estimate, deadline):
         db.execute("""CREATE TABLE IF NOT EXISTS hosted_usage(
                     id INTEGER PRIMARY KEY, trial INTEGER, at TEXT, purpose TEXT, kind TEXT,
                     amount INTEGER NOT NULL, inputs INTEGER, outputs INTEGER, failed INTEGER)""")
+        db.execute("CREATE INDEX IF NOT EXISTS hosted_usage_day ON hosted_usage(substr(at,1,10))")
         # Share the ceiling across restarts and even multiple windows on one day.
         spent, = db.execute("SELECT coalesce(sum(amount),0) FROM hosted_usage WHERE substr(at,1,10)=?",
                             (now[:10],)).fetchone()

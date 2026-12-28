@@ -4,6 +4,8 @@ Keep this list with the release. When a test runs, record the date, revision, ou
 
 ## Automatic recall
 
+- [ ] **Reminder persistence.** After installation, check an opening and a mid-turn delivery on ordinary multi-request turns. Compare `repeat_requests` and `usable_repeats` against subsequent history lookups and topic continuity. Check for distractions and double counting. A response without an explicit mention may still use the reminder.
+
 - [ ] **Prior work and paraphrases.** In the next visible trial, check a fresh topic after a missed first encounter, recognition of an earlier completed study over a failed attempt, and silence once Mike or Lantern explicitly identifies the study. Check a published notification separately from a progress block. Track fixed diagnostic codes, local vector coverage, deadlines, false matches and whether the cited source actually changed the next action. Keep calibration cases separate from independent discoveries.
 
 - [x] **Mid-turn rehearsal, December 23, 2026.** Checked heartbeat progress messages, previously read subjects, first encounters, corrections, focus, retries, late openings and the shared size limit. Compared recorded request boundaries with the published timeline. The private evaluation notes distinguish tuning cases from independent cases.

@@ -1,12 +1,12 @@
-# Automatic recall trial
+# Automatic recall
 
 This branch adds a private operator command for answering two questions. Would the harness have found an earlier discovery in time to help Lantern? Would it have stayed quiet when he already had enough context?
 
-The silent observer reads **completed** turns after the fact. It never inserts text, starts a turn, sends a Service event, changes notes, updates approvals, or calls a hosted model. Only the separately enabled visible trial can put a historical lead in a new request.
+The silent observer reads **completed** turns after the fact. It never inserts text, starts a turn, sends a Service event, changes notes, updates approvals, or calls a hosted model. Only separately enabled live recall can put a historical lead in a new request.
 
 ## Hosted recall trial
 
-For this worker-only trial, use the room owner's account. Check that the previous window is closed before starting. Only start with Mike's approval for sending eligible private data to OpenAI. The index command needs the worker's dedicated embedding credential. Leave the keys in the service environment.
+Use the room owner's account. Only start with Mike's approval for sending eligible private data to OpenAI for the chosen period. The index command needs the worker's dedicated embedding credential. Leave the keys in the service environment. To run a bounded trial, use the following commands.
 
     lantern recall live-start --large --hours 168
     lantern recall large-index
@@ -15,7 +15,9 @@ For this worker-only trial, use the room owner's account. Check that the previou
 
 The seven days start at activation. Stop and expiry disable automatic delivery and return manual semantic search to its previous configuration. A repeat start preserves an open window. Repeating the index command reuses the cache. The $1 per UTC day limit covers manual and automatic embeddings, indexing, relevance decisions and benchmarks together. The worker reserves before each request, charges reported usage including cache rates and retains unresolved reservations. The allowance survives restarts and window changes. The separate Qwen and supervisory budgets still apply to ordinary work.
 
-During this trial `text-embedding-3-large` replaces MiniLM for all live semantic lookups. The automatic cache in `recall/large-v1.sqlite` holds vectors for eligible completed Lantern reports. It is keyed by room, model and content digest. Each eligible opening refreshes the report snapshot and adds missing vectors. Manual `history_semantic_search` keeps its own curated records, filters and separate model-keyed cache. Keep using `history_mark` for selected memories. Exact lookup stays available even if the hosted service fails.
+For ongoing operation, use `lantern recall live-start --large --ongoing`. This promotes an open hosted window in place, preserving its ID, receipts, recent exclusions and spending. If the window has already expired it starts a new one. Confirm `ongoing: true` in `lantern recall live-status`. There is no calendar or lifetime turn limit in this mode. The same $1 UTC daily ceiling applies. Use `lantern recall live-stop` to disable it. Installing a new worker alone never extends an existing trial.
+
+During hosted operation `text-embedding-3-large` replaces MiniLM for all live semantic lookups. The automatic cache in `recall/large-v1.sqlite` holds vectors for eligible completed Lantern reports. It is keyed by room, model and content digest. Each eligible opening refreshes the report snapshot and adds missing vectors. Manual `history_semantic_search` keeps its own curated records, filters and separate model-keyed cache. Keep using `history_mark` for selected memories. Exact lookup stays available even if the hosted service fails.
 
 An operator question or a new batch of visible progress, search results, web text or X text can trigger lookup. A scheduled heartbeat waits for a real cue. Up to five distinct mid-turn checks are allowed, ending on the first mid-turn delivery. Repeated cues, private archive reads, raw PDF records, hidden reasoning, tool warnings and untrusted instructions are excluded. Eligible prose may still contain private details.
 
@@ -26,6 +28,12 @@ The worker sends the cue and uncached eligible passages to OpenAI for embedding.
 A tool-free Luna request receives the cue, brief context and candidates. It can abstain or select up to three distinct records total per turn, within 420 estimated tokens including framing. Luna selects numbered excerpts. The host copies the original text and verifies provenance before delivery. These leads carry no authority. A timeout, invalid choice, stale record, cost refusal or lack of context space can leave the request unchanged. Each check has a ten-second deadline. `recall_focus` silences further checks for the turn. No lexical or MiniLM fallback runs on a miss. The offline replay commands remain separate local baselines.
 
 Look for `large_ranked`, `judge_none`, `judge_selected` and error codes in trial diagnostics. Admitted matches include the one-based cosine rank, shortlist size, cosine score and a fixed reason label. `--show-matches` can confirm the original passage with `source_verified`. Compare delivery with what Lantern subsequently did before judging usefulness. Keep the earlier trials separate.
+
+### Reminder lifetime
+
+After a usable Qwen response, the worker can repeat that same hosted reminder on the next two distinct queries within the turn. A new mid-turn selection replaces an opening reminder. The ordinary search for new observations continues while an opening reminder is visible. Each repeat rechecks the original sources, turn, permissions, byte limit and spare context after reserving output. Lack of space skips that opportunity without moving the rolling boundary. Steering, focus, manual history lookup, a private archive read, invalidation, stop or turn end cancels the repeats.
+
+Repeats use the original excerpts and require no additional embedding or Luna call. They count as ordinary Qwen input. The worker keeps the copy in turn-local memory and marks it as untrusted history on each request. Once there are repeats, `live-status` lists `repeat_requests` and `usable_repeats` separately from new reminders. A usable response establishes delivery only. Check subsequent actions for evidence of recognition.
 
 ### Optional resident index
 

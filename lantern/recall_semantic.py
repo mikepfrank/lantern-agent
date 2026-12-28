@@ -125,10 +125,31 @@ def _rank_passages(rank, eligible, targets):
     return [row for _, row in sorted(best.values())[:recall_large.LIMIT]]
 
 
+def lookup_block(active, start):
+    """Withhold both fresh and repeated reminders during manual or private reads."""
+    for i, item in enumerate(active):
+        if item.get("type") != "function_call":
+            continue
+        name = item.get("name", "")
+        if name == "read_heritage":
+            return "restricted"
+        if name == "view_pdf_page":
+            try:
+                path = json.loads(item["arguments"])["path"]
+                if not isinstance(path, str) or not path or "heritage" in path.casefold():
+                    return "restricted"
+            except (ValueError, TypeError, KeyError, RecursionError):
+                return "restricted"
+        if i >= start and name.startswith("history_"):
+            return "manual_lookup"
+    return None
+
+
 class SemanticIndex:
     def __init__(self, trigger, resident):
         self.trigger, self.resident = trigger, resident
         self.rows = self.rank = None
+        self.sources = {}
         self.seen = set()
         self.checks = 0
 
@@ -194,6 +215,7 @@ class SemanticIndex:
                 continue
             if event:
                 item["signal"] = event["kind"]
+            self.sources[row["ref"]] = {k: row[k] for k in ("ref", "turn", "offset", "text")}
             items.append(dict(item, judge_reason=row["judge_reason"]))
         return items
 
@@ -204,21 +226,9 @@ class SemanticIndex:
         if self.checks >= 5:
             diagnostics.add("paused")
             return [], None
-        for i, item in enumerate(active):
-            if item.get("type") != "function_call":
-                continue
-            name = item.get("name", "")
-            if name == "view_pdf_page":
-                try:
-                    path = json.loads(item["arguments"])["path"]
-                    if not isinstance(path, str) or not path or "heritage" in path.casefold():
-                        raise ValueError
-                except (ValueError, TypeError, KeyError, RecursionError):
-                    diagnostics.add("restricted")
-                    return [], None
-            if i >= start and name.startswith("history_"):
-                diagnostics.add("manual_lookup")
-                return [], None
+        if block := lookup_block(active, start):
+            diagnostics.add(block)
+            return [], None
         signals = recall_signals.signals(active, start, state=state, thread=thread, turn=window["turn"],
                                          page_windows=True)
         cues = []

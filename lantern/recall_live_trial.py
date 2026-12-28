@@ -1,4 +1,4 @@
-"""Bounded, operator-enabled delivery. Never write to the silent observer's trial."""
+"""Operator-enabled reminder delivery. Never write to the silent observer's trial."""
 
 from collections import Counter
 from contextlib import closing, contextmanager
@@ -40,10 +40,12 @@ _CODES = frozenset("""
 
 
 def add_commands(commands):
-    start = commands.add_parser("live-start", help="Enable a bounded trial of model-visible history reminders")
+    start = commands.add_parser("live-start", help="Enable model-visible history reminders (bounded by default)")
     start.add_argument("--turns", type=int, help="Reminder-bearing turns (default 20 for a local trial)")
     start.add_argument("--hours", type=int, help="Local trial up to 48 hours, hosted up to 168 hours")
     start.add_argument("--large", action="store_true", help="Opt in to hosted Large + Luna, including manual search")
+    start.add_argument("--ongoing", action="store_true",
+                       help="Start or continue --large until live-stop, retaining the daily spending limit")
     start.add_argument("--mid-turn", action="store_true",
                        help="Also allow one encounter reminder per turn in a new trial")
     start.add_argument("--plan-note", action="append", help="Optional designated notes/NAME.md for NEXT cues")
@@ -75,6 +77,10 @@ def _setup(db):
         db.execute("ALTER TABLE windows ADD COLUMN mid_turn INTEGER NOT NULL DEFAULT 0")
     if "large" not in {r["name"] for r in db.execute("PRAGMA table_info(windows)")}:
         db.execute("ALTER TABLE windows ADD COLUMN large INTEGER NOT NULL DEFAULT 0")
+    if "ongoing_since" not in {r["name"] for r in db.execute("PRAGMA table_info(windows)")}:
+        db.execute("ALTER TABLE windows ADD COLUMN ongoing_since TEXT")
+    db.execute("CREATE INDEX IF NOT EXISTS admissions_by_turn ON admissions(trial,turn)")
+    db.execute("CREATE INDEX IF NOT EXISTS attempts_by_turn ON attempts(trial,usable,turn)")
     db.execute("""CREATE TABLE IF NOT EXISTS encounters(
         trial INTEGER, turn INTEGER, at TEXT NOT NULL, items TEXT NOT NULL,
         estimated_tokens INTEGER NOT NULL, position INTEGER, PRIMARY KEY(trial,turn)) WITHOUT ROWID""")
@@ -117,12 +123,19 @@ def _ledger(state, thread, *, create=False, write=False):
 
 
 def _window(db, thread, trial_id=None):
-    row = db.execute("""SELECT w.*, (SELECT count(*) FROM admissions WHERE trial=w.id) AS admitted
-        FROM windows w WHERE thread=? AND (? IS NULL OR id=?) ORDER BY id DESC LIMIT 1""",
+    row = db.execute("""SELECT * FROM windows WHERE thread=? AND (? IS NULL OR id=?) ORDER BY id DESC LIMIT 1""",
                       (thread, trial_id, trial_id)).fetchone()
     if row:
-        return {**row, "mid_turn": "mid_turn" in row.keys() and bool(row["mid_turn"]),
-                "large": "large" in row.keys() and bool(row["large"])}
+        window = dict(row)
+        window["mid_turn"] = bool(window.get("mid_turn"))
+        window["large"] = bool(window.get("large"))
+        window["ongoing"] = window["large"] and bool(window.get("ongoing_since"))
+        if window["ongoing"]:
+            # Avoid counting the full ledger on each query once the cap is removed.
+            window.update(until_at=None, turn_limit=None)
+        else:
+            window["admitted"] = db.execute("SELECT count(*) FROM admissions WHERE trial=?", (row["id"],)).fetchone()[0]
+        return window
 
 
 def _status(window, instant):
@@ -130,6 +143,8 @@ def _status(window, instant):
         return "inactive"
     if window["stopped_at"]:
         return "stopped"
+    if window.get("ongoing"):
+        return "open"
     if instant >= window["until_at"]:
         return "expired"
     if window["admitted"] >= window["turn_limit"]:
@@ -172,6 +187,28 @@ def _eligible(db, thread, turn, *, phase, retry=False):
         not window["large"] or window["remaining_items"] > 0) else None
 
 
+def _attempt_phase(window):
+    if not window["mid_turn"]:
+        return "'opening'"
+    return "CASE WHEN request IN (SELECT request FROM encounter_requests) THEN 'encounter' ELSE 'opening' END"
+
+
+def _recent(db, window, turn):
+    """Load only the usable phases of the last three turns with successful deliveries."""
+    rows = db.execute(f"""SELECT DISTINCT turn, {_attempt_phase(window)} AS phase FROM attempts
+        WHERE trial=:id AND usable=1 AND turn IN (
+            SELECT DISTINCT turn FROM attempts WHERE trial=:id AND usable=1 AND turn<:turn
+            ORDER BY turn DESC LIMIT 3)""", {"id": window["id"], "turn": turn})
+    items = []
+    for row in rows:
+        table = "encounters" if row["phase"] == "encounter" else "admissions"
+        receipt = db.execute(f"SELECT items FROM {table} WHERE trial=? AND turn=?",
+                             (window["id"], row["turn"])).fetchone()
+        if receipt:
+            items.extend(json.loads(receipt["items"]))
+    return items
+
+
 def active(state, thread, turn, *, phase="opening"):
     """Read-only. A disabled or unavailable trial must never stop a regular request."""
     try:
@@ -179,9 +216,7 @@ def active(state, thread, turn, *, phase="opening"):
             window = _eligible(db, thread, turn, phase=phase)
             if not window:
                 return None
-            previous = [r for r in _receipts(db, window) if r["turn"] < turn and r["usable"]]
-            last = set(sorted({r["turn"] for r in previous})[-3:])
-            recent = [i for r in previous if r["turn"] in last for i in r["items"]]
+            recent = _recent(db, window, turn)
             return dict(id=window["id"], turn=turn, until_at=window["until_at"], plan_notes=json.loads(window["notes"]),
                         recent={i["fingerprint"] for i in recent} | window["seen"],
                         recent_refs={i["ref"] for i in recent}, seen_refs=window["seen_refs"],
@@ -269,9 +304,10 @@ def claim(state, thread, turn, trial_id, items, estimated_tokens, *, phase="open
         return False
 
 
-def outcome(state, thread, turn, trial_id, request_id, usable, *, phase="opening"):
+def outcome(state, thread, turn, trial_id, request_id, usable, *, phase="opening", repeat=False):
     """Settle each attempt once, even after stop. A later usable retry counts once per turn."""
-    if (phase not in ("opening", "encounter") or type(usable) is not bool or not isinstance(request_id, str)
+    if (phase not in ("opening", "encounter") or type(usable) is not bool or type(repeat) is not bool
+            or not isinstance(request_id, str)
             or not re.fullmatch("[0-9a-f]{32}", request_id)):
         return False
     try:
@@ -280,6 +316,15 @@ def outcome(state, thread, turn, trial_id, request_id, usable, *, phase="opening
                 return False
             allowed = ("items<>'[]'" if phase == "opening" else
                        "EXISTS(SELECT 1 FROM encounters c WHERE c.trial=a.trial AND c.turn=a.turn)")
+            if repeat:
+                # A repeated reminder is neither a new admission nor a retry of the original delivery.
+                db.execute("""CREATE TABLE IF NOT EXISTS repeat_requests(
+                    request TEXT PRIMARY KEY, trial INTEGER NOT NULL, turn INTEGER NOT NULL,
+                    phase TEXT NOT NULL, at TEXT NOT NULL, usable INTEGER NOT NULL) WITHOUT ROWID""")
+                inserted = db.execute(f"""INSERT OR IGNORE INTO repeat_requests
+                    SELECT ?,trial,turn,?,?,? FROM admissions a WHERE thread=? AND turn=? AND trial=? AND {allowed}""",
+                                      (request_id, phase, now(), usable, thread, turn, trial_id))
+                return bool(inserted.rowcount)
             inserted = db.execute(f"""INSERT OR IGNORE INTO attempts
                 SELECT ?,trial,turn,?,? FROM admissions a WHERE thread=? AND turn=? AND trial=? AND {allowed}""",
                                   (request_id, now(), usable, thread, turn, trial_id))
@@ -335,11 +380,10 @@ def _receipts(db, window):
     """Group attempts by phase so one usable reply cannot give credit to both."""
     trial = window["id"]
     admissions = "SELECT turn,at,items,estimated_tokens,'opening' phase,NULL position FROM admissions WHERE trial=:id"
-    phase = "'opening'"
+    phase = _attempt_phase(window)
     if window["mid_turn"]:
         admissions += """ UNION ALL SELECT turn,at,items,estimated_tokens,'encounter',position
             FROM encounters WHERE trial=:id"""
-        phase = "CASE WHEN request IN (SELECT request FROM encounter_requests) THEN 'encounter' ELSE 'opening' END"
     attempts = {}
     for row in db.execute(f"SELECT request,turn,at,usable,{phase} phase FROM attempts WHERE trial=? ORDER BY at",
                           (trial,)):
@@ -359,8 +403,14 @@ def _report(db, window, instant, results):
     if not window:
         return {"status": "inactive"}
     report = {k: window[k] for k in ("id", "first_turn", "started_at", "until_at", "turn_limit",
-                                      "admitted", "stopped_at", "mid_turn")}
+                                      "stopped_at", "mid_turn", "ongoing")}
     receipts = _receipts(db, window)
+    report["admitted"] = len({r["turn"] for r in receipts})
+    if window["ongoing"]:
+        report["ongoing_since"] = window["ongoing_since"]
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='repeat_requests'").fetchone():
+        report["repeat_requests"], report["usable_repeats"] = db.execute(
+            "SELECT count(*),coalesce(sum(usable),0) FROM repeat_requests WHERE trial=?", (window["id"],)).fetchone()
     report.update(status=_status(window, instant), designated_notes=len(json.loads(window["notes"])),
                   usable_turns=len({r["turn"] for r in receipts if r["usable"]}),
                   usable_reminders=sum(len(r["items"]) for r in receipts if r["usable"]),
@@ -404,6 +454,9 @@ def run(state, thread, args):
         from .workspace import _parts
 
         large = getattr(args, "large", False)
+        ongoing = getattr(args, "ongoing", False)
+        if ongoing and (not large or args.hours is not None or args.turns is not None or args.plan_note):
+            raise ValueError("Use --ongoing only with --large, without --hours, --turns or --plan-note.")
         hours = args.hours if args.hours is not None else (168 if large else 48)
         turns = args.turns if args.turns is not None else (10000 if large else 20)
         if large and (not 1 <= turns <= 10000 or not 1 <= hours <= 168 or args.plan_note):
@@ -422,14 +475,25 @@ def run(state, thread, args):
         if trial_id is not None and not window:
             raise ValueError("Unknown live trial for the current room.")
         if create:
-            if _status(window, instant) in ("open", "filled") and large != window["large"]:
+            status = _status(window, instant)
+            if status in ("open", "filled") and large != window["large"]:
                 raise ValueError("Stop the previous window before changing the recall model.")
-            if _status(window, instant) not in ("open", "filled"):
+            if status not in ("open", "filled"):
                 first = db.execute("SELECT coalesce(max(id),0)+1 FROM chat.batches").fetchone()[0]
-                end = (datetime.fromisoformat(instant) + timedelta(hours=hours)).isoformat(timespec="microseconds")
-                db.execute("""INSERT INTO windows(thread,started_at,until_at,first_turn,turn_limit,notes,mid_turn,large)
-                            VALUES(?,?,?,?,?,?,?,?)""",
-                           (thread, instant, end, first, turns, json.dumps(notes), large or bool(args.mid_turn), large))
+                # Older workers see a new ongoing window as expired after a rollback.
+                end = instant if ongoing else (datetime.fromisoformat(instant) + timedelta(hours=hours)).isoformat(
+                    timespec="microseconds")
+                db.execute("""INSERT INTO windows(
+                    thread,started_at,until_at,first_turn,turn_limit,notes,mid_turn,large,ongoing_since)
+                    VALUES(?,?,?,?,?,?,?,?,?)""",
+                           (thread, instant, end, first, 0 if ongoing else turns, json.dumps(notes),
+                            large or bool(args.mid_turn), large, instant if ongoing else None))
+                window = _window(db, thread)
+            elif window["ongoing"] and not ongoing:
+                raise ValueError("Stop ongoing recall before starting a bounded trial.")
+            elif ongoing and not window["ongoing"]:
+                # Preserve the current ID, exclusions, usage and original bounds for rollback.
+                db.execute("UPDATE windows SET ongoing_since=? WHERE id=?", (instant, window["id"]))
                 window = _window(db, thread)
         elif operation == "live-stop":
             if _status(window, instant) in ("open", "filled"):

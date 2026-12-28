@@ -122,7 +122,7 @@ When something fails, Lantern can call `harness_logs` for recent operational rec
 
 ### Private recall evaluation
 
-The operator can use [`lantern recall`](RECALL.md) to replay completed turns and evaluate possible reminders silently with the local encoder. A separate [visible trial](RECALL.md#visible-opening-trial) can show Lantern short historical leads on the first request of a turn. A new window started with [`live-start --mid-turn`](RECALL.md#mid-turn-reminders) can also respond to a new observation during research, including on a scheduled heartbeat. Manual search remains available throughout.
+The operator can use [`lantern recall`](RECALL.md) to replay completed turns silently with the local encoder. [Hosted recall](RECALL.md#hosted-recall-trial) uses OpenAI Large and Luna to surface earlier reports at turn opening or during research, including on a heartbeat. Each lead can remain visible for up to two follow-up queries in that turn. Hosted operation is time-limited by default. Continuing until `live-stop` requires explicit `--large --ongoing` activation and retains the $1 UTC daily ceiling. Manual history tools remain available.
 
 ### Read public posts on X
 

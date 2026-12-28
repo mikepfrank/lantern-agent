@@ -1,5 +1,9 @@
 # Lantern project handoff
 
+## Automatic recall and turn threads
+
+**December 28, 2026.** The turn-thread branch includes all automatic recall work. Merge the descendant once to integrate both. Hosted reminders can stay visible on up to two additional Qwen queries in the same turn. See [reminder lifetime](RECALL.md#reminder-lifetime) for cancellation and accounting. The [hosted recall controls](RECALL.md#hosted-recall-trial) now distinguish a bounded trial from ongoing operation. Check `lantern recall live-status` on the worker for the actual setting. Neither an upgrade nor a merge extends the trial.
+
 ## Development branch · rolling turn threads
 
 **Approved downloads, December 28, 2026 UTC.** Worker and signed-in room `7690ef6` entered service after turn 1082. Approved file imports now allow 32 MiB each, retaining the 16 MiB image and 2 MiB JSON limits. Repository selections and the workspace quota are unchanged. Size errors include the declared length when available. The offline broker and image were updated together, layering the two new helpers onto the existing pinned runtime. The optional SSH-link room stayed on its prior release.
