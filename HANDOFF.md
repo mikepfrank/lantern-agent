@@ -2,6 +2,10 @@
 
 ## Development branch · rolling turn threads
 
+**Approved downloads, December 28, 2026 UTC.** Worker and signed-in room `7690ef6` entered service after turn 1082. Approved file imports now allow 32 MiB each, retaining the 16 MiB image and 2 MiB JSON limits. Repository selections and the workspace quota are unchanged. Size errors include the declared length when available. The offline broker and image were updated together, layering the two new helpers onto the existing pinned runtime. The optional SSH-link room stayed on its prior release.
+
+Lightsail ran 1,233 tests with 10 skips. An isolated transfer verified the digest and page rendering. On turn 1083 Lantern retried the approved 24,743,606-byte PDF successfully and opened page 1 of 2,596. For very long papers, prefer `view_pdf_page`. The verifier now accepts the larger source PDF but retains its separate text size and runtime bounds.
+
 **Reminder coverage, December 28, 2026 UTC.** Worker `a479828` entered service at 04:00 UTC after turn 1066 on `codex/rolling-turn-threads`. Both web services kept their original processes. The pinned max-fit policy, per-turn threads, resident index and existing hosted reminder trial remain in place. Trial 3 still expires December 31 at 00:51 UTC. No renewal or budget change.
 
 Under the [hosted mid-turn policy](RECALL.md), an otherwise eligible operator opening with permission language or a single verified import approval can wait for independent research progress. The opening itself stays out of embedding and judge input. Screened web segments can supply overlapping passages in one cue batch, using the best score per historical report across all passages and at most one Luna decision per check.
