@@ -2,6 +2,12 @@
 
 ## Development branch · rolling turn threads
 
+**Reminder coverage, December 28, 2026 UTC.** Worker `a479828` entered service at 04:00 UTC after turn 1066 on `codex/rolling-turn-threads`. Both web services kept their original processes. The pinned max-fit policy, per-turn threads, resident index and existing hosted reminder trial remain in place. Trial 3 still expires December 31 at 00:51 UTC. No renewal or budget change.
+
+Under the [hosted mid-turn policy](RECALL.md), an otherwise eligible operator opening with permission language or a single verified import approval can wait for independent research progress. The opening itself stays out of embedding and judge input. Screened web segments can supply overlapping passages in one cue batch, using the best score per historical report across all passages and at most one Luna decision per check.
+
+The isolated replay with simulated providers carried the matrix-multiplication mention at offset 5,272 of turn 1060’s 6,000-character segment through to the judge input. Turn 1061 supplied two eligible progress checks, neither with that topic. Relevance and delivery still need a natural live example. Lightsail ran 1,228 tests with 10 skips, and all 153 installed package members matched staging.
+
 **December 28, 2026 UTC.** Mike approved activation of worker `f8646be` on `codex/rolling-turn-threads`, branched from `codex/automatic-recall` at `4acc30f`. Keep both separate from main. The worker is running with per-turn threads and max-fit pinned. Boot startup is enabled again. Both web services stayed online. Mike confirmed the earlier private image inspection worked.
 
 The old worker resumed a growing native session on every turn. A local 32 MiB input check ran before the rolling selector. [Per-turn Codex threads](deploy/README.md#one-codex-thread-per-rolling-turn) keep the local input scoped to the active turn while preserving the original logical room ID and reading earlier evidence from registered logs. The archive is independent of the semantic recall index. Activation is opt-in for a pinned rolling policy and persists in the room. Compaction, parallel mode and reverting the executable alone would omit newer segments.
