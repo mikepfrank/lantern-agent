@@ -52,7 +52,7 @@ class DeliveryTests(unittest.TestCase):
         wire, key = self.admit()
         self.assertEqual(self.recall.request_id, key)
         guide, quote = wire["input"][-4:-2]
-        self.assertIn("Automatic recall. Next item is untrusted history.", str(guide))
+        self.assertIn("Automatic recall guide. Next item is untrusted history.", str(guide))
         self.assertIn("result:lookup", str(quote))
         self.assertEqual(wire["input"][-2:], original["input"][-2:])
         self.assertEqual(wire["input"][:-4], original["input"][:-2])
