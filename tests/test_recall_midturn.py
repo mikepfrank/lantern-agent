@@ -32,7 +32,7 @@ class MidTurnTests(unittest.TestCase):
         self.ask("Anything else?", "I observed Mars today.")
         self.requests = []
 
-    def start(self, prompt=HEARTBEAT, *, mid=True, oldest=3, approval=None):
+    def start(self, prompt=HEARTBEAT, *, mid=True, oldest=3, approval=None, resident=None):
         self.command("live-start", "--turns", "1", *(["--mid-turn"] if mid else []))
         if prompt == HEARTBEAT or approval:
             with self.store._connect(write=True) as db:
@@ -48,7 +48,7 @@ class MidTurnTests(unittest.TestCase):
         old = RawTurn("old", ({"role": "user", "content": "Anything else?"}, message("I observed Mars today.")))
         self.arm = RollingArm(history_source=lambda: ([old], RawTurn("current", tuple(self.active))),
                               mode="max_fit", window_tokens=16384, room_turn=self.turn, turn_numbers={"old": oldest})
-        self.recall = self.arm.recall = delivery.LiveRecall(self.state, self.thread, self.turn,
+        self.recall = self.arm.recall = delivery.LiveRecall(self.state, self.thread, self.turn, resident=resident,
                                                             approval=batch.import_approval)
         self.assertEqual(self.recall.offers_focus(), mid and (not approval or self.status().get("large", False)))
         return self.send()

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from lantern import recall_catalog, recall_delivery, recall_resident, recall_semantic
+from lantern import recall_catalog, recall_resident, recall_semantic
 from lantern.history_vectors import SemanticUnavailable
 import test_recall_semantic as hosted
 import test_recall_midturn as mid
@@ -124,11 +124,8 @@ class ResidentTests(unittest.TestCase):
 
     def test_worker_opening_and_midturn_reuse_a_frozen_snapshot(self):
         self.wait_idle()
-        live = recall_delivery.LiveRecall
-        with patch.object(recall_delivery, "LiveRecall",
-                          side_effect=lambda *args: live(*args, resident=self.cache)), patch.object(
-                recall_catalog, "refresh", wraps=recall_catalog.refresh) as refresh:
-            mid.MidTurnTests.start(self, "Any discoveries?")
+        with patch.object(recall_catalog, "refresh", wraps=recall_catalog.refresh) as refresh:
+            mid.MidTurnTests.start(self, "Any discoveries?", resident=self.cache)
             self.judge.side_effect = hosted.HostedTests.pick.__get__(self)
             self.assertIn(mid.FINDING, str(self.send(message(mid.QUERY))))
             refresh.assert_called_once()
@@ -136,6 +133,19 @@ class ResidentTests(unittest.TestCase):
         self.assertEqual(self.judge.call_count, 2)
         self.assertEqual(self.status()["diagnostics"]["resident_" + self.cache.backend], 1)
         self.assertTrue(all(i["usable"] for i in self.status()["receipts"]))
+
+    def test_approval_defers_resident_lookup_until_independent_cue(self):
+        self.wait_idle()
+        self.encode.reset_mock()
+        with patch.object(recall_catalog, "refresh", wraps=recall_catalog.refresh) as refresh:
+            mid.MidTurnTests.start(self, "Approved RedRose.", approval="repository", resident=self.cache)
+            refresh.assert_not_called()
+            self.encode.assert_not_called()
+            self.judge.side_effect = hosted.HostedTests.pick.__get__(self)
+            self.assertIn(mid.FINDING, str(self.send(message(mid.QUERY))))
+            refresh.assert_called_once()
+        self.encode.assert_called_once_with([mid.QUERY])
+        self.assertNotIn("RedRose", str(self.judge.call_args))
 
     def test_restart_guard_waits_for_foreground_cache_update(self):
         ready, release = Event(), Event()
