@@ -8,9 +8,9 @@ import re
 import sqlite3
 import tempfile
 
-from .file_grants import MAX_BYTES, MAX_FILES
+from .file_grants import MAX_FILES
 from .import_client import deliver_import
-from .import_fetch import SUPPORTED_FORMATS, ImportRedirectNeeded, fetch_import, validate_data
+from .import_fetch import SUPPORTED_FORMATS, ImportRedirectNeeded, fetch_import, file_limit, validate_data
 
 
 OBJECTS = Path("/var/lib/lantern-imports/objects")
@@ -35,7 +35,8 @@ def _tool(name, description, properties, required):
 IMPORT_TOOLS = (
     _tool("request_file_import", "Send one private room approval request for a named collection of exact "
           f"public HTTPS files. Supported formats are {SUPPORTED_FORMATS}. "
-          "Each file can be up to 16 MiB. Include known redirect destinations. A request makes no network call.",
+          "Up to 32 MiB per file (16 MiB for images, 2 MiB for JSON). Include known redirect destinations. "
+          "A request makes no network call.",
           {"project": _LABEL, "collection": _LABEL, "files": {
               "type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": _FILE}},
           ["project", "collection", "files"]),
@@ -90,10 +91,11 @@ def _download(spec, spool, socket_path, expected=None):
     os.close(fd)
     temp = Path(temp)
     try:
-        final_url = fetch_import(spec["url"], spec["redirect_urls"], temp, MAX_BYTES)
+        limit = file_limit(spec["filename"])
+        final_url = fetch_import(spec["url"], spec["redirect_urls"], temp, limit)
         size = temp.stat().st_size
-        if not 0 < size <= MAX_BYTES:
-            raise ValueError("The downloaded file is empty or exceeds 16 MiB.")
+        if not 0 < size <= limit:
+            raise ValueError(f"The downloaded file is empty or exceeds {limit:,} bytes.")
         with temp.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if spec.get("sha256", digest) != digest:
@@ -130,7 +132,7 @@ def import_file(grants, socket_path, arguments, call_key, *, spool=None):
         if prior and (spool / keep).is_file():
             digest, transfer_id = keep, prior["id"]
         else:
-            if used + MAX_BYTES > SPOOL_LIMIT:
+            if used + scope["max_bytes"] > SPOOL_LIMIT:
                 raise ValueError("Import staging is full. Finish a pending delivery or revoke its grant in the room.")
             try:
                 final_url, size, digest = _download(spec, spool, socket_path, expected=prior)

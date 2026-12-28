@@ -115,7 +115,7 @@ def _safe_path(path):
 
 def _file_import(args, result, at):
     """Private ranking metadata for a delivered file. No claim about current availability."""
-    from .import_fetch import MAX_BYTES, checked_import_url, valid_filename
+    from .import_fetch import checked_import_url, file_limit, valid_filename
 
     grant, name = args.get("grant_id"), args.get("filename")
     size, digest, delivered = result.get("size_bytes"), result.get("sha256"), result.get("delivered_at")
@@ -124,7 +124,7 @@ def _file_import(args, result, at):
             or type(result.get("grant_id")) is not int or result["grant_id"] != grant
             or not valid_filename(name) or sensitive(name) or result.get("filename") != name
             or result.get("path") != "/work/imports/" + name
-            or type(size) is not int or not 0 < size <= MAX_BYTES
+            or type(size) is not int or not 0 < size <= file_limit(name)
             or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
             or not isinstance(delivered, str) or "T" not in delivered):
         return

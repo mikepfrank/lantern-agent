@@ -47,6 +47,20 @@ class ApprovedImportsTests(unittest.TestCase):
         return import_file(self.grants, "test.sock", {"grant_id": number, "filename": filename}, key,
                            spool=self.spool)
 
+    def test_download_limit_agrees_with_the_grant_for_each_format(self):
+        for ext, mib in [("PDF", 32), ("csv", 32), ("tar.gz", 32), ("PNG", 16), ("json", 2)]:
+            name = "paper." + ext
+            with self.subTest(name=name):
+                number = self.request([{"filename": name, "url": self.spec["url"]}])
+                self.grants.decide(number, "allow_once")
+                evidence = self.grants.evidence({"grant_id": number, "filename": name})
+                self.assertEqual(evidence["max_bytes"], mib * 1024 * 1024)
+                self.fetch.side_effect = ValueError("Stopped before download")
+                with self.assertRaisesRegex(ValueError, "Stopped before download"):
+                    self.run_import(number, key=name, filename=name)
+                self.assertEqual(self.fetch.call_args.args[-1], evidence["max_bytes"])
+                self.assertEqual(self.grants.status(number)["status"], "approved")
+
     def test_one_room_decision_for_collection_full_receipts_and_retries(self):
         other = {**self.spec, "filename": "control.csv"}
         number = self.request([self.spec, other])

@@ -35,7 +35,7 @@ class ExtractVerificationTests(unittest.TestCase):
         results = [digest(b"first layout"), digest(b"second layout"), digest(b"second default")]
         buffer = io.StringIO()
         with patch.object(helper, "imports_directory", return_value=nullcontext(1)), \
-             patch.object(helper, "plain_file", side_effect=lambda _, name: io.BytesIO(files[name])), \
+             patch.object(helper, "plain_file", side_effect=lambda _, name, limit: io.BytesIO(files[name])), \
              patch.object(helper, "extracted_digest", side_effect=results) as extract, redirect_stdout(buffer):
             helper.main(["a.pdf", digest(b"first"), "b.pdf", digest(b"second")])
         self.assertEqual([call.args[1] for call in extract.call_args_list], [True, True, False])
@@ -45,7 +45,7 @@ class ExtractVerificationTests(unittest.TestCase):
 
     def test_swapped_source_edited_text_and_interrupted_extraction_reveal_no_hashes(self):
         with patch.object(helper, "imports_directory", return_value=nullcontext(1)), \
-             patch.object(helper, "plain_file", side_effect=lambda _, name: io.BytesIO(name.encode())), \
+             patch.object(helper, "plain_file", side_effect=lambda _, name, limit: io.BytesIO(name.encode())), \
              patch.object(helper, "extracted_digest", return_value=digest(b"paper.txt\n")) as extract:
             self.assertEqual(helper.verify("paper.pdf", digest(b"other")), {"status": "source_mismatch"})
             extract.assert_not_called()
@@ -66,7 +66,7 @@ class ExtractVerificationTests(unittest.TestCase):
             source = Mock()
             source.fileno.return_value = 12
             self.assertEqual(helper.extracted_digest(source, True), digest(b"12345"))
-            with patch.object(helper, "LIMIT", 4), self.assertRaises(ValueError):
+            with patch.object(helper, "TEXT_LIMIT", 4), self.assertRaises(ValueError):
                 helper.extracted_digest(source, True)
 
 
@@ -83,14 +83,35 @@ class ExtractFileTests(unittest.TestCase):
 
         self.enterContext(patch.object(os, "open", side_effect=open_fixture))
 
+    def test_large_pdf_source_does_not_raise_the_text_limit(self):
+        from lantern import coding_broker as broker
+        self.assertEqual(helper.PDF_LIMIT, broker.IMPORT_LIMIT)
+        self.assertEqual(helper.TEXT_LIMIT, broker.EXTRACT_OUTPUT_LIMIT)
+        pdf = self.imports / "large.pdf"
+        with pdf.open("wb") as stream:
+            stream.truncate(helper.PDF_LIMIT)
+        with pdf.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        text = pdf.with_suffix(".txt")
+        text.write_bytes(b"ok")
+        with patch.object(helper, "extracted_digest", return_value=digest(b"ok")) as extract:
+            self.assertEqual(helper.verify(pdf.name, sha)["status"], "verified")
+            with text.open("wb") as stream:
+                stream.truncate(helper.TEXT_LIMIT + 1)
+            self.assertEqual(helper.verify(pdf.name, sha)["status"], "unavailable")
+            with pdf.open("ab") as stream:
+                stream.write(b"x")
+            self.assertEqual(helper.verify(pdf.name, sha)["status"], "unavailable")
+            extract.assert_called_once()
+
     def test_links_special_files_and_oversized_inputs_are_rejected(self):
         ordinary = self.imports / "ordinary"
         ordinary.write_bytes(b"data")
         with helper.imports_directory() as parent:
-            with helper.plain_file(parent, "ordinary") as stream:
+            with helper.plain_file(parent, "ordinary", 4) as stream:
                 self.assertEqual(stream.read(), b"data")
-            with patch.object(helper, "LIMIT", 3), self.assertRaises(ValueError):
-                with helper.plain_file(parent, "ordinary"):
+            with self.assertRaises(ValueError):
+                with helper.plain_file(parent, "ordinary", 3):
                     self.fail("Opened oversized file")
             os.mkfifo(self.imports / "fifo")
             (self.imports / "alias").symlink_to(ordinary)
@@ -98,7 +119,7 @@ class ExtractFileTests(unittest.TestCase):
             os.link(self.imports / "other", self.imports / "hard")
             for name in ("fifo", "other", "hard", "alias"):
                 with self.subTest(name=name), self.assertRaises((OSError, ValueError)):
-                    with helper.plain_file(parent, name):
+                    with helper.plain_file(parent, name, helper.PDF_LIMIT):
                         self.fail("Opened linked or special file")
         target = self.imports.rename(self.imports.with_name("other"))
         self.imports.symlink_to(target, target_is_directory=True)

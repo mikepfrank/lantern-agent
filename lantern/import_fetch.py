@@ -13,12 +13,13 @@ import sys
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .attachments import SIGNATURE
+from .coding_broker import IMAGE_SOURCE_LIMIT, IMPORT_LIMIT
 from .coding_tools import DEFAULT_SOCKET
 from .image_sources import normalize_image
 from .page_fetch import MAX_REDIRECTS, PageFetchError, _checked_url, _PublicConnection
 
 
-MAX_BYTES = 16 * 1024 * 1024
+MAX_BYTES = IMPORT_LIMIT
 MAX_IMPORT_URL = 2048
 DEADLINE_SECONDS = 30
 _CHUNK = 64 * 1024
@@ -38,6 +39,16 @@ _ACTIVE_MIME = {"application/javascript", "text/javascript", "text/html", "appli
 
 class ImportFetchError(ValueError):
     """A diagnostic suitable for a tool receipt."""
+
+
+def file_limit(filename):
+    """Apply the stricter decoder limits before downloading a named file."""
+    name = filename.lower()
+    if name.endswith(_RASTERS):
+        return IMAGE_SOURCE_LIMIT
+    if name.endswith(".json"):
+        return _JSON_BYTES
+    return MAX_BYTES
 
 
 class ImportRedirectNeeded(ImportFetchError):
@@ -109,12 +120,14 @@ def _copy_body(response, output, limit):
             raise ImportFetchError("The data server returned an invalid content length.")
         length = int(length)
         if length > limit:
-            raise ImportFetchError("The file exceeds the approved byte limit.")
+            raise ImportFetchError(f"The server reports {length:,} bytes, exceeding the approved "
+                                   f"limit of {limit:,} bytes for this file.")
     total = 0
     while chunk := response.read(min(_CHUNK, limit - total + 1)):
         total += len(chunk)
         if total > limit:
-            raise ImportFetchError("The file exceeds the approved byte limit.")
+            raise ImportFetchError(f"The transfer exceeded the approved limit of {limit:,} bytes "
+                                   "for this file. The full size is unknown.")
         output.write(chunk)
     if length is not None and total != length:
         raise ImportFetchError("The data file transfer was incomplete.")
@@ -256,8 +269,9 @@ def validate_data(path, filename, *, socket_path=DEFAULT_SOCKET):
     name = filename.lower()
     try:
         size = path.stat().st_size
-        if not 1 <= size <= MAX_BYTES:
-            raise ImportFetchError("The data file is empty or exceeds the import size limit.")
+        if not 1 <= size <= file_limit(name):
+            raise ImportFetchError(f"The data file is empty or exceeds the import size limit of "
+                                   f"{file_limit(name):,} bytes for this format.")
         if name.endswith(_RASTERS):
             data = path.read_bytes()
             extension = Path(name).suffix
@@ -288,8 +302,6 @@ def validate_data(path, filename, *, socket_path=DEFAULT_SOCKET):
                 raise ImportFetchError("Expected plain data instead of a program, web document, or blank file.")
             source.seek(0)
             if name.endswith(".json"):
-                if size > _JSON_BYTES:
-                    raise ImportFetchError("JSON files must be at most 2 MiB for inspection.")
                 json.load(source, parse_constant=_reject_json_constant)
             elif name.endswith((".csv", ".tsv")):
                 delimiter = "," if name.endswith(".csv") else "\t"

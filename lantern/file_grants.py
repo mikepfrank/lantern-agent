@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 
-from .import_fetch import MAX_BYTES, checked_filename, checked_import_url
+from .import_fetch import checked_filename, checked_import_url, file_limit
 
 
 MAX_FILES = 12
@@ -182,7 +182,7 @@ class FileGrants:
             raise ValueError("This filename is outside the grant. Request approval for the new scope.")
         return {"grant_id": grant_id, "project": row["project"], "collection": row["collection"],
                 "mode": row["mode"], "status": row["status"], "decided_at": row["decided_at"],
-                "file": spec, "destination": "/work/imports/" + filename, "max_bytes": MAX_BYTES}
+                "file": spec, "destination": "/work/imports/" + filename, "max_bytes": file_limit(filename)}
 
     def evidence(self, arguments):
         if set(arguments) != {"grant_id", "filename"}:

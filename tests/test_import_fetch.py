@@ -150,6 +150,40 @@ class ImportFetchTests(unittest.TestCase):
                 with self.assertRaises(imports.ImportFetchError):
                     imports._fetch(URL, [], io.BytesIO(), 4)
 
+    def test_pdf_at_32_mib_and_over_limit_diagnostics(self):
+        limit = 32 * 1024 * 1024
+        self.assertEqual(imports.MAX_BYTES, limit)
+        declared = mock_response(**{"Content-Length": str(limit + 1)})
+        with self.assertRaises(imports.ImportFetchError) as caught:
+            imports._copy_body(declared, io.BytesIO(), limit)
+        declared.read.assert_not_called()
+        diagnostic = str(caught.exception).replace(",", "")
+        self.assertIn(str(limit + 1), diagnostic)
+        self.assertIn(str(limit), diagnostic)
+
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryFile() as source:
+            trailer = b"\nstartxref\n12\n%%EOF\n"
+            source.write(b"%PDF-1.7\n")
+            source.seek(limit - len(trailer))
+            source.write(trailer)
+            source.seek(0)
+            response = mock_response(**{"Content-Type": "application/pdf", "Content-Length": str(limit)})
+            response.read.side_effect = source.read
+            path = Path(temp) / "staged"
+            with path.open("wb") as out:
+                imports._copy_body(response, out, limit)
+            self.assertEqual(path.stat().st_size, limit)
+            imports.validate_data(path, "paper.pdf")
+
+            source.write(b"x")
+            source.seek(0)
+            streamed = mock_response(**{"Transfer-Encoding": "chunked"})
+            streamed.read.side_effect = source.read
+            with path.open("wb") as out, self.assertRaises(imports.ImportFetchError) as caught:
+                imports._copy_body(streamed, out, limit)
+            self.assertIn(str(limit), str(caught.exception).replace(",", ""))
+            self.assertLessEqual(path.stat().st_size, limit)
+
     def test_child_deadline_sanitizes_failure_and_discards_partial_data(self):
         def timeout(*args, **kwargs):
             kwargs["stdout"].write(b"partial")

@@ -36,6 +36,44 @@ class ImportDeliveryTests(TestCase):
             with self.subTest(name=name, digest=digest), self.assertRaises(broker.BadRequest):
                 read(name, digest)
 
+    def test_approved_pdf_limit_reaches_the_container(self):
+        limit = 32 * 1024 * 1024
+        self.assertEqual(broker.IMPORT_LIMIT, limit)
+        self.assertEqual(receiver.LIMIT, limit)
+        request = broker.import_request("paper.pdf", DIGEST)
+        self.assertIn(f"--ulimit=fsize={limit}:{limit}", broker.create_args("sha256:" + "ab" * 32, request))
+
+    @skipUnless(sys.platform == "linux", "The coding broker runs on Linux")
+    def test_large_pdf_delivery_retry_and_one_byte_overrun(self):
+        limit = 32 * 1024 * 1024
+        with TemporaryDirectory() as tmp, patch.object(broker, "IMPORT_OBJECTS", Path(tmp)):
+            directory = Path(tmp, "imports")
+            path = Path(tmp, "source")
+            trailer = b"\nstartxref\n12\n%%EOF\n"
+            with path.open("wb") as source:
+                source.write(b"%PDF-1.7\n")
+                source.seek(limit - len(trailer))
+                source.write(trailer)
+            with path.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            path = path.rename(Path(tmp, digest))
+            request = broker.import_request("paper.pdf", digest)
+            for status in (receiver.IMPORTED, receiver.ALREADY_PRESENT):
+                with broker.open_import_object(request) as (source, size):
+                    self.assertEqual(size, limit)
+                    self.assertEqual(receiver.receive(source, directory, request.filename, digest), status)
+            self.assertEqual((directory / request.filename).stat().st_size, limit)
+
+            with path.open("ab") as source:
+                source.write(b"x")
+            with self.assertRaises(broker.BadRequest), broker.open_import_object(request):
+                self.fail("Oversized source was admitted")
+            with path.open("rb") as source:
+                oversized = hashlib.file_digest(source, "sha256").hexdigest()
+                source.seek(0)
+                self.assertEqual(receiver.receive(source, directory, "big.pdf", oversized), receiver.BAD_DATA)
+            self.assertFalse((directory / "big.pdf").exists())
+
     def test_client_checks_destination_and_outcome(self):
         def deliver(reply):
             connection = MagicMock()

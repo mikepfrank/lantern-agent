@@ -34,7 +34,9 @@ ACTION_LOCK = "/var/lib/lanterncode/action.lock"
 PDF_REPLY_LIMIT = 1400000  # One base64-encoded 1 MiB PNG plus its small JSON envelope.
 IMAGE_SOURCE_LIMIT = 16 * 1024 * 1024
 IMPORT_OBJECTS = Path("/var/lib/lantern-imports/objects")
-IMPORT_LIMIT = 16 * 1024 * 1024
+IMPORT_LIMIT = 32 * 1024 * 1024
+EXTRACT_OUTPUT_LIMIT = 16 * 1024 * 1024
+SELECTION_FILE_LIMIT = 16 * 1024 * 1024
 CLONE_PACKS = Path("/var/lib/lantern-imports/clone-packs")
 PACK_LIMIT = 192 * 1024 * 1024
 CHECKOUT_LIMIT = 1280 * 1024 * 1024
@@ -281,7 +283,7 @@ def create_args(image, request=None):
     args = container_args(image, NAME, LABEL, memory_mib=512 if isinstance(request, RepoClone) else 256)
     if isinstance(request, VerifyExtracts):
         return [*args, "--volume", f"{VOLUME}/files:/work:ro,z", "--workdir=/",
-                f"--ulimit=fsize={IMPORT_LIMIT}:{IMPORT_LIMIT}", "--env=HOME=/tmp",
+                f"--ulimit=fsize={EXTRACT_OUTPUT_LIMIT}:{EXTRACT_OUTPUT_LIMIT}", "--env=HOME=/tmp",
                 "--entrypoint=/usr/local/bin/python3", image, "-I", "/opt/lantern/verify_extracts.py",
                 *(field for source in request.sources for field in source)]
     if isinstance(request, RasterInput):
@@ -293,7 +295,7 @@ def create_args(image, request=None):
         # One filesystem mount lets the helper publish a whole checkout atomically.
         # Its private staging sibling is absent from ordinary coding containers.
         selection = isinstance(request, RepoSelection)
-        limit = IMPORT_LIMIT if selection else CHECKOUT_LIMIT
+        limit = SELECTION_FILE_LIMIT if selection else CHECKOUT_LIMIT
         return [*args, "--volume", f"{VOLUME}:/volume:rw,z", "--workdir=/",
                 f"--ulimit=fsize={limit}:{limit}", "--env=HOME=/tmp",
                 "--entrypoint=/usr/local/bin/python3", image, "-I",
@@ -464,7 +466,7 @@ def _execute(conn, command, image, import_data):
                                 "status": "imported" if code == 0 else "already_present"}
                     return {"error": {
                         11: "A different file or an unsafe entry already occupies this import destination.",
-                        12: "The staged file did not match its approved SHA-256 or exceeded 16 MiB.",
+                        12: f"The staged file did not match its approved SHA-256 or exceeded {IMPORT_LIMIT // 1048576} MiB.",
                         13: "The coding workspace could not accept the import. Check its space and imports directory.",
                     }.get(code, "Import delivery was interrupted. It is safe to retry.")}
                 if isinstance(command, RasterInput):
