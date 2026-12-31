@@ -28,6 +28,8 @@ In a **single-thread room** you can also select `/context compaction`. Send `/co
 
 When Lantern replies in max-fit or batched mode, the web room marks the first turn in its most recent model request with a horizontal line. If the window starts partway through that turn, the label gives the first retained record number. The line moves as the window changes. Use **Load earlier messages** to see it if that turn is above the loaded history.
 
+Use **Search messages** beside **Conversation** (the magnifying glass on narrow screens). Press **Enter** to jump to the first match in the loaded messages and again for the next. **Shift+Enter** goes back. The arrows work in either direction. **Escape** clears the search. **Search all history** loads any earlier messages and starts at the oldest match. Matching ignores case and uses visible message text, including Service entries and historical annotations. Search terms stay in the tab. Searching does not send Lantern a message or start a turn.
+
 Choose **Export…** beside **Conversation** to download a Word-compatible `.rtf` file. Select the entire saved conversation or the last *N* days, measured back from when you start the export. The file includes messages and service events in order, with speaker names, local timestamps, formatted replies and embedded image attachments. The browser reads older events automatically and builds the document locally.
 
 Use **+** to select image files or paste a screenshot into the message box. You can combine both methods to attach up to four images to one message. The previews show their send order. Remove any preview before sending, then add a shared caption or send the images on their own. Ordinary text paste works in the same box.

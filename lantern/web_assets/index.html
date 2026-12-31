@@ -112,9 +112,25 @@
   <main>
     <div class="room-heading">
       <h1>Conversation</h1>
+      <button id="find-toggle" type="button" aria-label="Search messages" aria-expanded="false" aria-controls="room-find" disabled>
+        <span class="magnifier" aria-hidden="true"></span>
+      </button>
+      <div id="room-find" role="search" aria-label="Conversation">
+        <span class="magnifier" aria-hidden="true"></span>
+        <input type="search" id="find-text" aria-label="Search messages" placeholder="Search messages" maxlength="1024"
+               autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search"
+               aria-controls="events" aria-describedby="find-help" disabled>
+        <span class="sr-only" id="find-help">Enter finds the first or next match. Shift and Enter finds the previous match. Escape clears the search.</span>
+      </div>
       <button id="export-open" type="button" aria-haspopup="dialog" aria-label="Export conversation" disabled>Export…</button>
       <button id="review-inbox" type="button" aria-haspopup="dialog" hidden>Answer reviewer</button>
       <span class="worker" id="worker" aria-live="polite"></span>
+    </div>
+    <div id="find-controls" hidden>
+      <span id="find-count" role="status" aria-atomic="true"></span>
+      <button id="find-all" type="button" hidden>Search all history</button>
+      <button id="find-prev" type="button" aria-label="Previous match" title="Previous match (Shift + Enter)">↑</button>
+      <button id="find-next" type="button" aria-label="Next match" title="Next match (Enter)">↓</button>
     </div>
     <dialog id="export-dialog" aria-labelledby="export-title">
       <form id="export-form">

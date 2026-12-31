@@ -25,6 +25,14 @@ const exportDialog = byId("export-dialog");
 const exportRange = byId("export-range");
 const exportDays = byId("export-days");
 const exportSave = byId("export-save");
+const findText = byId("find-text");
+const findToggle = byId("find-toggle");
+const findCount = byId("find-count");
+const findAll = byId("find-all");
+let findRequest = null;
+let findPattern = null;
+let matches = [];
+let selectedMatch = -1;
 let exportRequest = null;
 const idleHint = matchMedia("(pointer: fine)").matches ? "Enter to send · Shift + Enter for a new line" : "";
 const storageKey = (name) => "lantern.room." + name;
@@ -158,6 +166,7 @@ function connection(state, label) {
 
 function controls() {
   byId("export-open").disabled = !authenticated || !initialized;
+  findText.disabled = findToggle.disabled = !authenticated || !initialized;
   draft.disabled = !authenticated || !initialized;
   draft.readOnly = Boolean(pending);
   attach.disabled = !authenticated || !initialized || Boolean(pending) || attachments.length + filesToPrepare.length >= maxImages;
@@ -176,6 +185,7 @@ function locked() {
   contextLine.remove();
   showCompaction(false);
   closeExport();
+  resetFind(true);
   importsDialog.close();
   importsForm.reset();
   byId("imports-fields").replaceChildren();
@@ -1170,9 +1180,140 @@ function messageNode(event) {
   return item;
 }
 
+// Search only rendered message bodies. Keep a character offset for each text
+// node so a single match can span a link, emphasis or inline code. Separate
+// adjacent paragraphs, table cells and line breaks instead of joining words.
+function messageText(body, parts) {
+  let text = "";
+  function visit(node) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (parts) parts.push({node, start: text.length});
+      text += node.data;
+      return;
+    }
+    const block = /^(P|H[1-6]|PRE|LI|BR|HR|TH|TD|BLOCKQUOTE)$/.test(node.tagName);
+    if (block) text += "\n";
+    for (const child of node.childNodes) visit(child);
+    if (block) text += "\n";
+  }
+  visit(body);
+  return text;
+}
+
+const messageTexts = new WeakMap();
+function findMatches(articles) {
+  const found = [];
+  for (const article of articles) {
+    const body = article.querySelector(".body");
+    if (!body) continue;
+    if (!messageTexts.has(body)) messageTexts.set(body, messageText(body));
+    for (const hit of messageTexts.get(body).matchAll(findPattern)) {
+      found.push({body, start: hit.index, end: hit.index + hit[0].length});
+    }
+  }
+  return found;
+}
+
+function removeHighlight() {
+  const current = matches[selectedMatch];
+  if (!current) return;
+  for (const mark of current.body.querySelectorAll("mark.room-hit")) {
+    const parent = mark.parentNode;
+    mark.replaceWith(...mark.childNodes);
+    parent.normalize();
+  }
+}
+
+function showFindControls() {
+  const hasQuery = Boolean(findText.value.trim());
+  byId("find-controls").hidden = !hasQuery;
+  findAll.hidden = older.hidden && !findRequest;
+  findAll.disabled = older.disabled && !findRequest;
+  findAll.textContent = findRequest ? "Stop" : "Search all history";
+  byId("find-prev").disabled = byId("find-next").disabled = Boolean(findRequest);
+  if (findRequest) findCount.textContent = "Loading…";
+  else if (!findPattern) findCount.textContent = older.hidden ? "All messages" : "Loaded messages";
+  else if (!matches.length) findCount.textContent = "No matches";
+  else if (selectedMatch < 0) findCount.textContent = matches.length === 1 ? "1 match" : matches.length + " matches";
+  else findCount.textContent = (selectedMatch + 1) + " of " + matches.length;
+}
+
+function resetFind(close = false) {
+  findRequest?.abort();
+  findRequest = null;
+  removeHighlight();
+  matches = [];
+  selectedMatch = -1;
+  findPattern = null;
+  if (close) {
+    findText.value = "";
+    findToggle.setAttribute("aria-expanded", "false");
+  }
+  showFindControls();
+  syncJump();
+}
+
+function findStep(direction) {
+  const query = findText.value.trim();
+  if (!authenticated || !query || findRequest) return;
+  if (!findPattern) {
+    // Literal, case-insensitive search. Never interpret a user's text as a pattern.
+    const literal = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    findPattern = new RegExp(literal.replace(/\s+/g, "\\s+"), "giu");
+    matches = findMatches(feed.querySelectorAll("article"));
+  }
+  removeHighlight();
+  if (!matches.length) {
+    showFindControls();
+    return;
+  }
+  selectedMatch = selectedMatch < 0 ? (direction > 0 ? 0 : matches.length - 1)
+    : (selectedMatch + direction + matches.length) % matches.length;
+  const hit = matches[selectedMatch];
+  const parts = [];
+  messageText(hit.body, parts);
+  for (const {node, start} of parts) {
+    const from = Math.max(0, hit.start - start);
+    const to = Math.min(node.length, hit.end - start);
+    if (from >= to) continue;
+    const range = new Range();
+    range.setStart(node, from);
+    range.setEnd(node, to);
+    const mark = document.createElement("mark");
+    mark.className = "room-hit";
+    range.surroundContents(mark);
+  }
+  showFindControls();
+  hit.body.querySelector("mark.room-hit").scrollIntoView({block: "center", inline: "nearest"});
+  syncJump();
+}
+
+findToggle.addEventListener("click", () => {
+  if (findToggle.getAttribute("aria-expanded") === "true") resetFind(true);
+  else {
+    findToggle.setAttribute("aria-expanded", "true");
+    findText.focus();
+  }
+});
+findText.addEventListener("input", () => resetFind());
+findText.addEventListener("keydown", event => {
+  if (event.isComposing) return;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    findStep(event.shiftKey ? -1 : 1);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    resetFind(true);
+    if (findToggle.offsetWidth) findToggle.focus();
+  }
+});
+byId("find-prev").addEventListener("click", () => findStep(-1));
+byId("find-next").addEventListener("click", () => findStep(1));
+
 function syncJump() {
-  follow = historyView.scrollHeight - historyView.scrollTop - historyView.clientHeight < 36;
-  jump.hidden = follow;
+  const atEnd = historyView.scrollHeight - historyView.scrollTop - historyView.clientHeight < 36;
+  follow = atEnd && selectedMatch === -1;
+  jump.hidden = atEnd;
 }
 
 function latest() {
@@ -1269,6 +1410,10 @@ function appendEvents(rows, annotations) {
   const sticky = follow;
   byId("empty").hidden = true;
   feed.append(...nodes);
+  if (findPattern) {
+    matches = matches.concat(findMatches(nodes));
+    showFindControls();
+  }
   if (newRows.length) {
     earliest ||= newRows[0].id;
     cursor = newRows[newRows.length - 1].id;
@@ -1329,23 +1474,67 @@ async function poll() {
   }
 }
 
+async function loadEarlier(signal) {
+  const page = await request("/api/room?before=" + earliest + (signal ? "&bulk=1" : ""),
+                             undefined, "json", signal);
+  if (signal?.aborted || !authenticated) return;
+  if (page.more && (!page.events.length || page.events[0].id >= earliest)) throw new Error("Stalled history cursor");
+  const anchor = feed.querySelector("article");
+  const offset = anchor.getBoundingClientRect().top;
+  const nodes = timelineNodes(page.events, page.annotations);
+  feed.prepend(...nodes);
+  if (page.events.length) earliest = page.events[0].id;
+  positionTimelineLabels(page.turn_starts, false);
+  older.hidden = !page.more;
+  if (findPattern) {
+    const earlier = findMatches(nodes);
+    if (selectedMatch >= 0) selectedMatch += earlier.length;
+    matches = earlier.concat(matches);
+  }
+  historyView.scrollTop += anchor.getBoundingClientRect().top - offset;
+  syncJump();
+}
+
 older.addEventListener("click", async () => {
   if (!earliest || older.disabled) return;
   older.disabled = true;
+  showFindControls();
   try {
-    const page = await request("/api/room?before=" + earliest);
-    const anchor = feed.querySelector("article");
-    const offset = anchor.getBoundingClientRect().top;
-    feed.prepend(...timelineNodes(page.events, page.annotations));
-    if (page.events.length) earliest = page.events[0].id;
-    positionTimelineLabels(page.turn_starts, false);
-    older.hidden = !page.more;
-    historyView.scrollTop += anchor.getBoundingClientRect().top - offset;
-    syncJump();
+    await loadEarlier();
   } catch {
     if (authenticated) byId("announcer").textContent = "Earlier messages could not be loaded. Try again.";
   } finally {
     older.disabled = !authenticated;
+    showFindControls();
+  }
+});
+
+findAll.addEventListener("click", async () => {
+  if (findRequest) {
+    resetFind();
+    return;
+  }
+  if (!earliest || older.disabled || !findText.value.trim()) return;
+  resetFind();
+  findRequest = new AbortController();
+  const {signal} = findRequest;
+  older.disabled = true;
+  showFindControls();
+  let failed = false;
+  try {
+    while (!older.hidden && !signal.aborted) await loadEarlier(signal);
+  } catch {
+    failed = true;
+  } finally {
+    older.disabled = !authenticated;
+    if (!signal.aborted) findRequest = null;
+    showFindControls();
+  }
+  if (signal.aborted || !authenticated) return;
+  if (failed) findCount.textContent = "Load failed. Retry.";
+  else {
+    findText.focus({preventScroll: true});
+    findStep(1);
   }
 });
 
@@ -1376,6 +1565,7 @@ byId("composer").addEventListener("submit", async (event) => {
     remember("draft", null);
     draft.value = "";
     displayAttachments();
+    resetFind(true);
     latest();
     void poll();
   } catch (error) {
@@ -1404,7 +1594,7 @@ draft.addEventListener("keydown", (event) => {
     byId("composer").requestSubmit();
   }
 });
-jump.addEventListener("click", latest);
+jump.addEventListener("click", () => { resetFind(true); latest(); });
 historyView.addEventListener("scroll", syncJump, { passive: true });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) void poll(); });
 window.addEventListener("online", poll);

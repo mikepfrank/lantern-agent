@@ -21,7 +21,7 @@ from lantern.chat_store import ChatStore
 from lantern.compaction_annotations import ANNOTATIONS_SCHEMA
 from lantern.operator_review import ReviewRoom
 from lantern.scheduler import DailyBudgetHold
-from lantern.web import PAGE_SIZE, RoomServer
+from lantern.web import BULK_PAGE_SIZE, PAGE_SIZE, RoomServer
 from test_attachments import chunk, png, upload
 
 
@@ -514,6 +514,51 @@ class WebRoomTests(unittest.TestCase):
                         "cursor=1~5~20261699000000123456"):
             with self.subTest(invalid=invalid):
                 self.assertEqual(400, self.request("GET", "/api/export?" + invalid)[0])
+
+    def test_bulk_history_is_authenticated_and_only_valid_before_a_cursor(self):
+        path = "/api/room?before=2&bulk=1"
+        self.assertEqual(401, self.request("GET", path, auth=False)[0])
+        self.assertEqual(403, self.request("GET", path, headers={"Origin": "null"})[0])
+        for query in ("bulk=1", "after=3&bulk=1", "before=3&bulk=2", "before=3&bulk=01",
+                      "before=3&bulk=", "before=-1&bulk=1", "before=3&bulk=1&bulk=1",
+                      "before=3&bulk=1&query=x"):
+            with self.subTest(query=query):
+                self.assertEqual(400, self.request("GET", "/api/room?" + query)[0])
+
+    def test_bulk_history_keeps_cursor_turns_and_annotations_across_pages(self):
+        first = self.store.submit("earliest")
+        self.store.bind_thread(self.store.claim().id, "room-thread")
+        with self.store._connect(write=True) as db:
+            ids = [self.store._append(db, "system", str(i)) for i in range(BULK_PAGE_SIZE)]
+            db.execute(ANNOTATIONS_SCHEMA)
+            at = self.store.clock().isoformat()
+            db.executemany("""INSERT INTO compaction_annotations
+                (thread_id,occurred_at,recorded_at,after_event_id,checkpoint_key) VALUES(?,?,?,?,?)""",
+                [("room-thread", at, at, anchor, str(anchor)) for anchor in (first, ids[0])])
+        cursor = self.store.submit("already displayed")
+        newer = self.request("GET", f"/api/room?before={cursor}&bulk=1")[2]
+        self.assertTrue(newer["more"])
+        self.assertEqual(ids, [e["id"] for e in newer["events"]])
+        self.assertEqual([ids[0]], [a["after_event_id"] for a in newer["annotations"]])
+        self.assertEqual([], newer["turn_starts"])
+        older = self.request("GET", f"/api/room?bulk=1&before={ids[0]}")[2]
+        self.assertFalse(older["more"])
+        self.assertEqual([first], [e["id"] for e in older["events"]])
+        self.assertEqual([first], [a["after_event_id"] for a in older["annotations"]])
+        self.assertEqual([{"turn": 1, "event_id": first}], older["turn_starts"])
+        self.assertIsNone(self.store.read_cursor())
+
+    def test_bulk_history_limits_utf8_text_and_always_makes_progress(self):
+        for text in ("a", "123456", "a", "🕯"):
+            self.store.submit(text)
+        before = self.store.submit("already displayed")
+        with patch("lantern.web.BULK_TEXT_BYTES", 5):
+            for expected, more in [(["a", "🕯"], True), (["123456"], True), (["a"], False), ([], False)]:
+                page = self.request("GET", f"/api/room?before={before}&bulk=1")[2]
+                self.assertEqual(expected, [event["text"] for event in page["events"]])
+                self.assertEqual(more, page["more"])
+                if expected:
+                    before = page["events"][0]["id"]
 
     def test_history_pages_and_invalid_inputs(self):
         for i in range(PAGE_SIZE + 3):

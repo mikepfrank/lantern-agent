@@ -61,14 +61,14 @@ async function exercise(browser, width) {
     await card.getByText("Lantern’s purpose · " + first.purpose, {exact: true}).waitFor();
     assert.equal(await card.getByRole("link").getAttribute("href"), "https://github.com/" + first.repository + "/tree/" + first.commit);
     await card.getByRole("button", {name: "Allow branch updates"}).click();
-    await card.getByText("Updates approved for this branch.").waitFor();
+    await card.getByText("Browsing, selections and clones approved for this branch.").waitFor();
     await card.getByRole("button", {name: "Revoke"}).click();
     await panel.locator("summary").filter({hasText: "Recently denied or revoked"}).click();
     await card.getByText("Revoked.", {exact: true}).waitFor();
     await card.getByRole("button", {name: "Reopen request"}).click();
     const reopened = panel.locator("section").filter({hasText: "Request #3"});
     await reopened.getByRole("button", {name: "Allow this commit"}).click();
-    await panel.getByText("Only this commit is approved.").waitFor();
+    await panel.getByText("Browse this commit and import one selection or clone.").waitFor();
     const delivered = "b2".repeat(20);
     const location = "/work/repos/" + first.repository + "/" + delivered;
     overview.receipts.push({...first, previous_commit: first.commit, commit: delivered, size_bytes: 420,

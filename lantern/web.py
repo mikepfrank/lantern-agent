@@ -30,6 +30,8 @@ from .web_auth import LoginThrottled, SESSION_SECONDS, WebAuth
 
 DEFAULT_PORT = 8765
 PAGE_SIZE = 40
+BULK_PAGE_SIZE = 320
+BULK_TEXT_BYTES = 1024 * 1024
 MAX_MESSAGE = 16000
 TEXT_BODY_LIMIT = 128000
 MESSAGE_BODY_LIMIT = TEXT_BODY_LIMIT + MAX_IMAGE_BASE64 * MAX_TURN_IMAGES
@@ -47,6 +49,19 @@ ASSETS = {
 
 def _event_json(event):
     return {**asdict(event), "image": event.image}
+
+
+def _bulk_page_size(store, before):
+    """Bound earlier-message scans before loading their text into the web process."""
+    remaining = BULK_TEXT_BYTES
+    with store._connect() as db:
+        sizes = db.execute("""SELECT length(CAST(text AS BLOB)) FROM events
+            WHERE id < ? ORDER BY id DESC LIMIT ?""", (before, BULK_PAGE_SIZE))
+        for count, (size,) in enumerate(sizes):
+            if size > remaining:
+                return max(1, count)  # A single oversized event must not stall the cursor.
+            remaining -= size
+    return BULK_PAGE_SIZE
 
 
 def _turn_starts(store, events, after_turn):
@@ -304,7 +319,10 @@ class RoomHandler(BaseHTTPRequestHandler):
         try:
             query = parse_qs(urlsplit(self.path).query, strict_parsing=True,
                              keep_blank_values=True, max_num_fields=2)
-            if set(query) not in (set(), {"before"}, {"after"}, {"after", "after_turn"}):
+            bulk = set(query) == {"before", "bulk"} and query["bulk"] == ["1"]
+            if bulk:
+                del query["bulk"]
+            elif set(query) not in (set(), {"before"}, {"after"}, {"after", "after_turn"}):
                 raise ValueError
             cursors = {}
             for key, values in query.items():
@@ -323,9 +341,10 @@ class RoomHandler(BaseHTTPRequestHandler):
                 events = rows[:PAGE_SIZE]
                 first_anchor = cursor + 1 if cursor else 0
             else:
-                rows = store.recent(limit=PAGE_SIZE + 1, before=cursors.get("before"))
-                events = rows[-PAGE_SIZE:]
-                first_anchor = events[0].id if len(rows) > PAGE_SIZE else 0
+                limit = _bulk_page_size(store, cursors["before"]) if bulk else PAGE_SIZE
+                rows = store.recent(limit=limit + 1, before=cursors.get("before"))
+                events = rows[-limit:]
+                first_anchor = events[0].id if len(rows) > limit else 0
             annotations = _annotations(store, first_anchor, events[-1].id if events else 0)
             turns = _turn_starts(store, events, cursors.get("after_turn"))
             state = store.status()
@@ -338,7 +357,7 @@ class RoomHandler(BaseHTTPRequestHandler):
             return
         self._json(200, {"events": [_event_json(event) for event in events],
                          "annotations": annotations, **turns,
-                         "more": len(rows) > PAGE_SIZE, "status": status})
+                         "more": len(rows) > len(events), "status": status})
 
     def _export_page(self):
         store = self.server.store
